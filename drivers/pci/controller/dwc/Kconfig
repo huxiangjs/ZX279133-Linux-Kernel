@@ -577,4 +577,15 @@ config PCIE_ULTRARISC
 	  By default, this symbol is enabled when ARCH_ULTRARISC is active,
 	  requiring no further configuration on that platform.
 
+config PCIE_ZX279133
+	bool "ZTE ZX279133 / ZX279132 PCIe controller (host mode)"
+	depends on OF && (ARM64 || COMPILE_TEST)
+	depends on PCI_MSI
+	select IRQ_MSI_LIB
+	select IRQ_FASTEOI_HIERARCHY_HANDLERS
+	select PCIE_DW_HOST
+	help
+	  Say Y here to enable DesignWare PCIe Root Complex and MSI controller
+	  support on ZTE ZX279133 and ZX279132 SoCs.
+
 endmenu
