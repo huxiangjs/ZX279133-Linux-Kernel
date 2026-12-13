@@ -76,4 +76,6 @@ int zx279133_host_limit(struct zx279133_host_manager *manager,
 			bool upload, bool download);
 void zx279133_host_watch(struct zx279133_host_manager *manager,
 			 u8 slot, const u8 *mac);
+u32 zx279133_hosts_flush_roam_mac(struct zx279133_host_manager *manager,
+				  const u8 *mac, u16 vid, bool all_backhaul);
 #endif

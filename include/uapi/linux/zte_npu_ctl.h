@@ -413,4 +413,18 @@ struct zte_npu_tun_op_req {
 
 #define ZTE_NPU_CTL_IOC_TUN_OP		_IOWR(ZTE_NPU_CTL_IOC_MAGIC, 0x0a, struct zte_npu_tun_op_req)
 
+/* FTTR + Mesh <1ms cross-medium roaming hardware FDB/ZCAM flush (0x0b) */
+#define ZTE_NPU_MESH_ROAM_F_ALL_BACKHAUL	(1U << 0)
+
+struct zte_npu_mesh_roam_req {
+	__u8  sta_mac[6];
+	__u16 vid;
+	__u32 new_ifindex;
+	__u32 flags;
+	__u32 flushed_fdb;
+	__u32 flushed_flows;
+};
+
+#define ZTE_NPU_CTL_IOC_MESH_ROAM	_IOWR(ZTE_NPU_CTL_IOC_MAGIC, 0x0b, struct zte_npu_mesh_roam_req)
+
 #endif /* _UAPI_LINUX_ZTE_NPU_CTL_H */

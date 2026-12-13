@@ -25,14 +25,14 @@ struct seq_file;
 #define ZX279133_WIFI_IDM_PUNT_Q	11U /* polled active IDM Q11 (Q16 is unpolled) */
 
 /*
- * D-15 PPU <-> IDM metadata signatures (zero 0x533, unified 133/132):
- *  - Downstream/cross-band egress (D-15a @ PC 10824..10839):
+ * zfp-wifi PPU <-> IDM metadata signatures (zero 0x533, unified 133/132):
+ *  - Downstream/cross-band egress (zfp-wifi-tx @ PC 10824..10839):
  *    desc->metadata[3] = 0x57468000 | (da_port & 0x3f)
  *    desc->length_flags[21:16] = da_port (16..47)
  *  - Native NP2/WOE downlink Wi-Fi TX trap (desc->metadata[0] & 0xff == 0x64):
  *    MUST be sent to target Wi-Fi egress via dev_queue_xmit(), NEVER netif_receive_skb().
- *  - D-16b WOE RX punt traps: 0x62 (RX err/non-data 32B hdr), 0x63 (no-BA 48B hdr).
- *  - Upstream ingress (D-15b @ PC 7196..7215):
+ *  - zfp-woe-mtk-rx WOE RX punt traps: 0x62 (RX err/non-data 32B hdr), 0x63 (no-BA 48B hdr).
+ *  - Upstream ingress (zfp-wifi-rx @ PC 10840..10847):
  *    desc->metadata[1] = 0x50000000 | ((in_port & 0x3f) << 16)
  */
 #define ZX279133_PPU_META3_WIFI_MASK	0xffffffc0U
@@ -51,12 +51,12 @@ struct seq_file;
 #define ZX279133_WLTBL_MUL_FOOTER	0xa7U
 #define ZX279133_WLTBL_MUL_SELECTOR	0x07U
 
-/* SDT 0x65 (bssid) bnode[3] (r36) Phase C D-17 per-VAP policy bits */
-#define ZX279133_WIFI_VPORT_F_ISOLATE		BIT(24)	/* D-17a: 0-CPU hairpin DROP -> PC 4256 */
-#define ZX279133_WIFI_VPORT_F_HAIRPIN_CPU	BIT(23)	/* D-17a: hairpin CPU 0x65 trap -> PC 4789 */
-#define ZX279133_WIFI_VPORT_F_MC2UC		BIT(22)	/* D-17c: per-VAP SDT 0x6f MC-to-UC gate */
+/* SDT 0x65 (bssid) bnode[3] (r36) Phase C zfp-wmm per-VAP policy bits */
+#define ZX279133_WIFI_VPORT_F_ISOLATE		BIT(24)	/* zfp-wmm: 0-CPU hairpin DROP -> PC 4256 */
+#define ZX279133_WIFI_VPORT_F_HAIRPIN_CPU	BIT(23)	/* zfp-wmm: hairpin CPU 0x65 trap -> PC 4789 */
+#define ZX279133_WIFI_VPORT_F_MC2UC		BIT(22)	/* zfp-wmm: per-VAP SDT 0x6f MC-to-UC gate */
 
-/* SDT 0x64 (global) gnode[1] (r32) Phase C D-17b SQM->WMM QoS gate bit */
+/* SDT 0x64 (global) gnode[1] (r32) Phase C zfp-wmm SQM->WMM QoS gate bit */
 #define ZX279133_WIFI_GLOBAL_F_WMM_QOS		BIT(28)
 
 struct zx279133_wifi_sta_entry {
@@ -123,6 +123,7 @@ struct zx279133_wifi_slot {
 	bool isolate;
 	bool hairpin_cpu;
 	bool mc2uc;
+	bool is_mesh_backhaul;
 	bool gro_disabled;
 	netdev_features_t gro_lro_saved;
 	u8 bssid[ETH_ALEN];
@@ -163,6 +164,8 @@ void zx279133_wifi_note_punt(struct zx279133_eth *eth, u8 vport);
 void zx279133_wifi_note_tun_xmit(struct zx279133_eth *eth, u8 vport,
 				 unsigned int len);
 void zx279133_wifi_notify_woe_mode(bool woe_hw_active);
+u32 zx279133_wifi_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
+				 bool all_backhaul);
 void zx279133_wifi_sync_rls_irq(void);
 void __iomem *zx279133_wifi_get_nppt_base(void);
 bool zte_woe_get_reorder_ddr(phys_addr_t *pa, size_t *sz);

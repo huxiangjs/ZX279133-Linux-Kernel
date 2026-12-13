@@ -632,13 +632,28 @@ zx279133_idm_tun_lookup_v4(const struct zx279133_tun_ctx *ctx,
 }
 
 static struct net_device *
-zx279133_idm_tun_lookup_v6(const struct zx279133_tun_ctx *ctx,
+zx279133_idm_tun_lookup_v6(struct zx279133_eth *eth,
+			   const struct zx279133_tun_ctx *ctx,
+			   bool secondary,
 			   const u8 *saddr_raw, const u8 *daddr_raw)
 {
 #if IS_ENABLED(CONFIG_IPV6)
+	u64 d_lo = get_unaligned((const u64 *)(daddr_raw + 8));
+	u64 s_lo = get_unaligned((const u64 *)(saddr_raw + 8));
+	unsigned int cslot = hash_64(d_lo ^ rol64(s_lo, 17), 4);
+	int genid = rt_genid_ipv6(&init_net);
 	struct flowi6 fl6 = {};
 	struct dst_entry *dst;
 	struct net_device *out_dev = NULL;
+
+	if (likely(eth->tun_v6_rt_cache[secondary][cslot].valid &&
+		   eth->tun_v6_rt_cache[secondary][cslot].ctx == ctx &&
+		   eth->tun_v6_rt_cache[secondary][cslot].genid == genid &&
+		   !memcmp(eth->tun_v6_rt_cache[secondary][cslot].daddr,
+			   daddr_raw, 16) &&
+		   !memcmp(eth->tun_v6_rt_cache[secondary][cslot].saddr,
+			   saddr_raw, 16)))
+		return eth->tun_v6_rt_cache[secondary][cslot].dev;
 
 	memcpy(fl6.saddr.s6_addr, saddr_raw, 16);
 	memcpy(fl6.daddr.s6_addr, daddr_raw, 16);
@@ -648,6 +663,12 @@ zx279133_idm_tun_lookup_v6(const struct zx279133_tun_ctx *ctx,
 			out_dev = zx279133_idm_tun_match_dev(ctx, dst->dev);
 		dst_release(dst);
 	}
+	memcpy(eth->tun_v6_rt_cache[secondary][cslot].saddr, saddr_raw, 16);
+	memcpy(eth->tun_v6_rt_cache[secondary][cslot].daddr, daddr_raw, 16);
+	eth->tun_v6_rt_cache[secondary][cslot].ctx = ctx;
+	eth->tun_v6_rt_cache[secondary][cslot].dev = out_dev;
+	eth->tun_v6_rt_cache[secondary][cslot].genid = genid;
+	eth->tun_v6_rt_cache[secondary][cslot].valid = true;
 	return out_dev;
 #else
 	return NULL;
@@ -966,7 +987,9 @@ static bool zx279133_idm_rx_try_tun(struct zx279133_eth *eth,
 		    ctx->fakeip6_net_hi_be) {
 			target_dev = ctx->devs[ctx->fakeip_idx];
 		} else if (ctx->route_fib) {
-			target_dev = zx279133_idm_tun_lookup_v6(ctx, l3_tail + 6,
+			target_dev = zx279133_idm_tun_lookup_v6(eth, ctx,
+								secondary,
+								l3_tail + 6,
 								l3_tail + 22);
 			if (target_dev)
 				route_hit = true;
@@ -1559,7 +1582,7 @@ deliver_skb:
 					atomic64_inc(&eth->wifi_q16_23_rx_packets);
 
 				/*
-				 * D-16b WOE RX punt traps carry DDR physical
+				 * zfp-woe-mtk-rx WOE RX punt traps carry DDR physical
 				 * pointers to MT7916 RX buffers (0x62/0x63,
 				 * word1 BIT(29), or Queue 15 13B low-power RX_DMAD).
 				 * Strictly gated on woe_active so non-Wi-Fi boards
@@ -1782,10 +1805,11 @@ deliver_skb:
 				skb->ip_summed = CHECKSUM_UNNECESSARY;
 				u64_stats_inc(&stats->rx_hw_csum_packets);
 			}
-			/* The terminal PPU program marks only parsed transport tuples.
+			/* The terminal PPU program marks only parsed transport tuples
+			 * (including behind SPA-configured 0x0702/0x0703 companion tags).
 			 * XDP may have changed that tuple before XDP_PASS delivery.
 			 */
-			if (!xdp_ran && !zx201_sw_stripped && eth->rx_hash_active) {
+			if (!xdp_ran && eth->rx_hash_active) {
 				u32 meta3 = le32_to_cpu(READ_ONCE(desc->metadata[3]));
 				bool l4_valid = zx279133_idm_rx_l4_valid(skb);
 				bool esp_valid = !l4_valid &&

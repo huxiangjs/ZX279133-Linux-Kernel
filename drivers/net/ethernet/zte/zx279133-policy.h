@@ -79,7 +79,7 @@ static inline void zx279133_vlan_response(u8 *fast, const struct zx279133_vlan_p
 }
 
 /*
- * D-07 (PC 10800..10807) zero-DDR-read PLCR-4K encoding across ALL 4 fastpath
+ * zfp-sqm (PC 10800..10807) zero-DDR-read PLCR-4K encoding across ALL 4 fastpath
  * formats (Switch IPv4, Direct/PON IPv4, PPPoE full SDT14, 1/2-Pass IPv6):
  *   - Legacy bucket 0..31 (PLCR 192..223): fast[19] BIT(7)=0, [6:2]=bucket
  *   - Extended bucket >= 96 (PLCR 2100..4095, off11 = plcr_id - 2048):

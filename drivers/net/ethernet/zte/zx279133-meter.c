@@ -3,7 +3,7 @@
  * Managed PLCR leases:
  *   - 32 legacy 5-bit fast[19] buckets (PLCR 192..223)
  *   - 64 per-MAC upstream/downstream buckets (PLCR 0x414..0x433 & 0x814..0x833)
- *   - 1,996 extended 12-bit PLCR-4K buckets (PLCR 2100..4095 via D-07 at
+ *   - 1,996 extended 12-bit PLCR-4K buckets (PLCR 2100..4095 via zfp-sqm at
  *     PC 10800..10807, 100% disjoint from MAC buckets) = 2,028 flow buckets
  *   - 128-profile shared pool with logarithmic mantissa quantization under load
  */
@@ -11,6 +11,8 @@
 #include <linux/bitops.h>
 #include <linux/errno.h>
 #include <linux/export.h>
+#include <linux/hashtable.h>
+#include <linux/jhash.h>
 #include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -35,6 +37,7 @@ struct meter_profile {
 };
 
 struct zte_nppt_meter {
+	struct hlist_node shared_node;
 	u32 saved[4];
 	const void *scope;
 	u32 action_index;
@@ -43,6 +46,7 @@ struct zte_nppt_meter {
 	u16 bucket;
 	u8 profile;
 	bool used;
+	bool hashed;
 	bool binding_restored;
 	bool uncertain;
 };
@@ -50,11 +54,30 @@ struct zte_nppt_meter {
 struct zx279133_meter_pool {
 	struct meter_profile profiles[ZTE_NPPT_PLCR_PROFILES];
 	struct zte_nppt_meter buckets[METER_BUCKETS];
+	DECLARE_HASHTABLE(shared_ht, 8);
 	DECLARE_BITMAP(external_profiles, ZTE_NPPT_PLCR_PROFILES);
+	DECLARE_BITMAP(external_buckets, METER_BUCKETS);
 	u32 active_profiles;
 	u32 active_buckets;
+	u16 cursor_fast;
+	u16 cursor_ext;
 	bool inventoried;
 };
+
+static u32 meter_shared_hash(const void *scope, u32 action_index)
+{
+	uintptr_t s = (uintptr_t)scope;
+
+	return jhash_2words((u32)s, action_index, (u32)((u64)s >> 32));
+}
+
+static void meter_shared_unhash(struct zte_nppt_meter *m)
+{
+	if (m->hashed) {
+		hash_del(&m->shared_node);
+		m->hashed = false;
+	}
+}
 
 static u16 meter_flow_id(unsigned int bucket)
 {
@@ -157,6 +180,7 @@ int zx279133_meter_put(struct zx279133_meter_pool *p,
 		return 0;
 	}
 	profile = &p->profiles[m->profile];
+	meter_shared_unhash(m);
 	m->uncertain = true;
 	if (!m->binding_restored) {
 		ret = meter_binding_restore(eth, meter_flow_id(m->bucket), m->saved);
@@ -187,8 +211,11 @@ void zx279133_meter_abandon(struct zx279133_meter_pool *p,
 			    struct zte_nppt_meter *m)
 {
 	if (p && m && m->bucket < METER_BUCKETS && m == &p->buckets[m->bucket] &&
-	    m->used && m->orphan_refs < m->refs)
+	    m->used && m->orphan_refs < m->refs) {
 		m->orphan_refs++;
+		if (m->orphan_refs >= m->refs)
+			meter_shared_unhash(m);
+	}
 }
 
 static int meter_reap(struct zx279133_meter_pool *p, struct zx279133_eth *eth)
@@ -221,25 +248,32 @@ int zx279133_meter_drain(struct zx279133_meter_pool *p, struct zx279133_eth *eth
 	for (i = 0; i < METER_BUCKETS; i++)
 		if (p->buckets[i].used)
 			return -EBUSY;
-	p->inventoried = false;
+	p->cursor_fast = 0;
+	p->cursor_ext = METER_BASE_BUCKETS;
 	return 0;
 }
 
 static int meter_inventory(struct zx279133_meter_pool *p, struct zx279133_eth *eth)
 {
 	struct zte_nppt_plcr_binding binding;
-	unsigned int id, slot;
+	unsigned int id, slot = 0;
 	int ret;
 
 	bitmap_zero(p->external_profiles, ZTE_NPPT_PLCR_PROFILES);
+	bitmap_zero(p->external_buckets, METER_BUCKETS);
 	for (id = 0; id < ZTE_NPPT_PLCR_FLOWS; id++) {
-		if (meter_flow_id_to_bucket(id, &slot) && p->buckets[slot].used)
+		bool mapped = meter_flow_id_to_bucket(id, &slot);
+
+		if (mapped && p->buckets[slot].used)
 			continue;
 		ret = zx279133_native_plcr_binding_get(eth, id, &binding);
 		if (ret)
 			return ret;
-		if (binding.enabled)
+		if (binding.enabled) {
 			__set_bit(binding.profile, p->external_profiles);
+			if (mapped)
+				__set_bit(slot, p->external_buckets);
+		}
 	}
 	p->inventoried = true;
 	return 0;
@@ -251,21 +285,37 @@ static int zx279133_meter_alloc_range(struct zx279133_meter_pool *p,
 				      struct zte_nppt_meter **out_m)
 {
 	struct zte_nppt_plcr_binding binding;
-	unsigned int i;
+	unsigned int span, step, start, i;
+	u16 *cursor = NULL;
 	int ret;
 
-	for (i = first; i < end; i++) {
-		if (p->buckets[i].used)
+	if (first >= end)
+		return 0;
+	if (first == 0 && end == METER_FAST_BUCKETS)
+		cursor = &p->cursor_fast;
+	else if (first >= METER_BASE_BUCKETS)
+		cursor = &p->cursor_ext;
+
+	span = end - first;
+	start = (cursor && *cursor >= first && *cursor < end) ? *cursor : first;
+	for (step = 0, i = start; step < span; step++,
+	     i = (i + 1 < end) ? (i + 1) : first) {
+		if (p->buckets[i].used || test_bit(i, p->external_buckets))
 			continue;
 		ret = zx279133_native_plcr_binding_get(eth, meter_flow_id(i),
 						       &binding);
 		if (ret)
 			return ret;
-		if (!binding.enabled) {
-			*out_m = &p->buckets[i];
-			(*out_m)->bucket = i;
-			return 0;
+		if (binding.enabled) {
+			__set_bit(i, p->external_buckets);
+			__set_bit(binding.profile, p->external_profiles);
+			continue;
 		}
+		if (cursor)
+			*cursor = (i + 1 < end) ? (u16)(i + 1) : (u16)first;
+		*out_m = &p->buckets[i];
+		(*out_m)->bucket = i;
+		return 0;
 	}
 	return 0;
 }
@@ -296,6 +346,8 @@ static int meter_get(struct zx279133_meter_pool **pool,
 		*pool = kvzalloc(sizeof(**pool), GFP_KERNEL);
 		if (!*pool)
 			return -ENOMEM;
+		hash_init((*pool)->shared_ht);
+		(*pool)->cursor_ext = METER_BASE_BUCKETS;
 	}
 	p = *pool;
 
@@ -308,19 +360,21 @@ static int meter_get(struct zx279133_meter_pool **pool,
 			return ret;
 	}
 	if (scope && action_index) {
-		unsigned int limit = allow_extended ? METER_BUCKETS : end;
 		struct zte_nppt_plcr_profile q_wanted = *wanted_in;
+		struct zte_nppt_meter *shared;
+		u32 shash = meter_shared_hash(scope, action_index);
 
 		meter_quantize_profile(&q_wanted, 48U);
-		for (i = first; i < limit; i++) {
-			struct zte_nppt_meter *shared;
+		hash_for_each_possible(p->shared_ht, shared, shared_node,
+				       shash) {
+			bool in_range = (shared->bucket >= first &&
+					 shared->bucket < end) ||
+					(allow_extended &&
+					 shared->bucket >= METER_BASE_BUCKETS &&
+					 shared->bucket < METER_BUCKETS);
 
-			if (i == end && allow_extended) {
-				i = METER_BASE_BUCKETS - 1;
-				continue;
-			}
-			shared = &p->buckets[i];
-			if (!shared->used || shared->orphan_refs >= shared->refs ||
+			if (!in_range || !shared->used ||
+			    shared->orphan_refs >= shared->refs ||
 			    shared->scope != scope ||
 			    shared->action_index != action_index)
 				continue;
@@ -415,6 +469,11 @@ static int meter_get(struct zx279133_meter_pool **pool,
 	if (!binding.enabled || binding.profile != id) {
 		ret = -EIO;
 		goto rollback;
+	}
+	if (scope && action_index) {
+		hash_add(p->shared_ht, &m->shared_node,
+			 meter_shared_hash(scope, action_index));
+		m->hashed = true;
 	}
 	*out = m;
 	return 0;

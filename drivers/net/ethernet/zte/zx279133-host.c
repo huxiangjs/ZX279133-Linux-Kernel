@@ -198,7 +198,7 @@ static void zx279133_host_entry_build_full(u32 *w, const u8 *mac, u16 port,
 	/*
 	 * Inline SDT9 row -> PPU response 0x24 (6-bit downward shift in w[0]):
 	 *  - bits 33:28 (w[1][1:0]:w[0][31:28]) -> 0x24[27:22]: port (0 = PON)
-	 *  - bits 19:16 (w[0][19:16])           -> 0x24[13:10]: D-13 l2_br_mask
+	 *  - bits 19:16 (w[0][19:16])           -> 0x24[13:10]: zfp-l2b l2_br_mask
 	 *  - bits 15:4  (w[0][15:4])            -> 0x24[9:0]+ : MAC rate-limit
 	 *  - w[1][22:5]                         -> 18-bit SE HW 1-bit age_idx
 	 *    (OEM np.ko:__se_hash_table_set_by_sdt_info @ 0x835e8..0x8392c)
@@ -1317,7 +1317,7 @@ static int zx279133_hosts_fdb_event(struct notifier_block *nb,
 			learning_ok = info->added_by_user ||
 				      br_port_flag_is_set(dev, BR_LEARNING);
 			/*
-			 * D-13 / D-21 forward unicast L2 frames entirely in PPU
+			 * zfp-l2b / zfp-l2b-wifi forward unicast L2 frames entirely in PPU
 			 * hardware, so software br_fdb receives zero unicast
 			 * refreshes and fires ageing DEL after 300s. Preserve
 			 * active NPU bridge FDB entries across SW ageing while
@@ -1701,7 +1701,7 @@ int zx279133_host_limit(struct zx279133_host_manager *manager,
 	/* The existing inline SDT9 row maps OEM response port bit 54 to
 	 * row bit 28 (the same 26-bit shift for adjacent action fields).
 	 * OEM mac_table_add: source enable=31, destination=30, index=32..41.
-	 * Preserve both port/MAC/VID and D-13 l2_br_mask fields.
+	 * Preserve both port/MAC/VID and zfp-l2b l2_br_mask fields.
 	 */
 	zx279133_host_entry_build_full(words, host->mac, host->port,
 				       host->l2_br_mask, slot, upload,
@@ -1727,4 +1727,38 @@ void zx279133_host_watch(struct zx279133_host_manager *manager,
 	else
 		eth_zero_addr(manager->policy_watch[slot]);
 	spin_unlock_bh(&manager->event_lock);
+}
+
+u32 zx279133_hosts_flush_roam_mac(struct zx279133_host_manager *manager,
+				  const u8 *mac, u16 vid, bool all_backhaul)
+{
+	u32 flushed = 0;
+	unsigned int i;
+
+	if (!manager)
+		return 0;
+
+	spin_lock_bh(&manager->event_lock);
+	if (manager->l2_fdb_cache) {
+		for (i = 0; i < ZX279133_L2_FDB_CACHE_MAX; i++) {
+			struct zx279133_l2_fdb_rec *r = &manager->l2_fdb_cache[i];
+
+			if (!r->used)
+				continue;
+			if (!all_backhaul &&
+			    (!mac || !ether_addr_equal(r->mac, mac)))
+				continue;
+			if (vid && r->vid != vid)
+				continue;
+			r->used = false;
+			r->aged_in_sw = false;
+			r->is_static = false;
+			flushed++;
+		}
+	}
+	spin_unlock_bh(&manager->event_lock);
+
+	zx279133_hosts_queue_l2_sync_ext(manager);
+	zx279133_hosts_queue_sync_ext(manager);
+	return flushed;
 }

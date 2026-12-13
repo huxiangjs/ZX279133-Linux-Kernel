@@ -70,23 +70,23 @@ struct zx279133_lan_service_ops {
 			    bool wan);
 	int (*vlan_sync)(struct zx279133_lan_service *service,
 			 const unsigned long *vids);
-	int (*sg351_ge_register)(struct zx279133_lan_service *service,
+	int (*ge_register)(struct zx279133_lan_service *service,
 				 u8 port_idx, u8 mac_idx, u8 hw_port,
 				 struct net_device *ndev);
-	void (*sg351_ge_unregister)(struct zx279133_lan_service *service,
+	void (*ge_unregister)(struct zx279133_lan_service *service,
 				   u8 port_idx);
-	int (*sg351_ge_open)(struct zx279133_lan_service *service, u8 port_idx);
-	void (*sg351_ge_stop)(struct zx279133_lan_service *service, u8 port_idx);
-	void (*sg351_ge_link_up)(struct zx279133_lan_service *service,
+	int (*ge_open)(struct zx279133_lan_service *service, u8 port_idx);
+	void (*ge_stop)(struct zx279133_lan_service *service, u8 port_idx);
+	void (*ge_link_up)(struct zx279133_lan_service *service,
 				 u8 mac_idx, int speed, int duplex);
-	void (*sg351_ge_link_down)(struct zx279133_lan_service *service,
+	void (*ge_link_down)(struct zx279133_lan_service *service,
 				   u8 mac_idx);
-	netdev_tx_t (*sg351_ge_xmit)(struct zx279133_lan_service *service,
+	netdev_tx_t (*ge_xmit)(struct zx279133_lan_service *service,
 				     struct sk_buff *skb,
 				     struct net_device *ndev, u8 hw_port);
-	void __iomem *(*sg351_get_nppt_base)(struct zx279133_lan_service *service);
-	void (*sg351_ge_rx_mode)(struct zx279133_lan_service *service);
-	int (*sg351_ge_vlan_update)(struct zx279133_lan_service *service,
+	void __iomem *(*get_nppt_base)(struct zx279133_lan_service *service);
+	void (*ge_rx_mode)(struct zx279133_lan_service *service);
+	int (*ge_vlan_update)(struct zx279133_lan_service *service,
 				    __be16 proto, u16 vid, bool add);
 };
 
@@ -248,19 +248,19 @@ zx279133_lan_service_netdev_setup_tc(struct zx279133_lan_service *service,
 }
 
 static inline void
-zx279133_lan_service_sg351_rx_mode(struct zx279133_lan_service *service)
+zx279133_lan_service_ge_rx_mode(struct zx279133_lan_service *service)
 {
-	if (service && service->ops && service->ops->sg351_ge_rx_mode)
-		service->ops->sg351_ge_rx_mode(service);
+	if (service && service->ops && service->ops->ge_rx_mode)
+		service->ops->ge_rx_mode(service);
 }
 
 static inline int
-zx279133_lan_service_sg351_vlan_update(struct zx279133_lan_service *service,
+zx279133_lan_service_ge_vlan_update(struct zx279133_lan_service *service,
 				       __be16 proto, u16 vid, bool add)
 {
-	if (!service || !service->ops || !service->ops->sg351_ge_vlan_update)
+	if (!service || !service->ops || !service->ops->ge_vlan_update)
 		return 0;
-	return service->ops->sg351_ge_vlan_update(service, proto, vid, add);
+	return service->ops->ge_vlan_update(service, proto, vid, add);
 }
 
 static inline void

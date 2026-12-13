@@ -140,6 +140,12 @@ enum zx279133_flow_port zte_nppt_dev_vlan_port_pon(struct zte_nppt *np,
 						   struct net_device *dev,
 						   u16 vid, u8 pcp, u16 *port,
 						   u8 *pon_tcont, int *pon_rc);
+enum zx279133_flow_port zte_nppt_dev_vlan_port_pon_vid(struct zte_nppt *np,
+						       struct net_device *dev,
+						       u16 vid, u8 pcp,
+						       u16 *port, u8 *pon_tcont,
+						       u16 *pon_wire_vid,
+						       int *pon_rc);
 int zte_nppt_flow_ready(struct zte_nppt *np);
 
 /* VID0 LAN Host format only; no VLAN-aware FDB or automatic learning ABI. */
@@ -188,15 +194,18 @@ void zte_nppt_seddr_port_hint_set(struct zte_nppt *np, u16 dport, u8 hint);
 void zte_nppt_seddr_flow_qos_sync(struct zte_nppt *np, u16 slot,
 				  u8 queue, u16 plcr_id, bool valid);
 u64 zte_nppt_seddr_port_hits(struct zte_nppt *np);
+bool zte_nppt_wan_mac_admitted(struct zte_nppt *np, const u8 *mac);
 
 struct zte_npu_qos_status;
 struct zte_npu_qos_op_req;
 struct zte_npu_wan_ports_req;
 struct zte_npu_tun_op_req;
+struct zte_npu_mesh_roam_req;
 int zte_nppt_qos_status(struct zte_nppt *np, struct zte_npu_qos_status *st);
 int zte_nppt_qos_op(struct zte_nppt *np, const struct zte_npu_qos_op_req *req);
 int zte_nppt_sync_wan_ports(struct zte_nppt *np, struct zte_npu_wan_ports_req *req);
 int zte_nppt_tun_op(struct zte_nppt *np, struct zte_npu_tun_op_req *req);
+int zte_nppt_mesh_roam_flush(struct zte_nppt *np, struct zte_npu_mesh_roam_req *req);
 bool zte_nppt_is_wifi_dev(struct zte_nppt *np, struct net_device *dev);
 bool zte_nppt_is_vport_dev(struct zte_nppt *np, struct net_device *dev);
 void zte_nppt_rx_flow_get(struct zte_nppt *np);

@@ -12,6 +12,8 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_mdio.h>
+#include <linux/of_net.h>
+#include <linux/phy.h>
 #include <linux/regmap.h>
 #include <linux/spi/spi.h>
 #include <linux/uaccess.h>
@@ -418,7 +420,20 @@ static int zx201_configure_cpu_port(struct regmap *map)
 	return zx201_mac_configure(map, ZX201_INNERPORT_MAC, 0);
 }
 
-static int zx201_configure_rj45_phy(struct device *dev)
+static phy_interface_t zx201_get_rj45_phy_mode(struct device *dev)
+{
+	phy_interface_t iface = PHY_INTERFACE_MODE_2500BASEX;
+
+	if (!of_get_phy_mode(dev->of_node, &iface) &&
+	    (iface == PHY_INTERFACE_MODE_2500BASEX ||
+	     iface == PHY_INTERFACE_MODE_SGMII ||
+	     iface == PHY_INTERFACE_MODE_1000BASEX))
+		return iface;
+
+	return PHY_INTERFACE_MODE_2500BASEX;
+}
+
+static int zx201_configure_rj45_phy(struct device *dev, phy_interface_t iface)
 {
 	struct device_node *node;
 	struct phy_device *phydev;
@@ -439,7 +454,7 @@ static int zx201_configure_rj45_phy(struct device *dev)
 		ret = 0; /* netdev owns PHY init once attached */
 		goto out;
 	}
-	phydev->interface = PHY_INTERFACE_MODE_2500BASEX;
+	phydev->interface = iface;
 	ret = phy_init_hw(phydev);
 	if (ret)
 		goto out;
@@ -470,7 +485,7 @@ static int zx201_configure_rj45_port(struct regmap *map)
 	ret = regmap_set_bits(map, ZX201_RJ45_UNI_CTRL, BIT(0));
 	if (ret)
 		return ret;
-	/* The RTL8221B may start sending after this port is configured. */
+	/* External 2.5G PHY (RTL8221B/YT8821/GPY211/EN8811H) starts PCS sync here. */
 	ret = regmap_read_poll_timeout(map, ZX201_RJ45_PLL_STATUS, val,
 				       (val & ZX201_RJ45_PLL_LOCK) == ZX201_RJ45_PLL_LOCK,
 				       200, 250000);
@@ -585,6 +600,95 @@ static ssize_t miniolt_gpon_counters_show(struct device *dev,
 }
 static DEVICE_ATTR_ADMIN_RO(miniolt_gpon_counters);
 
+static bool zx201_phy_is_realtek_2g5(const struct phy_device *phydev)
+{
+	u32 id = phydev->phy_id;
+
+	if (!id && phydev->is_c45)
+		id = phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD];
+	return (id & 0xfffffff0U) == 0x001cc840U ||
+	       (id & 0xfffffff0U) == 0x001cc830U;
+}
+
+static int zx201_c45_generic_status_locked(struct phy_device *phydev,
+					   unsigned int *speed,
+					   bool *full_duplex)
+{
+	int stat, ctrl;
+
+	stat = __phy_read_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_STAT1);
+	if (stat >= 0 && !(stat & MDIO_STAT1_LSTATUS))
+		stat = __phy_read_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_STAT1);
+	if (stat < 0)
+		return stat;
+	if (!(stat & MDIO_STAT1_LSTATUS))
+		return 0;
+
+	*full_duplex = true;
+	ctrl = __phy_read_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_CTRL1);
+	if (ctrl < 0) {
+		*speed = SPEED_2500;
+		return 1;
+	}
+	if ((ctrl & MDIO_CTRL1_SPEEDSELEXT) == MDIO_CTRL1_SPEEDSELEXT) {
+		switch (ctrl & MDIO_CTRL1_SPEEDSEL) {
+		case MDIO_CTRL1_SPEED2_5G:
+			*speed = SPEED_2500;
+			break;
+		case MDIO_CTRL1_SPEED5G:
+			*speed = SPEED_5000;
+			break;
+		case MDIO_CTRL1_SPEED10G:
+			*speed = SPEED_10000;
+			break;
+		default:
+			*speed = SPEED_2500;
+			break;
+		}
+	} else if (ctrl & MDIO_PMA_CTRL1_SPEED1000) {
+		*speed = SPEED_1000;
+	} else if (ctrl & BMCR_SPEED100) {
+		*speed = SPEED_100;
+	} else {
+		*speed = SPEED_10;
+	}
+	return 1;
+}
+
+static int zx201_c22_generic_status_locked(struct phy_device *phydev,
+					   unsigned int *speed,
+					   bool *full_duplex)
+{
+	int bmsr, bmcr;
+
+	bmsr = __phy_read(phydev, MII_BMSR);
+	if (bmsr >= 0 && !(bmsr & BMSR_LSTATUS))
+		bmsr = __phy_read(phydev, MII_BMSR);
+	if (bmsr < 0)
+		return bmsr;
+	if (!(bmsr & BMSR_LSTATUS))
+		return 0;
+
+	bmcr = __phy_read(phydev, MII_BMCR);
+	if (bmcr < 0)
+		return bmcr;
+	*full_duplex = !!(bmcr & BMCR_FULLDPLX);
+	if (bmcr & BMCR_SPEED1000)
+		*speed = SPEED_1000;
+	else if (bmcr & BMCR_SPEED100)
+		*speed = SPEED_100;
+	else
+		*speed = SPEED_10;
+	return 1;
+}
+
+/*
+ * Vendor-neutral 2.5G/GE PHY link inspection:
+ * 1) Once lan1 netdev attaches via phylink/phylib, read the resolved state
+ *    under phydev->lock with zero competing MDIO page/MMD transactions
+ *    (supports RTL8221B/8226, YT8821, GPY211/215, EN8811H, 88Q2112, etc.).
+ * 2) Prior to netdev attachment, dispatch locked C45/C22 status probes.
+ */
 static int zx201_rj45_phy_status(struct device *dev, unsigned int *speed,
 				bool *full_duplex)
 {
@@ -601,36 +705,62 @@ static int zx201_rj45_phy_status(struct device *dev, unsigned int *speed,
 	if (!phydev)
 		return -ENODEV;
 
-	/* The Realtek copper link bit is latched low. */
-	ret = phy_read_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_LINK_STATUS);
-	if (ret >= 0 && !(ret & RTL8221B_LINK_UP))
-		ret = phy_read_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_LINK_STATUS);
-	link = ret >= 0 && (ret & RTL8221B_LINK_UP);
-	if (link)
-		ret = phy_read_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_PHY_STATUS);
-	put_device(&phydev->mdio.dev);
-	if (ret < 0)
-		return ret;
-	if (!link)
-		return 0;
-
-	*full_duplex = ret & RTL8221B_FULL_DUPLEX;
-	switch (ret & RTL8221B_SPEED_MASK) {
-	case 0x0000:
-		*speed = SPEED_10;
-		break;
-	case 0x0010:
-		*speed = SPEED_100;
-		break;
-	case 0x0020:
-		*speed = SPEED_1000;
-		break;
-	case 0x0210:
-		*speed = SPEED_2500;
-		break;
+	mutex_lock(&phydev->lock);
+	if (phydev->attached_dev) {
+		if (!phydev->link) {
+			ret = 0;
+		} else {
+			*speed = phydev->speed > 0 ? (unsigned int)phydev->speed : 0U;
+			*full_duplex = (phydev->duplex == DUPLEX_FULL);
+			ret = 1;
+		}
+		goto out_unlock;
 	}
 
-	return 1;
+	if (zx201_phy_is_realtek_2g5(phydev)) {
+		ret = __phy_read_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_LINK_STATUS);
+		if (ret >= 0 && !(ret & RTL8221B_LINK_UP))
+			ret = __phy_read_mmd(phydev, MDIO_MMD_VEND2,
+					     RTL8221B_LINK_STATUS);
+		link = ret >= 0 && (ret & RTL8221B_LINK_UP);
+		if (link)
+			ret = __phy_read_mmd(phydev, MDIO_MMD_VEND2,
+					     RTL8221B_PHY_STATUS);
+		if (ret < 0)
+			goto out_unlock;
+		if (!link) {
+			ret = 0;
+			goto out_unlock;
+		}
+		*full_duplex = !!(ret & RTL8221B_FULL_DUPLEX);
+		switch (ret & RTL8221B_SPEED_MASK) {
+		case 0x0000:
+			*speed = SPEED_10;
+			break;
+		case 0x0010:
+			*speed = SPEED_100;
+			break;
+		case 0x0020:
+			*speed = SPEED_1000;
+			break;
+		case 0x0210:
+			*speed = SPEED_2500;
+			break;
+		default:
+			*speed = SPEED_2500;
+			break;
+		}
+		ret = 1;
+	} else if (phydev->is_c45) {
+		ret = zx201_c45_generic_status_locked(phydev, speed, full_duplex);
+	} else {
+		ret = zx201_c22_generic_status_locked(phydev, speed, full_duplex);
+	}
+
+out_unlock:
+	mutex_unlock(&phydev->lock);
+	put_device(&phydev->mdio.dev);
+	return ret;
 }
 
 static ssize_t ethernet_links_show(struct device *dev,
@@ -864,9 +994,9 @@ static int zx201_probe(struct spi_device *spi)
 		dev_info(&spi->dev, "ZX279201 management interface, chip ID %08x\n", id);
 	}
 
-	ret = zx201_configure_rj45_phy(&spi->dev);
+	ret = zx201_configure_rj45_phy(&spi->dev, zx201_get_rj45_phy_mode(&spi->dev));
 	if (ret)
-		return dev_err_probe(&spi->dev, ret, "RJ45 PHY 2500BASE-X setup failed\n");
+		return dev_err_probe(&spi->dev, ret, "RJ45 2.5G/GE PHY setup failed\n");
 	ret = devm_add_action_or_reset(&spi->dev, zx201_disable_ports, regmap);
 	if (ret)
 		return ret;

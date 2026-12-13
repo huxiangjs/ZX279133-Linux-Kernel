@@ -456,7 +456,7 @@ static void zte_woe_133_program_mt7916_fmt(struct zte_woe_dev *w)
 	/*
 	 * OEM np.ko:woeRxSetupMT7915 (0x1c0dc): keep BIT(1) rxd_swap_en |
 	 * BIT(0) dmad_swap_en enabled so RXQM byte-swaps MT7916 LE 16B RXDMAD
-	 * and 80B RXD into BE32 PPU SRAM 0x1902..0x1971 (preventing D-16b
+	 * and 80B RXD into BE32 PPU SRAM 0x1902..0x1971 (preventing zfp-woe-mtk-rx
 	 * PC 7304 trap62 reason=0x17 on PKT_TYPE_NORMAL).
 	 */
 	writel(ZTE_WOE_RX_SWAP_DEFAULT, w->base + ZX133_WOE_RX_BITMAP_EN);

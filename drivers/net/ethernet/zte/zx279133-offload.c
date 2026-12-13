@@ -6,6 +6,7 @@
 #include <linux/jhash.h>
 #include <linux/capability.h>
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/etherdevice.h>
 #include <linux/ip.h>
 #include <linux/if_bridge.h>
@@ -29,8 +30,11 @@
 
 #include <net/dsa.h>
 #include <net/flow_offload.h>
+#include <net/addrconf.h>
 #include <net/ip_tunnels.h>
 #include <net/ipv6.h>
+#include <net/neighbour.h>
+#include <net/netevent.h>
 #include <net/netfilter/nf_flow_table.h>
 #include <net/pkt_cls.h>
 
@@ -87,9 +91,14 @@ MODULE_PARM_DESC(nat66_trace, "Trace NAT66 address rewrite actions");
 static bool tun_4in6_offload = true;
 module_param(tun_4in6_offload, bool, 0644);
 MODULE_PARM_DESC(tun_4in6_offload, "Admit IPv4-in-IPv6 (DS-Lite/IPIP6/MAP-E) hardware offload rules");
-static bool experimental_4in6_pppoe;
-module_param(experimental_4in6_pppoe, bool, 0644);
-MODULE_PARM_DESC(experimental_4in6_pppoe, "Allow stacked PPPoE + 4in6 hardware offload rules");
+static bool tun_4in6_pppoe = true;
+module_param(tun_4in6_pppoe, bool, 0644);
+MODULE_PARM_DESC(tun_4in6_pppoe, "Admit stacked PPPoE + 4in6 hardware offload rules (default: Y)");
+module_param_named(experimental_4in6_pppoe, tun_4in6_pppoe, bool, 0644);
+MODULE_PARM_DESC(experimental_4in6_pppoe, "Compatibility alias for tun_4in6_pppoe");
+static bool tun_4in6_preserve_flowlabel;
+module_param(tun_4in6_preserve_flowlabel, bool, 0644);
+MODULE_PARM_DESC(tun_4in6_preserve_flowlabel, "Preserve per-flow IPv6 flowlabel in 4in6 WANID profiles instead of normalizing to 0");
 static bool multi_port_queues;
 module_param(multi_port_queues, bool, 0644);
 MODULE_PARM_DESC(multi_port_queues, "Enable multi-queue SQM hashing on multi-port PON boards (disabled pre-32M; flat Q0)");
@@ -237,6 +246,8 @@ struct zx279133_flow_spec {
 	u16 egress_mtu;
 	u16 gemport;
 	u16 pppoe_sid;
+	u16 pon_host_vid;
+	u16 pon_wire_vid;
 	u8 ip_proto;
 	u8 tun_4in6;
 	u8 nat_users;
@@ -351,11 +362,38 @@ struct zx279133_flow_offload {
 	bool mac_global_owned;
 	bool mac_global_saved;
 	struct list_head instance_node;
+	bool instance_linked;
 	struct delayed_work addr_work;
 	spinlock_t addr_lock;
 	__be32 dead_v4[8];
 	u8 dead_v4_count;
 	bool dead_v4_overflow;
+	struct in6_addr dead_v6[16];
+	u8 dead_v6_plen[16];
+	u8 dead_v6_count;
+	bool dead_v6_overflow;
+	u8 dead_mac[8][ETH_ALEN];
+	u8 dead_mac_count;
+	struct zx279133_neigh_ev {
+		u8 family;
+		bool valid;
+		u8 ha[ETH_ALEN];
+		union {
+			__be32 v4;
+			struct in6_addr v6;
+		};
+	} neigh_ev[16];
+	u8 neigh_ev_count;
+	struct zx279133_neigh_known {
+		u8 family;
+		bool used;
+		u8 ha[ETH_ALEN];
+		union {
+			__be32 v4;
+			struct in6_addr v6;
+		};
+	} neigh_known[64];
+	u8 neigh_known_cursor;
 };
 
 static DEFINE_MUTEX(zx279133_offload_instances_lock);
@@ -714,7 +752,7 @@ static void zx279133_fast_response_build(u8 *fast,
 		if (spec->egress == ZX279133_FLOW_PORT_WAN && data->pon_tcont)
 			qid9 |= ((u16)(data->pon_tcont & GENMASK(5, 0))) << 3;
 		else if (spec->wifi_sqm_qos)
-			/* SPR[16][24]=1 marks D-17b SQM->WMM QoS on Wi-Fi egress only */
+			/* SPR[16][24]=1 marks zfp-wmm SQM->WMM QoS on Wi-Fi egress only */
 			qid9 |= BIT(8);
 		fast[28] = qid9 & 0xff;
 		fast[29] |= (qid9 >> 8) & BIT(0);
@@ -1043,6 +1081,15 @@ static inline void zx279133_encode_ipv6_words(const struct in6_addr *addr,
 	words[0] = get_unaligned_be32(&addr->s6_addr[12]);
 }
 
+static inline void zx279133_decode_ipv6_words(const u32 words[4],
+					      struct in6_addr *addr)
+{
+	put_unaligned_be32(words[3], &addr->s6_addr[0]);
+	put_unaligned_be32(words[2], &addr->s6_addr[4]);
+	put_unaligned_be32(words[1], &addr->s6_addr[8]);
+	put_unaligned_be32(words[0], &addr->s6_addr[12]);
+}
+
 static inline void zx279133_encode_dslite_hl(u8 hoplimit, u8 tclass,
 					     u32 flowlabel, u32 hl_words[2])
 {
@@ -1362,8 +1409,9 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 						   spec->tun_dipv6);
 			zx279133_encode_dslite_hl(act->tunnel->key.ttl ?: 64,
 						  act->tunnel->key.tos,
-						  be32_to_cpu(act->tunnel->key.label) &
-						  0xfffffU,
+						  READ_ONCE(tun_4in6_preserve_flowlabel) ?
+						  (be32_to_cpu(act->tunnel->key.label) &
+						   0xfffffU) : 0U,
 						  spec->tun_hl);
 			spec->tun_4in6 = ZX279133_WANID_4IN6_ENCAP;
 			spec->nat_users |= ZX279133_WANID_USER_4IN6;
@@ -1539,19 +1587,49 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 	 * as when one of them serves as a second WAN.
 	 */
 	{
+		u16 host_egress_vid = zx279133_vlan_egress_vid(data);
+		u16 pon_wire_vid = 0;
 		int pon_rc = 0;
 
-		*egress = zte_nppt_dev_vlan_port_pon(
-			offload->np, odev, zx279133_vlan_egress_vid(data),
+		*egress = zte_nppt_dev_vlan_port_pon_vid(
+			offload->np, odev, host_egress_vid,
 			data->vlan_push ?
 				((data->vlan_tci & VLAN_PRIO_MASK) >>
 				 VLAN_PRIO_SHIFT) :
 				0,
-			gemport, &data->pon_tcont, &pon_rc);
+			gemport, &data->pon_tcont, &pon_wire_vid, &pon_rc);
 		if (*egress == ZX279133_FLOW_PORT_WAN &&
 		    data->pon_tcont == ZX279133_PON_TCONT_SSCH_WAN) {
 			spec->wan_egress_ssch = true;
 			data->pon_tcont = 0;
+		}
+		if (*egress == ZX279133_FLOW_PORT_WAN && !pon_rc &&
+		    pon_wire_vid) {
+			if (!zx279133_vlan_enabled(offload->np) ||
+			    (*ipv6 ? !v6_vlan_ok :
+			     !zx279133_wan_vlan_enabled(offload->np))) {
+				NL_SET_ERR_MSG_MOD(f->common.extack,
+					"NPPT PON OMCI VLAN translation requires active VID keys");
+				return -EOPNOTSUPP;
+			}
+			if (data->vlan.edit == ZX_VLAN_KEEP &&
+			    !data->vlan.tagged) {
+				data->vlan.edit = ZX_VLAN_PUSH;
+				data->vlan.tci = pon_wire_vid;
+			} else if (data->vlan.edit == ZX_VLAN_POP ||
+				   (data->vlan.edit == ZX_VLAN_KEEP &&
+				    data->vlan.tagged)) {
+				data->vlan.edit = ZX_VLAN_REPLACE;
+				data->vlan.tci = pon_wire_vid;
+			} else {
+				data->vlan.tci =
+					(data->vlan.tci & ~VLAN_VID_MASK) |
+					pon_wire_vid;
+			}
+			data->vlan_push = true;
+			data->vlan_tci = data->vlan.tci;
+			spec->pon_host_vid = host_egress_vid;
+			spec->pon_wire_vid = pon_wire_vid;
 		}
 		if (*egress == ZX279133_FLOW_PORT_WAN && pon_rc == -EAGAIN) {
 			NL_SET_ERR_MSG_MOD(f->common.extack,
@@ -1570,7 +1648,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 			return -EOPNOTSUPP;
 		}
 		/*
-		 * D-17b: single-pass multi_port L3 Wi-Fi egress carries SQM hw_q
+		 * zfp-wmm: single-pass multi_port L3 Wi-Fi egress carries SQM hw_q
 		 * in SPR[16][18:16] and valid marker in SPR[16][24] (fast[29] BIT(0)).
 		 * Strictly gated off for wired LAN, PON WAN, and non-multi_port boards.
 		 */
@@ -1791,6 +1869,8 @@ static bool zx279133_flow_spec_equal(const struct zx279133_flow_spec *a,
 	       a->nat_users == b->nat_users &&
 	       a->ingress == b->ingress && a->egress == b->egress &&
 	       a->gemport == b->gemport && a->pppoe_sid == b->pppoe_sid &&
+	       a->pon_host_vid == b->pon_host_vid &&
+	       a->pon_wire_vid == b->pon_wire_vid &&
 	       a->ip_proto == b->ip_proto && a->ipv6 == b->ipv6 &&
 	       a->multi_port == b->multi_port &&
 	       a->wan_egress_ssch == b->wan_egress_ssch &&
@@ -1895,16 +1975,16 @@ static bool zx279133_flow_spec_same_forwarding(const struct zx279133_flow_spec *
 	       a->nat_users == b->nat_users &&
 	       a->ingress == b->ingress && a->egress == b->egress &&
 	       a->gemport == b->gemport && a->pppoe_sid == b->pppoe_sid &&
+	       a->pon_host_vid == b->pon_host_vid &&
+	       a->pon_wire_vid == b->pon_wire_vid &&
 	       a->ip_proto == b->ip_proto && a->ipv6 == b->ipv6 &&
 	       a->multi_port == b->multi_port &&
 	       a->wan_egress_ssch == b->wan_egress_ssch;
 }
 
 static int zx279133_flow_update_qos_inplace(struct zx279133_flow_offload *offload,
-					    struct zx279133_flow_block *block,
 					    struct zx279133_flow_entry *peer,
 					    struct zx279133_flow_spec *new_spec,
-					    struct flow_cls_offload *f,
 					    u16 stat, bool has_stat)
 {
 	struct zte_nppt_meter *new_meter = NULL, *old_meter = peer->meter;
@@ -1912,7 +1992,7 @@ static int zx279133_flow_update_qos_inplace(struct zx279133_flow_offload *offloa
 	u32 ikey[ZX279133_FAST_IKEY_SIZE / sizeof(u32)];
 	u32 table[ZX279133_ZCAM_ENTRY_SIZE / sizeof(u32)];
 	unsigned int table_words;
-	bool same_police;
+	bool same_police, seddr_synced = false;
 	int ret;
 
 	same_police = peer->spec.data.police_set == new_spec->data.police_set &&
@@ -1935,7 +2015,7 @@ static int zx279133_flow_update_qos_inplace(struct zx279133_flow_offload *offloa
 		    timing.packet_offset != 24 || timing.loose_length != 16000)
 			return -EOPNOTSUPP;
 		ret = zte_nppt_meter_get(offload->np, &new_spec->data.police,
-					 dev_net(block->ndev),
+					 read_pnet(&peer->net),
 					 new_spec->data.police_index, &new_meter);
 		if (ret)
 			return ret;
@@ -1969,6 +2049,14 @@ static int zx279133_flow_update_qos_inplace(struct zx279133_flow_offload *offloa
 			if (ret)
 				goto err_put_new_meter;
 		}
+		zte_nppt_seddr_flow_qos_sync(
+			offload->np, peer->ikey,
+			new_spec->data.egress_queue,
+			new_spec->data.police_set ?
+				new_spec->data.meter_flow_id : 0,
+			true);
+		dma_wmb();
+		seddr_synced = true;
 		memcpy(ikey, fast, sizeof(ikey));
 		ret = zte_nppt_ikey_write(offload->np, peer->ikey, ikey);
 		if (ret) {
@@ -1992,13 +2080,6 @@ static int zx279133_flow_update_qos_inplace(struct zx279133_flow_offload *offloa
 	}
 	peer->meter = new_meter;
 	peer->spec = *new_spec;
-	if (!peer->full)
-		zte_nppt_seddr_flow_qos_sync(
-			offload->np, peer->ikey,
-			peer->spec.data.egress_queue,
-			peer->spec.data.police_set ?
-				peer->spec.data.meter_flow_id : 0,
-			true);
 	return 0;
 
 err_restore_ikey:
@@ -2019,6 +2100,15 @@ err_restore_table:
 						ARRAY_SIZE(ikey) * 2);
 	}
 err_put_new_meter:
+	if (seddr_synced && !peer->full) {
+		zte_nppt_seddr_flow_qos_sync(
+			offload->np, peer->ikey,
+			peer->spec.data.egress_queue,
+			peer->spec.data.police_set ?
+				peer->spec.data.meter_flow_id : 0,
+			true);
+		dma_wmb();
+	}
 	if (!same_police && new_meter) {
 		if (zte_nppt_meter_put(offload->np, new_meter))
 			zte_nppt_meter_abandon(offload->np, new_meter);
@@ -2073,7 +2163,7 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
 	struct net_device *bind_dev = block->ndev;
 	struct zx279133_wanid_profile profile = {};
 	struct zx279133_flow_spec spec = {};
-	struct zx279133_flow_entry *entry, *peer;
+	struct zx279133_flow_entry *entry, *peer, *pon_up_peer = NULL;
 	u8 fast[ZX279133_FAST_DATA_SIZE];
 	u32 ikey[ZX279133_FAST_IKEY_SIZE / sizeof(u32)];
 	u32 table[ZX279133_ZCAM_ENTRY_SIZE / sizeof(u32)];
@@ -2149,9 +2239,49 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
 		zx279133_fast_reply_key_build(entry->reply_key, &entry->spec,
 			(spec.ipv6 ? zx279133_ipv6_vlan_enabled(offload->np) :
 				     zx279133_wan_vlan_enabled(offload->np)) ?
-			zx279133_vlan_egress_vid(&spec.data) : 0);
+			(spec.pon_wire_vid ? spec.pon_host_vid :
+			 zx279133_vlan_egress_vid(&spec.data)) : 0);
 
 	mutex_lock(&offload->lock);
+	if (!entry->upstream && spec.ingress == ZX279133_FLOW_PORT_WAN) {
+		struct zx279133_flow_entry *up;
+		bool wan_vid_key = spec.ipv6 ?
+			zx279133_ipv6_vlan_enabled(offload->np) :
+			zx279133_wan_vlan_enabled(offload->np);
+
+		up = rhashtable_lookup_fast(&offload->reply_flows, entry->key,
+					    zx279133_flow_reply_ht_params);
+		if (up && !up->retired && !up->refused &&
+		    up->fblock == block->fblock && up->spec.pon_wire_vid &&
+		    (spec.data.vlan.tagged ? spec.data.vlan.vid : 0) ==
+		    up->spec.pon_host_vid) {
+			if (!spec.data.vlan.tagged) {
+				spec.data.vlan.tagged = true;
+				spec.data.vlan.vid = up->spec.pon_wire_vid;
+				if (spec.data.vlan.edit == ZX_VLAN_KEEP)
+					spec.data.vlan.edit = ZX_VLAN_POP;
+				else if (spec.data.vlan.edit == ZX_VLAN_PUSH)
+					spec.data.vlan.edit = ZX_VLAN_REPLACE;
+			} else {
+				spec.data.vlan.vid = up->spec.pon_wire_vid;
+				if (spec.data.vlan.edit == ZX_VLAN_KEEP) {
+					spec.data.vlan.edit = ZX_VLAN_REPLACE;
+					spec.data.vlan.tci =
+						up->spec.pon_host_vid;
+					spec.data.vlan_push = true;
+					spec.data.vlan_tci =
+						up->spec.pon_host_vid;
+				}
+			}
+			spec.pon_host_vid = up->spec.pon_host_vid;
+			spec.pon_wire_vid = up->spec.pon_wire_vid;
+			entry->spec = spec;
+			zx279133_fast_key_vid(entry->key,
+					      wan_vid_key ?
+					      spec.data.vlan.vid : 0);
+			pon_up_peer = up;
+		}
+	}
 	peer = xa_load(&offload->flows, f->cookie);
 	if (peer) {
 		if (!peer->retired && peer->stale) {
@@ -2163,7 +2293,12 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
 		if (!peer->retired && peer->fblock == block->fblock &&
 		    zx279133_flow_spec_equal(&peer->spec, &entry->spec)) {
 			if (peer->refused) {
-				if (peer->tun_4in6)
+				if (peer->spec.egress == ZX279133_FLOW_PORT_WAN &&
+				    !zte_nppt_wan_mac_admitted(offload->np,
+							       peer->spec.data.eth.h_source))
+					NL_SET_ERR_MSG_MOD(f->common.extack,
+						"WAN local MAC exceeds 8 hardware SPA_ONU_MAC slots");
+				else if (peer->tun_4in6)
 					NL_SET_ERR_MSG_MOD(f->common.extack,
 						"stacked PPPoE + 4in6 offload is disabled");
 				else
@@ -2200,8 +2335,8 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
 					has_stat = true;
 				}
 			}
-			ret = zx279133_flow_update_qos_inplace(offload, block,
-							       peer, &entry->spec, f,
+			ret = zx279133_flow_update_qos_inplace(offload, peer,
+							       &entry->spec,
 							       stat, has_stat);
 			if (!ret) {
 				if (ng)
@@ -2231,15 +2366,23 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
 	 */
 	if ((entry->lan_routed && spec.pppoe_sid) ||
 	    (spec.tun_4in6 && spec.pppoe_sid &&
-	     !READ_ONCE(experimental_4in6_pppoe))) {
-		if (spec.tun_4in6)
+	     !READ_ONCE(tun_4in6_pppoe)) ||
+	    (spec.egress == ZX279133_FLOW_PORT_WAN &&
+	     !zte_nppt_wan_mac_admitted(offload->np,
+					spec.data.eth.h_source))) {
+		if (spec.egress == ZX279133_FLOW_PORT_WAN &&
+		    !zte_nppt_wan_mac_admitted(offload->np,
+					       spec.data.eth.h_source))
+			NL_SET_ERR_MSG_MOD(f->common.extack,
+				"WAN local MAC exceeds 8 hardware SPA_ONU_MAC slots");
+		else if (spec.tun_4in6)
 			NL_SET_ERR_MSG_MOD(f->common.extack,
 					   "stacked PPPoE + 4in6 offload is disabled");
 		else
 			NL_SET_ERR_MSG_MOD(f->common.extack,
 					   "PPPoE LAN route is unsupported");
 		entry->refused = true;
-		entry->pppoe = true;
+		entry->pppoe = !!spec.pppoe_sid;
 		ret = xa_err(xa_store(&offload->flows, f->cookie, entry,
 				      GFP_KERNEL));
 		if (ret) {
@@ -2297,7 +2440,8 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
 		 * comes first: the hardware matches PPPoE frames by the inner
 		 * tuple and would pass them to the LAN still encapsulated.
 		 */
-		peer = rhashtable_lookup_fast(&offload->reply_flows, entry->key,
+		peer = pon_up_peer ?:
+		       rhashtable_lookup_fast(&offload->reply_flows, entry->key,
 					      zx279133_flow_reply_ht_params);
 		ret = zx279133_flow_peer_validate(peer, block->fblock, block->flowtable,
 						  f->common.extack);
@@ -2322,7 +2466,7 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
 		}
 		pppoe = peer->pppoe;
 		if (pppoe && spec.tun_4in6 &&
-		    !READ_ONCE(experimental_4in6_pppoe)) {
+		    !READ_ONCE(tun_4in6_pppoe)) {
 			NL_SET_ERR_MSG_MOD(f->common.extack,
 				"stacked PPPoE + 4in6 offload is disabled");
 			ret = -EOPNOTSUPP;
@@ -2506,6 +2650,14 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
 			goto out_clear_ikey;
 		}
 	}
+	if (!entry->full) {
+		zte_nppt_seddr_flow_qos_sync(
+			offload->np, entry->ikey, entry->spec.data.egress_queue,
+			entry->spec.data.police_set ?
+				entry->spec.data.meter_flow_id : 0,
+			true);
+		dma_wmb();
+	}
 	table_words = full ? ARRAY_SIZE(table) : ARRAY_SIZE(ikey) * 2;
 	ret = zx279133_flow_table_write(offload, entry, table, table_words);
 	if (ret) {
@@ -2543,12 +2695,6 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
 			goto out_clear_ikey;
 		}
 	}
-	if (!entry->full)
-		zte_nppt_seddr_flow_qos_sync(
-			offload->np, entry->ikey, entry->spec.data.egress_queue,
-			entry->spec.data.police_set ?
-				entry->spec.data.meter_flow_id : 0,
-			true);
 	__module_get(THIS_MODULE);
 	entry->module_pinned = true;
 	entry->rx_counted = true;
@@ -2562,6 +2708,8 @@ out_clear_ikey:
 	if (entry->host && zte_nppt_host_put(offload->np, entry->host))
 		dev_warn(offload->dev, "Host cleanup retained a hardware resource\n");
 	if (!full) {
+		zte_nppt_seddr_flow_qos_sync(offload->np, entry->ikey, 0, 0,
+					     false);
 		memset(ikey, 0, sizeof(ikey));
 		zte_nppt_ikey_write(offload->np, entry->ikey, ikey);
 	}
@@ -2615,9 +2763,13 @@ zx279133_flow_entry_hw_clear(struct zx279133_flow_offload *offload,
 	if (ret)
 		return ret;
 	if (!entry->full) {
+		/* Drain in-flight PPU ME pipeline hits before clearing IKEY/SE-DDR. */
+		udelay(2);
 		ret = zte_nppt_ikey_write(offload->np, entry->ikey, ikey);
 		if (ret)
 			return ret;
+		zte_nppt_seddr_flow_qos_sync(offload->np, entry->ikey, 0, 0,
+					     false);
 	}
 
 	return 0;
@@ -3197,15 +3349,41 @@ static void zx279133_offload_ft_resync_fn(struct work_struct *work)
 }
 static DECLARE_WORK(zx279133_ft_resync_work, zx279133_offload_ft_resync_fn);
 
+static void zx279133_offload_push_dead_mac(struct zx279133_flow_offload *offload,
+					   const u8 *ha)
+{
+	u8 k;
+
+	if (!is_valid_ether_addr(ha))
+		return;
+	for (k = 0; k < offload->dead_mac_count; k++)
+		if (ether_addr_equal(offload->dead_mac[k], ha))
+			return;
+	if (offload->dead_mac_count < ARRAY_SIZE(offload->dead_mac)) {
+		ether_addr_copy(offload->dead_mac[offload->dead_mac_count++],
+				ha);
+	} else {
+		memmove(&offload->dead_mac[0], &offload->dead_mac[1],
+			(ARRAY_SIZE(offload->dead_mac) - 1) * ETH_ALEN);
+		ether_addr_copy(
+			offload->dead_mac[ARRAY_SIZE(offload->dead_mac) - 1],
+			ha);
+	}
+}
+
 static void zx279133_offload_addr_work(struct work_struct *work)
 {
 	struct zx279133_flow_offload *offload =
 		container_of(work, struct zx279133_flow_offload, addr_work.work);
 	__be32 dead[ARRAY_SIZE(offload->dead_v4)];
+	struct in6_addr dead6[ARRAY_SIZE(offload->dead_v6)];
+	u8 dead6_plen[ARRAY_SIZE(offload->dead_v6)];
+	u8 dead_mac[ARRAY_SIZE(offload->dead_mac)][ETH_ALEN];
+	struct zx279133_neigh_ev neigh_ev[ARRAY_SIZE(offload->neigh_ev)];
 	struct zx279133_flow_entry *entry;
 	unsigned long index;
-	bool overflow, retired = false;
-	u8 dead_cnt;
+	bool overflow, overflow6, retired = false;
+	u8 dead_cnt, dead6_cnt, dead_mac_cnt, neigh_cnt;
 	int ret;
 
 	if (READ_ONCE(offload->detached))
@@ -3232,6 +3410,25 @@ static void zx279133_offload_addr_work(struct work_struct *work)
 		memcpy(dead, offload->dead_v4, dead_cnt * sizeof(dead[0]));
 	offload->dead_v4_count = 0;
 	offload->dead_v4_overflow = false;
+	dead6_cnt = offload->dead_v6_count;
+	overflow6 = offload->dead_v6_overflow;
+	if (dead6_cnt) {
+		memcpy(dead6, offload->dead_v6, dead6_cnt * sizeof(dead6[0]));
+		memcpy(dead6_plen, offload->dead_v6_plen,
+		       dead6_cnt * sizeof(dead6_plen[0]));
+	}
+	offload->dead_v6_count = 0;
+	offload->dead_v6_overflow = false;
+	dead_mac_cnt = offload->dead_mac_count;
+	if (dead_mac_cnt)
+		memcpy(dead_mac, offload->dead_mac,
+		       dead_mac_cnt * sizeof(dead_mac[0]));
+	offload->dead_mac_count = 0;
+	neigh_cnt = offload->neigh_ev_count;
+	if (neigh_cnt)
+		memcpy(neigh_ev, offload->neigh_ev,
+		       neigh_cnt * sizeof(neigh_ev[0]));
+	offload->neigh_ev_count = 0;
 	spin_unlock_bh(&offload->addr_lock);
 
 	mutex_lock(&offload->lock);
@@ -3239,16 +3436,116 @@ static void zx279133_offload_addr_work(struct work_struct *work)
 		bool match = false;
 		u8 k;
 
-		if (entry->retired || entry->refused || entry->spec.ipv6)
+		if (entry->retired || entry->refused)
 			continue;
 
-		for (k = 0; k < dead_cnt; k++) {
+		if (!entry->spec.pppoe_sid) {
+			for (k = 0; !match && k < dead_mac_cnt; k++) {
+				if (ether_addr_equal(
+					    entry->spec.data.eth.h_dest,
+					    dead_mac[k]))
+					match = true;
+			}
+		}
+
+		if (entry->spec.ipv6) {
+			if (overflow6)
+				match = true;
+			for (k = 0; !match && k < dead6_cnt; k++) {
+				u8 plen = dead6_plen[k];
+
+				if ((plen >= 128U ?
+				     ipv6_addr_equal(&entry->spec.data.src_v6, &dead6[k]) :
+				     ipv6_prefix_equal(&entry->spec.data.src_v6, &dead6[k], plen)) ||
+				    (plen >= 128U ?
+				     ipv6_addr_equal(&entry->spec.data.dst_v6, &dead6[k]) :
+				     ipv6_prefix_equal(&entry->spec.data.dst_v6, &dead6[k], plen)) ||
+				    (plen >= 128U ?
+				     ipv6_addr_equal(&entry->spec.xlate_src_v6, &dead6[k]) :
+				     ipv6_prefix_equal(&entry->spec.xlate_src_v6, &dead6[k], plen)) ||
+				    (plen >= 128U ?
+				     ipv6_addr_equal(&entry->spec.xlate_dst_v6, &dead6[k]) :
+				     ipv6_prefix_equal(&entry->spec.xlate_dst_v6, &dead6[k], plen)))
+					match = true;
+			}
+			if (!match && !entry->spec.pppoe_sid) {
+				for (k = 0; !match && k < neigh_cnt; k++) {
+					if (neigh_ev[k].family != AF_INET6 ||
+					    !ipv6_addr_equal(
+						    &entry->spec.xlate_dst_v6,
+						    &neigh_ev[k].v6))
+						continue;
+					if (!neigh_ev[k].valid ||
+					    !ether_addr_equal(
+						    entry->spec.data.eth.h_dest,
+						    neigh_ev[k].ha))
+						match = true;
+				}
+			}
+			if (!match)
+				continue;
+			if (!zx279133_flow_entry_remove(offload, entry, index, NULL, true))
+				retired = true;
+			continue;
+		}
+
+		if (entry->spec.tun_4in6) {
+			if (overflow6)
+				match = true;
+			if (!match && (dead6_cnt || neigh_cnt)) {
+				struct in6_addr tun_s, tun_d;
+
+				zx279133_decode_ipv6_words(
+					entry->spec.tun_sipv6, &tun_s);
+				zx279133_decode_ipv6_words(
+					entry->spec.tun_dipv6, &tun_d);
+				for (k = 0; !match && k < dead6_cnt; k++) {
+					u8 plen = dead6_plen[k];
+
+					if ((plen >= 128U ?
+					     ipv6_addr_equal(&tun_s, &dead6[k]) :
+					     ipv6_prefix_equal(&tun_s, &dead6[k], plen)) ||
+					    (plen >= 128U ?
+					     ipv6_addr_equal(&tun_d, &dead6[k]) :
+					     ipv6_prefix_equal(&tun_d, &dead6[k], plen)))
+						match = true;
+				}
+				if (!match && !entry->spec.pppoe_sid) {
+					for (k = 0; !match && k < neigh_cnt;
+					     k++) {
+						if (neigh_ev[k].family ==
+							    AF_INET6 &&
+						    !neigh_ev[k].valid &&
+						    ipv6_addr_equal(
+							    &tun_d,
+							    &neigh_ev[k].v6))
+							match = true;
+					}
+				}
+			}
+		}
+
+		for (k = 0; !match && k < dead_cnt; k++) {
 			if (entry->spec.data.tuple.src_addr == dead[k] ||
 			    entry->spec.data.tuple.dst_addr == dead[k] ||
 			    entry->spec.xlate.src_addr == dead[k] ||
 			    entry->spec.xlate.dst_addr == dead[k]) {
 				match = true;
 				break;
+			}
+		}
+		if (!match && !entry->spec.pppoe_sid &&
+		    !entry->spec.tun_4in6) {
+			for (k = 0; !match && k < neigh_cnt; k++) {
+				if (neigh_ev[k].family != AF_INET ||
+				    entry->spec.xlate.dst_addr !=
+					    neigh_ev[k].v4)
+					continue;
+				if (!neigh_ev[k].valid ||
+				    !ether_addr_equal(
+					    entry->spec.data.eth.h_dest,
+					    neigh_ev[k].ha))
+					match = true;
 			}
 		}
 		if (!match && entry->snat && (entry->pppoe || entry->flowtable) &&
@@ -3320,6 +3617,219 @@ static int zx279133_offload_inetaddr_event(struct notifier_block *nb,
 
 static struct notifier_block zx279133_offload_inetaddr_nb = {
 	.notifier_call = zx279133_offload_inetaddr_event,
+};
+
+#if IS_ENABLED(CONFIG_IPV6)
+static int zx279133_offload_inet6addr_event(struct notifier_block *nb,
+					    unsigned long event, void *ptr)
+{
+	struct inet6_ifaddr *ifa6 = ptr;
+	struct zx279133_flow_offload *offload;
+
+	if (!ifa6 || (event != NETDEV_DOWN && event != NETDEV_UP))
+		return NOTIFY_DONE;
+
+	mutex_lock(&zx279133_offload_instances_lock);
+	list_for_each_entry(offload, &zx279133_offload_instances, instance_node) {
+		if (READ_ONCE(offload->detached))
+			continue;
+		if (event == NETDEV_DOWN && !ipv6_addr_any(&ifa6->addr)) {
+			u8 plen = ((ipv6_addr_type(&ifa6->addr) &
+				    IPV6_ADDR_LINKLOCAL) ||
+				   !ifa6->prefix_len ||
+				   ifa6->prefix_len > 128U) ?
+				  128U : (u8)ifa6->prefix_len;
+			u8 k;
+			bool seen = false;
+
+			spin_lock_bh(&offload->addr_lock);
+			for (k = 0; k < offload->dead_v6_count; k++) {
+				if (ipv6_addr_equal(&offload->dead_v6[k],
+						    &ifa6->addr)) {
+					if (plen < offload->dead_v6_plen[k])
+						offload->dead_v6_plen[k] = plen;
+					seen = true;
+					break;
+				}
+			}
+			if (!seen) {
+				if (offload->dead_v6_count <
+				    ARRAY_SIZE(offload->dead_v6)) {
+					u8 idx = offload->dead_v6_count++;
+
+					offload->dead_v6[idx] = ifa6->addr;
+					offload->dead_v6_plen[idx] = plen;
+				} else {
+					offload->dead_v6_overflow = true;
+				}
+			}
+			spin_unlock_bh(&offload->addr_lock);
+		}
+		mod_delayed_work(system_dfl_wq, &offload->addr_work, 0);
+	}
+	mutex_unlock(&zx279133_offload_instances_lock);
+	schedule_work(&zx279133_ft_resync_work);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block zx279133_offload_inet6addr_nb = {
+	.notifier_call = zx279133_offload_inet6addr_event,
+};
+#endif
+
+static bool zx279133_neigh_ip_match(u8 family, __be32 v4,
+				    const struct in6_addr *v6,
+				    u8 other_family, __be32 other_v4,
+				    const struct in6_addr *other_v6)
+{
+	if (family != other_family)
+		return false;
+	return family == AF_INET ? (v4 == other_v4) :
+				   ipv6_addr_equal(v6, other_v6);
+}
+
+static int zx279133_offload_netevent(struct notifier_block *nb,
+				     unsigned long event, void *ptr)
+{
+	struct neighbour *n = ptr;
+	struct zx279133_flow_offload *offload;
+	struct in6_addr v6 = {};
+	__be32 v4 = 0;
+	u8 ha[ETH_ALEN];
+	u8 family, nud;
+	bool dead, ha_ok;
+
+	if (event != NETEVENT_NEIGH_UPDATE || !n || !n->tbl || !n->dev ||
+	    (n->dev->flags & (IFF_LOOPBACK | IFF_POINTOPOINT | IFF_NOARP)) ||
+	    n->dev->addr_len != ETH_ALEN)
+		return NOTIFY_DONE;
+
+	family = n->tbl->family;
+	if (family == AF_INET) {
+		memcpy(&v4, n->primary_key, sizeof(v4));
+		if (!v4 || ipv4_is_multicast(v4) || ipv4_is_lbcast(v4) ||
+		    ipv4_is_loopback(v4))
+			return NOTIFY_DONE;
+	} else if (family == AF_INET6) {
+		memcpy(&v6, n->primary_key, sizeof(v6));
+		if (ipv6_addr_any(&v6) || ipv6_addr_is_multicast(&v6) ||
+		    ipv6_addr_loopback(&v6))
+			return NOTIFY_DONE;
+	} else {
+		return NOTIFY_DONE;
+	}
+
+	nud = READ_ONCE(n->nud_state);
+	dead = READ_ONCE(n->dead);
+	if (dead && !(nud & NUD_FAILED))
+		return NOTIFY_DONE;
+	if (!(nud & (NUD_VALID | NUD_FAILED)))
+		return NOTIFY_DONE;
+
+	neigh_ha_snapshot(ha, n, n->dev);
+	ha_ok = is_valid_ether_addr(ha);
+	if ((nud & NUD_VALID) && !ha_ok)
+		return NOTIFY_DONE;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(offload, &zx279133_offload_instances,
+				instance_node) {
+		struct zx279133_neigh_known *known = NULL;
+		struct zx279133_neigh_ev *ev = NULL;
+		bool wake = false;
+		u8 k;
+
+		if (READ_ONCE(offload->detached))
+			continue;
+
+		spin_lock_bh(&offload->addr_lock);
+		for (k = 0; k < ARRAY_SIZE(offload->neigh_known); k++) {
+			struct zx279133_neigh_known *cand =
+				&offload->neigh_known[k];
+
+			if (cand->used &&
+			    zx279133_neigh_ip_match(family, v4, &v6,
+						    cand->family, cand->v4,
+						    &cand->v6)) {
+				known = cand;
+				break;
+			}
+		}
+
+		if (nud & NUD_VALID) {
+			if (known && ether_addr_equal(known->ha, ha)) {
+				spin_unlock_bh(&offload->addr_lock);
+				continue;
+			}
+			if (known) {
+				zx279133_offload_push_dead_mac(offload,
+							       known->ha);
+				ether_addr_copy(known->ha, ha);
+			} else {
+				u8 slot = offload->neigh_known_cursor++ &
+					  (ARRAY_SIZE(offload->neigh_known) - 1);
+
+				known = &offload->neigh_known[slot];
+				known->used = true;
+				known->family = family;
+				ether_addr_copy(known->ha, ha);
+				if (family == AF_INET)
+					known->v4 = v4;
+				else
+					known->v6 = v6;
+			}
+			wake = true;
+		} else {
+			/* NUD_FAILED: ignore unresolved dead-IP probes */
+			if (!known && !ha_ok) {
+				spin_unlock_bh(&offload->addr_lock);
+				continue;
+			}
+			if (known) {
+				zx279133_offload_push_dead_mac(offload,
+							       known->ha);
+				known->used = false;
+			}
+			if (ha_ok)
+				zx279133_offload_push_dead_mac(offload, ha);
+			wake = true;
+		}
+
+		for (k = 0; k < offload->neigh_ev_count; k++) {
+			if (zx279133_neigh_ip_match(family, v4, &v6,
+						    offload->neigh_ev[k].family,
+						    offload->neigh_ev[k].v4,
+						    &offload->neigh_ev[k].v6)) {
+				ev = &offload->neigh_ev[k];
+				break;
+			}
+		}
+		if (!ev && offload->neigh_ev_count <
+				   ARRAY_SIZE(offload->neigh_ev))
+			ev = &offload->neigh_ev[offload->neigh_ev_count++];
+		if (ev) {
+			ev->family = family;
+			ev->valid = !!(nud & NUD_VALID);
+			if (ev->valid)
+				ether_addr_copy(ev->ha, ha);
+			else
+				eth_zero_addr(ev->ha);
+			if (family == AF_INET)
+				ev->v4 = v4;
+			else
+				ev->v6 = v6;
+		}
+		spin_unlock_bh(&offload->addr_lock);
+
+		if (wake && !READ_ONCE(offload->detached))
+			mod_delayed_work(system_dfl_wq, &offload->addr_work, 0);
+	}
+	rcu_read_unlock();
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block zx279133_offload_netevent_nb = {
+	.notifier_call = zx279133_offload_netevent,
 };
 
 static struct zte_nppt *zx279133_sqm_active_np;
@@ -3401,7 +3911,8 @@ static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
 	zx279133_flows_debugfs_init(offload);
 	zx279133_diag_init(offload);
 	mutex_lock(&zx279133_offload_instances_lock);
-	list_add_tail(&offload->instance_node, &zx279133_offload_instances);
+	offload->instance_linked = true;
+	list_add_tail_rcu(&offload->instance_node, &zx279133_offload_instances);
 	WRITE_ONCE(zx279133_sqm_active_np, np);
 	mutex_unlock(&zx279133_offload_instances_lock);
 	nf_flow_sqm_set_hw_ops(&zx279133_sqm_hw_ops);
@@ -3452,9 +3963,12 @@ static int zx279133_offload_detach(void *priv)
 	mutex_lock(&zx279133_offload_instances_lock);
 	if (READ_ONCE(zx279133_sqm_active_np) == offload->np)
 		WRITE_ONCE(zx279133_sqm_active_np, NULL);
-	if (!list_empty(&offload->instance_node))
-		list_del_init(&offload->instance_node);
+	if (offload->instance_linked) {
+		list_del_rcu(&offload->instance_node);
+		offload->instance_linked = false;
+	}
 	mutex_unlock(&zx279133_offload_instances_lock);
+	synchronize_rcu();
 	cancel_delayed_work_sync(&offload->addr_work);
 	/* The supplier holds datapath_lock. No new hardware callbacks can start. */
 	zte_nppt_get_info(offload->np, &info);
@@ -3531,8 +4045,8 @@ static void zx279133_offload_recalc_queues_locked(
 			stat = ng->id;
 			has_stat = true;
 		}
-		update_ret = zx279133_flow_update_qos_inplace(offload, NULL, entry,
-							      &new_spec, NULL,
+		update_ret = zx279133_flow_update_qos_inplace(offload, entry,
+							      &new_spec,
 							      stat, has_stat);
 		if (update_ret) {
 			if (ng)
@@ -3788,7 +4302,7 @@ static long zx279133_ctl_ioctl(struct file *file, unsigned int cmd,
 				qst->flags |= ZTE_NPU_QOS_F_MAC_LIMIT_ENABLED;
 			if (READ_ONCE(experimental_nat66))
 				qst->flags |= ZTE_NPU_QOS_F_NAT66_ENABLED;
-			if (READ_ONCE(experimental_4in6_pppoe))
+			if (READ_ONCE(tun_4in6_pppoe))
 				qst->flags |= ZTE_NPU_QOS_F_4IN6_PPPOE_ENABLED;
 			if (copy_to_user(uarg, qst, sizeof(*qst)))
 				ret = -EFAULT;
@@ -3833,7 +4347,7 @@ static long zx279133_ctl_ioctl(struct file *file, unsigned int cmd,
 					   !!(qreq.flags_val &
 					      ZTE_NPU_QOS_F_NAT66_ENABLED));
 			if (qreq.flags_mask & ZTE_NPU_QOS_F_4IN6_PPPOE_ENABLED)
-				WRITE_ONCE(experimental_4in6_pppoe,
+				WRITE_ONCE(tun_4in6_pppoe,
 					   !!(qreq.flags_val &
 					      ZTE_NPU_QOS_F_4IN6_PPPOE_ENABLED));
 		}
@@ -4228,6 +4742,51 @@ static long zx279133_ctl_ioctl(struct file *file, unsigned int cmd,
 		kfree(treq);
 		break;
 	}
+	case ZTE_NPU_CTL_IOC_MESH_ROAM: {
+		struct zte_npu_mesh_roam_req mreq;
+		struct zx279133_flow_entry *entry;
+		unsigned long index;
+		u32 flow_flushed = 0;
+		bool all_bh;
+
+		if (!capable(CAP_NET_ADMIN)) {
+			ret = -EPERM;
+			break;
+		}
+		if (READ_ONCE(o->detached)) {
+			ret = -ENODEV;
+			break;
+		}
+		if (copy_from_user(&mreq, uarg, sizeof(mreq))) {
+			ret = -EFAULT;
+			break;
+		}
+		all_bh = !!(mreq.flags & ZTE_NPU_MESH_ROAM_F_ALL_BACKHAUL);
+		ret = zte_nppt_mesh_roam_flush(o->np, &mreq);
+		if (ret)
+			break;
+		if (!zte_nppt_begin(o->np)) {
+			mutex_lock(&o->lock);
+			xa_for_each(&o->flows, index, entry) {
+				if (entry->retired || entry->refused)
+					continue;
+				if (!all_bh &&
+				    !ether_addr_equal(entry->spec.data.eth.h_dest,
+						      mreq.sta_mac))
+					continue;
+				if (!zx279133_flow_entry_remove(o, entry, index,
+								NULL, true))
+					flow_flushed++;
+			}
+			mutex_unlock(&o->lock);
+			zte_nppt_end(o->np);
+		}
+		mreq.flushed_flows = flow_flushed;
+		schedule_work(&zx279133_ft_resync_work);
+		if (copy_to_user(uarg, &mreq, sizeof(mreq)))
+			ret = -EFAULT;
+		break;
+	}
 	default:
 		ret = -ENOTTY;
 		break;
@@ -4257,26 +4816,40 @@ static int __init zx279133_fnoffload_init(void)
 	ret = register_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
 	if (ret)
 		return ret;
+#if IS_ENABLED(CONFIG_IPV6)
+	ret = register_inet6addr_notifier(&zx279133_offload_inet6addr_nb);
+	if (ret)
+		goto err_inet;
+#endif
+	ret = register_netevent_notifier(&zx279133_offload_netevent_nb);
+	if (ret)
+		goto err_inet6;
 	ret = misc_register(&zx279133_ctl_misc);
-	if (ret) {
-		unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
-		return ret;
-	}
+	if (ret)
+		goto err_netevent;
 	ret = flow_indr_dev_register(zx279133_offload_indr_setup_cb,
 				     &zx279133_indr_cookie);
-	if (ret) {
-		misc_deregister(&zx279133_ctl_misc);
-		unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
-		return ret;
-	}
+	if (ret)
+		goto err_misc;
 	ret = zte_nppt_register_client(&zx279133_offload_ops);
-	if (ret) {
-		flow_indr_dev_unregister(zx279133_offload_indr_setup_cb,
-					 &zx279133_indr_cookie,
-					 zx279133_flow_block_release);
-		misc_deregister(&zx279133_ctl_misc);
-		unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
-	}
+	if (ret)
+		goto err_indr;
+	return 0;
+
+err_indr:
+	flow_indr_dev_unregister(zx279133_offload_indr_setup_cb,
+				 &zx279133_indr_cookie,
+				 zx279133_flow_block_release);
+err_misc:
+	misc_deregister(&zx279133_ctl_misc);
+err_netevent:
+	unregister_netevent_notifier(&zx279133_offload_netevent_nb);
+err_inet6:
+#if IS_ENABLED(CONFIG_IPV6)
+	unregister_inet6addr_notifier(&zx279133_offload_inet6addr_nb);
+err_inet:
+#endif
+	unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
 	return ret;
 }
 
@@ -4286,6 +4859,10 @@ static void __exit zx279133_fnoffload_exit(void)
 				 &zx279133_indr_cookie,
 				 zx279133_flow_block_release);
 	misc_deregister(&zx279133_ctl_misc);
+	unregister_netevent_notifier(&zx279133_offload_netevent_nb);
+#if IS_ENABLED(CONFIG_IPV6)
+	unregister_inet6addr_notifier(&zx279133_offload_inet6addr_nb);
+#endif
 	unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
 	zte_nppt_unregister_client(&zx279133_offload_ops);
 	cancel_work_sync(&zx279133_ft_resync_work);

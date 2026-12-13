@@ -782,6 +782,37 @@ static void zx279133_spa_onu_mac_write(struct zx279133_eth *eth,
 	writel((readl(lo) & ~ZX279133_SPA_MAC_LO_MASK) |
 	       (addr ? get_unaligned_be16(addr) : ZX279133_SPA_MAC_LO_VALUE),
 	       lo);
+	if (slot < ZX279133_SPA_ONU_MAC_SLOTS) {
+		spin_lock_bh(&eth->spa_mac_lock);
+		if (addr && is_valid_ether_addr(addr)) {
+			ether_addr_copy(eth->spa_onu_macs[slot], addr);
+			eth->spa_onu_mac_valid |= BIT(slot);
+		} else {
+			eth_zero_addr(eth->spa_onu_macs[slot]);
+			eth->spa_onu_mac_valid &= ~BIT(slot);
+		}
+		spin_unlock_bh(&eth->spa_mac_lock);
+	}
+}
+
+bool zx279133_wan_mac_admitted(struct zx279133_eth *eth, const u8 *mac)
+{
+	unsigned int slot;
+	bool ok = false;
+
+	if (!eth || !mac || !is_valid_ether_addr(mac))
+		return false;
+
+	spin_lock_bh(&eth->spa_mac_lock);
+	for (slot = 0; slot < ZX279133_SPA_ONU_MAC_SLOTS; slot++) {
+		if ((eth->spa_onu_mac_valid & BIT(slot)) &&
+		    ether_addr_equal(eth->spa_onu_macs[slot], mac)) {
+			ok = true;
+			break;
+		}
+	}
+	spin_unlock_bh(&eth->spa_mac_lock);
+	return ok;
 }
 
 void zx279133_program_spa_cpu_mac(struct zx279133_eth *eth, const u8 *addr)
@@ -2718,7 +2749,7 @@ u8 zx279133_multi_active_wan_port(const struct zx279133_eth *eth)
 	if (eth->has_pon_port) {
 		/*
 		 * Keep PON as the primary USCH/UOPC WAN port when any pure-L2
-		 * PON optical bridge (D-13) is active, when no Ethernet L3 WAN
+		 * PON optical bridge (zfp-l2b) is active, when no Ethernet L3 WAN
 		 * is configured, or while PON is configured as an L3 WAN and
 		 * ADMIN UP (protecting O1..O4 ranging from Ethernet preemption).
 		 *
@@ -3096,7 +3127,7 @@ int zx279133_multi_sync_port_modes(struct zx279133_eth *eth, u8 active_wan)
 		/*
 		 * Program wan_proto_table + SPA attr 19 BIT(17) (iswanport) on
 		 * every unbridged Ethernet WAN port, including an Ethernet WAN
-		 * coexisting with a D-13 optical L2 bridge (where USCH/UOPC
+		 * coexisting with a zfp-l2b optical L2 bridge (where USCH/UOPC
 		 * stays on PON) or a secondary Ethernet WAN in Dual-WAN.
 		 */
 		want_wan = test_bit(p, &eth->multi_wan_ports) &&
@@ -3489,7 +3520,7 @@ int zx279133_np_usb_smac0_setup_locked(struct zx279133_eth *eth, bool enable)
 	return zx279133_spa_indirect_write(eth, 1, 0, start);
 }
 
-int zx279133_sg351_ports_bringup(struct zx279133_eth *eth)
+int zx279133_direct_ports_bringup(struct zx279133_eth *eth)
 {
 	u8 active_wan;
 	u8 p;
@@ -4491,59 +4522,81 @@ int zx279133_ppu_vid_probe(struct zx279133_eth *eth, u8 *selected,
 #define ZX279133_PPU_IDLE_INSN		0x0018000000000040ULL
 #define ZX279133_PPU_OEM_TAIL_START	12208U
 
-/* Compile-time v2.0 4-zone PPU slot alignment, overlay & non-overlap locks */
-static_assert((ZX279133_PPU_ESP_D10_PC % 4U) == 0U &&
-	      ZX279133_PPU_ESP_D10_PC == ZX279133_PPU_ZONE_G_START);
-static_assert(ZX279133_PPU_ESP_D10_PC + ZX279133_PPU_ESP_D10_WORDS ==
-	      ZX279133_PPU_SG351_PPPOE_PROTO_PC);
-static_assert(ZX279133_PPU_SG351_PPPOE_PROTO_PC +
-	      ZX279133_PPU_SG351_PPPOE_PROTO_WORDS ==
-	      ZX279133_PPU_SG351_PPPOE_MAIN_PC);
-static_assert(ZX279133_PPU_SG351_PPPOE_MAIN_PC +
-	      ZX279133_PPU_SG351_PPPOE_MAIN_WORDS ==
-	      ZX279133_PPU_DISP_1936_PC);
-static_assert(ZX279133_PPU_DISP_1936_PC + ZX279133_PPU_DISP_1936_WORDS ==
-	      ZX279133_PPU_COMP_D20_CORE_PC);
-static_assert(ZX279133_PPU_COMP_D20_CORE_PC +
-	      ZX279133_PPU_COMP_D20_CORE_WORDS ==
-	      ZX279133_PPU_COMP_D20_STUB_C_PC);
-static_assert(ZX279133_PPU_COMP_D20_STUB_C_PC +
-	      ZX279133_PPU_COMP_D20_STUB_C_WORDS ==
-	      ZX279133_PPU_L2BR_D13_PC);
-static_assert(ZX279133_PPU_L2BR_D13_PC + ZX279133_PPU_L2BR_D13_WORDS ==
-	      ZX279133_PPU_L2BR_D13_EXT_PC);
-static_assert(ZX279133_PPU_L2BR_D13_EXT_PC + ZX279133_PPU_L2BR_D13_EXT_WORDS ==
-	      ZX279133_PPU_L2BR_D13U_IN_PC);
-static_assert(ZX279133_PPU_L2BR_D13U_IN_PC + ZX279133_PPU_L2BR_D13U_IN_WORDS ==
-	      ZX279133_PPU_WOE_LOW_OVERLAY_PC);
-static_assert(ZX279133_PPU_WIFI_D16A_LOW_PC == ZX279133_PPU_WOE_LOW_OVERLAY_PC &&
-	      ZX279133_PPU_WIFI_D18B_LOW_PC == ZX279133_PPU_WOE_LOW_OVERLAY_PC);
-static_assert((ZX279133_PPU_WIFI_D16A_LOW_WORDS % 4U) == 0U &&
-	      (ZX279132_PPU_WIFI_D16A_LOW_WORDS % 4U) == 0U &&
-	      ZX279132_PPU_WIFI_D16A_LOW_WORDS <= ZX279133_PPU_WIFI_D16A_LOW_WORDS);
-static_assert(ZX279133_PPU_WIFI_D16A_LOW_PC + ZX279133_PPU_WIFI_D16A_LOW_WORDS ==
-	      ZX279133_PPU_WIFI_D16B_LOW_PC);
-static_assert(ZX279133_PPU_WIFI_D16B_LOW_PC + ZX279133_PPU_WIFI_D16B_UC_LOW_WORDS ==
-	      ZX279133_PPU_WIFI_D16B_CBR_LOW_PC &&
-	      ZX279133_PPU_WIFI_D16B_UC_LOW_WORDS +
-	      ZX279133_PPU_WIFI_D16B_CBR_LOW_WORDS ==
-	      ZX279133_PPU_WIFI_D16B_LOW_WORDS);
-static_assert(ZX279133_PPU_WIFI_D16B_LOW_PC + ZX279133_PPU_WIFI_D16B_LOW_WORDS ==
-	      ZX279133_PPU_GOLDEN_RESERVE_PC &&
-	      ZX279133_PPU_WOE_LOW_OVERLAY_PC + ZX279133_PPU_WOE_LOW_OVERLAY_WORDS ==
-	      ZX279133_PPU_GOLDEN_RESERVE_PC);
-static_assert((ZX279133_PPU_WIFI_D18B_LOW_WORDS % 4U) == 0U &&
-	      ZX279133_PPU_WIFI_D18B_LOW_PC + ZX279133_PPU_WIFI_D18B_LOW_WORDS <=
-	      ZX279133_PPU_GOLDEN_RESERVE_PC);
-static_assert(ZX279133_PPU_GOLDEN_RESERVE_PC < ZX279133_PPU_CBR_TARGET_LIMIT);
-static_assert(ZX279133_PPU_RX_HASH0_PC == ZX279133_PPU_ZONE_E1_START &&
-	      ZX279133_PPU_RX_HASH0_PC + ZX279133_PPU_RX_HASH0_WORDS ==
-	      ZX279133_PPU_RX_HASH1_PC &&
-	      ZX279133_PPU_RX_HASH1_PC + ZX279133_PPU_RX_HASH1_WORDS ==
-	      ZX279133_PPU_RX_HASH2_PC &&
-	      ZX279133_PPU_RX_HASH2_PC + ZX279133_PPU_RX_HASH2_WORDS ==
-	      ZX279133_PPU_SG351_V4_PREP_PC);
-static_assert(ZX279133_PPU_SG351_EXT_END_PC == ZX279132_PPU_SE_TRAMP_PC &&
+#define ZFP_LD_PKT32_L3_INSN(dst_spr, byte_off) \
+	(0x0700000000000523ULL | ((u64)((dst_spr) & 0x1fU) << 42) | \
+	 ((u64)(0x2800U | (((u32)(byte_off) << 1) & 0x7ffU)) << 16))
+#define ZFP_XOR32_R2_R16_INSN		0x06208010100003ffULL
+#define ZFP_CBR_INSN(target_pc, src, lsb, width, imm16, cmp_op) \
+	(0x0290000000000000ULL | (((u64)((target_pc) >> 6) & 0x7fULL) << 41) | \
+	 ((u64)((src) & 0x3fU) << 35) | ((u64)((lsb) & 0x1fU) << 30) | \
+	 (((u64)((imm16) >> 5) & 0x7ffULL) << 19) | \
+	 (((u64)(target_pc) & 0x3fULL) << 13) | (((u64)(cmp_op) & 7ULL) << 10) | \
+	 (((u64)(imm16) & 0x1fULL) << 5) | ((u64)(((width) - 1U) & 0x1fU)))
+#define ZFP_CBR_CMP_INSN(target_pc, src, lsb, width, imm16, cmp_op) \
+	(0x0008000000000000ULL | ZFP_CBR_INSN(target_pc, src, lsb, width, imm16, cmp_op))
+#define ZFP_MOVI_INSN(dst, dst_bit, width, imm16) \
+	(0x0100000000000520ULL | ((u64)((dst) & 0x1fU) << 46) | \
+	 ((u64)((dst_bit) & 0x1fU) << 41) | \
+	 ((u64)((imm16) & (((width) >= 16U) ? 0xffffU : ((1U << (width)) - 1U))) << 25) | \
+	 ((u64)(((width) - 1U) & 0x1fU)))
+
+static int zx279133_ppu_scrub_idle_range(struct zx279133_eth *eth,
+					 u32 start_pc, u32 words)
+{
+	static const u64 idle_blk[4] = {
+		ZX279133_PPU_IDLE_INSN,
+		ZX279133_PPU_IDLE_INSN,
+		ZX279133_PPU_IDLE_INSN,
+		ZX279133_PPU_IDLE_INSN,
+	};
+	u32 i;
+	int ret;
+
+	if (WARN_ON_ONCE((start_pc & 3U) || (words & 3U)))
+		return -EINVAL;
+	for (i = 0; i < words; i += 4U) {
+		ret = zx279133_ppu_hash_write(eth, (u16)(start_pc + i), idle_blk);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+/* Compile-time v3.0 4-zone ZFP PPU slot alignment, overlay & non-overlap locks */
+static_assert((ZFP_ESP_PC % 4U) == 0U && ZFP_ESP_PC == ZFP_ZONE_G_START);
+static_assert(ZFP_ESP_PC + ZFP_ESP_WORDS == ZFP_PPPOE_PROTO_PC);
+static_assert(ZFP_PPPOE_PROTO_PC + ZFP_PPPOE_PROTO_WORDS == ZFP_PPPOE_MAIN_PC);
+static_assert(ZFP_PPPOE_MAIN_PC + ZFP_PPPOE_MAIN_WORDS == ZFP_DISP_1936_PC);
+static_assert(ZFP_DISP_1936_PC + ZFP_DISP_1936_WORDS == ZFP_X2G5_CORE_PC);
+static_assert(ZFP_X2G5_CORE_PC + ZFP_X2G5_CORE_WORDS == ZFP_X2G5_STUB_C_PC);
+static_assert(ZFP_X2G5_STUB_C_PC + ZFP_X2G5_STUB_C_WORDS == ZFP_L2B_PC);
+static_assert(ZFP_L2B_PC + ZFP_L2B_WORDS == ZFP_L2B_EXT_PC);
+static_assert(ZFP_L2B_EXT_PC + ZFP_L2B_EXT_WORDS == ZFP_L2B_EPON_IN_PC);
+static_assert(ZFP_L2B_EPON_IN_PC + ZFP_L2B_EPON_IN_WORDS == ZFP_WOE_LOW_OVERLAY_PC);
+static_assert(ZFP_WOE_MTK_TX_LOW_PC == ZFP_WOE_LOW_OVERLAY_PC &&
+	      ZFP_WOE_QCA_RX_LOW_PC == ZFP_WOE_LOW_OVERLAY_PC);
+static_assert((ZFP_WOE_MTK_TX_LOW_WORDS % 4U) == 0U &&
+	      (ZFP_WOE_MTK_TX_LOW_132_WORDS % 4U) == 0U &&
+	      ZFP_WOE_MTK_TX_LOW_132_WORDS <= ZFP_WOE_MTK_TX_LOW_WORDS);
+static_assert(ZFP_WOE_MTK_TX_LOW_PC + ZFP_WOE_MTK_TX_LOW_WORDS == ZFP_WOE_MTK_RX_LOW_PC);
+static_assert(ZFP_WOE_MTK_RX_LOW_PC + ZFP_WOE_MTK_RX_UC_LOW_WORDS ==
+	      ZFP_WOE_MTK_RX_CBR_LOW_PC &&
+	      ZFP_WOE_MTK_RX_UC_LOW_WORDS + ZFP_WOE_MTK_RX_CBR_LOW_WORDS ==
+	      ZFP_WOE_MTK_RX_LOW_WORDS);
+static_assert(ZFP_WOE_MTK_RX_LOW_PC + ZFP_WOE_MTK_RX_LOW_WORDS == ZFP_TNL_DISP_PC &&
+	      ZFP_WOE_LOW_OVERLAY_PC + ZFP_WOE_LOW_OVERLAY_WORDS == ZFP_TNL_DISP_PC);
+static_assert((ZFP_WOE_QCA_RX_LOW_WORDS % 4U) == 0U &&
+	      ZFP_WOE_QCA_RX_LOW_PC + ZFP_WOE_QCA_RX_LOW_WORDS <= ZFP_TNL_DISP_PC);
+static_assert((ZFP_TNL_DISP_PC % 4U) == 0U &&
+	      ZFP_TNL_DISP_PC + ZFP_TNL_DISP_WORDS == ZFP_TNL_RSS_DISP_PC &&
+	      (ZFP_TNL_RSS_DISP_PC % 4U) == 0U &&
+	      ZFP_TNL_RSS_DISP_PC + ZFP_TNL_RSS_DISP_WORDS == ZFP_GOLDEN_RESERVE_PC &&
+	      ZFP_GOLDEN_RESERVE_PC < ZFP_CBR_TARGET_LIMIT);
+static_assert(ZFP_RSS0_PC == ZFP_ZONE_E1_START &&
+	      ZFP_RSS0_PC + ZFP_RSS0_WORDS == ZFP_RSS1_PC &&
+	      ZFP_RSS1_PC + ZFP_RSS1_WORDS == ZFP_RSS2_PC &&
+	      ZFP_RSS2_PC + ZFP_RSS2_WORDS == ZFP_ONU_V4_PREP_PC);
+static_assert(ZFP_ONU_EXT_END_PC == ZX279132_PPU_SE_TRAMP_PC &&
 	      ZX279132_PPU_SE_TRAMP_PC + 4U * ZX279132_PPU_SE_TRAMP_MAX ==
 	      ZX279132_PPU_PROLOG_SUB_PC &&
 	      ZX279132_PPU_PROLOG_SUB_PC + ZX279132_PPU_PROLOG_SUB_WORDS ==
@@ -4551,77 +4604,71 @@ static_assert(ZX279133_PPU_SG351_EXT_END_PC == ZX279132_PPU_SE_TRAMP_PC &&
 	      (ZX279132_PPU_PROLOG_SUB_PC % 4U) == 0U &&
 	      (ZX279132_PPU_PROLOG_STUB_PC % 4U) == 0U &&
 	      ZX279132_PPU_PROLOG_STUB_PC +
-	      4U * ARRAY_SIZE(zx279132_ppu_entry_pcs) <=
-	      ZX279133_PPU_ZONE_E1_END);
-static_assert(ZX279133_PPU_SQM_D07_PC == ZX279133_PPU_SQM_PROG_START &&
-	      ZX279133_PPU_SQM_D07_PC + ZX279133_PPU_SQM_D07_WORDS ==
-	      ZX279133_PPU_SG351_D14_V2_PC &&
-	      ZX279133_PPU_SG351_D14_V2_PC + ZX279133_PPU_SG351_D14_V2_WORDS ==
-	      ZX279133_PPU_WIFI_D15A_PC &&
-	      ZX279133_PPU_WIFI_D15A_PC + ZX279133_PPU_WIFI_D15A_WORDS ==
-	      ZX279133_PPU_WIFI_D15B_PC &&
-	      ZX279133_PPU_WIFI_D15B_PC + ZX279133_PPU_WIFI_D15B_WORDS ==
-	      ZX279133_PPU_WIFI_D17_PC &&
-	      ZX279133_PPU_WIFI_D17_PC + ZX279133_PPU_WIFI_D17_WORDS ==
-	      ZX279133_PPU_WIFI_D16B_PUNT_PC &&
-	      ZX279133_PPU_WIFI_D16B_PUNT_PC + ZX279133_PPU_WIFI_D16B_PUNT_WORDS ==
-	      ZX279133_PPU_WOE_HIGH_OVERLAY_PC);
-static_assert(ZX279133_PPU_WIFI_D16A_EXT_PC == ZX279133_PPU_WOE_HIGH_OVERLAY_PC &&
-	      ZX279133_PPU_WIFI_D18A_PC == ZX279133_PPU_WOE_HIGH_OVERLAY_PC &&
-	      ZX279133_PPU_WIFI_D16A_EXT_PC + ZX279133_PPU_WIFI_D16A_EXT_WORDS ==
-	      ZX279133_PPU_WIFI_D16B_EXT_PC &&
-	      ZX279133_PPU_WIFI_D16A_EXT_PC + ZX279132_PPU_WIFI_D16A_EXT_WORDS ==
-	      ZX279132_PPU_WIFI_D16B_EXT_PC &&
-	      ZX279133_PPU_WIFI_D16B_EXT_PC + ZX279133_PPU_WIFI_D16B_EXT_WORDS ==
-	      ZX279133_PPU_WOE_HIGH_OVERLAY_PC + ZX279133_PPU_WOE_HIGH_OVERLAY_WORDS &&
-	      ZX279132_PPU_WIFI_D16B_EXT_PC + ZX279133_PPU_WIFI_D16B_EXT_WORDS <=
-	      ZX279133_PPU_WOE_HIGH_OVERLAY_PC + ZX279133_PPU_WOE_HIGH_OVERLAY_WORDS &&
-	      ZX279133_PPU_WIFI_D18A_PC + ZX279133_PPU_WIFI_D18A_WORDS ==
-	      ZX279133_PPU_WIFI_D18B_EXT_PC &&
-	      ZX279133_PPU_WIFI_D18B_EXT_PC + ZX279133_PPU_WIFI_D18B_EXT_WORDS <=
-	      ZX279133_PPU_WOE_HIGH_OVERLAY_PC + ZX279133_PPU_WOE_HIGH_OVERLAY_WORDS);
-static_assert(ZX279133_PPU_WOE_HIGH_OVERLAY_PC +
-	      ZX279133_PPU_WOE_HIGH_OVERLAY_WORDS ==
-	      ZX279133_PPU_L2BR_D21_PC &&
-	      ZX279133_PPU_L2BR_D21_PC + ZX279133_PPU_L2BR_D21_WORDS ==
-	      ZX279133_PPU_L2BR_D13U_EG_PC &&
-	      ZX279133_PPU_L2BR_D13U_EG_PC + ZX279133_PPU_L2BR_D13U_EG_WORDS ==
-	      ZX279133_PPU_COMP_D19_PC &&
-	      ZX279133_PPU_COMP_D19_PC + ZX279133_PPU_COMP_EXT_WORDS ==
-	      ZX279133_PPU_USB_D22_PC &&
-	      ZX279133_PPU_USB_D22_PC + 12U == ZX279133_PPU_USB_D22C_PC &&
-	      ZX279133_PPU_USB_D22_PC + ZX279133_PPU_USB_D22_WORDS <=
-	      ZX279133_PPU_SQM_PROG_END);
-static_assert(ZX279133_PPU_SQM_PROG_END == ZX279133_PPU_TUN_PROG_START &&
-	      ZX279133_PPU_TUN_D04_PC == ZX279133_PPU_TUN_PROG_START &&
-	      ZX279133_PPU_TUN_D04_PC + ZX279133_PPU_TUN_D04_WORDS ==
-	      ZX279133_PPU_TUN_D12_PC &&
-	      ZX279133_PPU_TUN_D12_PC + ZX279133_PPU_TUN_D12_WORDS <=
-	      ZX279133_PPU_TUN_PROG_END &&
-	      ZX279133_PPU_TUN_PROG_END == ZX279133_PPU_OEM_TAIL_START);
+	      4U * ARRAY_SIZE(zx279132_ppu_entry_pcs) <= ZFP_ZONE_E1_END);
+static_assert(ZFP_SQM_PC == ZFP_ZONE_E2A_START &&
+	      ZFP_SQM_PC + ZFP_SQM_WORDS == ZFP_ACL_PC &&
+	      ZFP_ACL_PC + ZFP_ACL_WORDS == ZFP_WIFI_TX_PC &&
+	      ZFP_WIFI_TX_PC + ZFP_WIFI_TX_WORDS == ZFP_WIFI_RX_PC &&
+	      ZFP_WIFI_RX_PC + ZFP_WIFI_RX_WORDS == ZFP_WMM_PC &&
+	      ZFP_WMM_PC + ZFP_WMM_WORDS == ZFP_WOE_PUNT_PC &&
+	      ZFP_WOE_PUNT_PC + ZFP_WOE_PUNT_WORDS == ZFP_WOE_HIGH_OVERLAY_PC);
+static_assert(ZFP_WOE_MTK_TX_EXT_PC == ZFP_WOE_HIGH_OVERLAY_PC &&
+	      ZFP_WOE_QCA_TX_PC == ZFP_WOE_HIGH_OVERLAY_PC &&
+	      ZFP_WOE_MTK_TX_EXT_PC + ZFP_WOE_MTK_TX_EXT_WORDS == ZFP_WOE_MTK_RX_EXT_PC &&
+	      ZFP_WOE_MTK_TX_EXT_PC + ZFP_WOE_MTK_TX_EXT_132_WORDS == ZFP_WOE_MTK_RX_EXT_132_PC &&
+	      ZFP_WOE_MTK_RX_EXT_PC + ZFP_WOE_MTK_RX_EXT_WORDS ==
+	      ZFP_WOE_HIGH_OVERLAY_PC + ZFP_WOE_HIGH_OVERLAY_WORDS &&
+	      ZFP_WOE_MTK_RX_EXT_132_PC + ZFP_WOE_MTK_RX_EXT_WORDS <=
+	      ZFP_WOE_HIGH_OVERLAY_PC + ZFP_WOE_HIGH_OVERLAY_WORDS &&
+	      ZFP_WOE_QCA_TX_PC + ZFP_WOE_QCA_TX_WORDS == ZFP_WOE_QCA_RX_EXT_PC &&
+	      ZFP_WOE_QCA_RX_EXT_PC + ZFP_WOE_QCA_RX_EXT_WORDS <=
+	      ZFP_WOE_HIGH_OVERLAY_PC + ZFP_WOE_HIGH_OVERLAY_WORDS);
+static_assert(ZFP_WOE_HIGH_OVERLAY_PC + ZFP_WOE_HIGH_OVERLAY_WORDS == ZFP_L2B_WIFI_PC &&
+	      ZFP_L2B_WIFI_PC + ZFP_L2B_WIFI_WORDS == ZFP_L2B_EPON_EG_PC &&
+	      ZFP_L2B_EPON_EG_PC + ZFP_L2B_EPON_EG_WORDS == ZFP_X2G5_IN_PC &&
+	      ZFP_X2G5_IN_PC + ZFP_X2G5_IN_WORDS == ZFP_USB_PC &&
+	      ZFP_USB_PC + 12U == ZFP_USB_IN_PC &&
+	      ZFP_USB_PC + ZFP_USB_WORDS == ZFP_X2G5_STUB_A_PC &&
+	      ZFP_X2G5_STUB_A_PC + ZFP_X2G5_STUB_A_WORDS == ZFP_X2G5_STUB_B_PC &&
+	      ZFP_X2G5_STUB_B_PC + ZFP_X2G5_STUB_B_WORDS == ZFP_MESH_PC &&
+	      ZFP_MESH_PC + ZFP_MESH_WORDS == ZFP_TNL_RET_PC &&
+	      ZFP_TNL_RET_PC + ZFP_TNL_RET_WORDS == ZFP_TNL_RSS_BODY_PC &&
+	      (ZFP_TNL_RSS_BODY_WORDS % 4U) == 0U &&
+	      ZFP_TNL_RSS_BODY_PC + ZFP_TNL_RSS_BODY_WORDS <= ZFP_ZONE_E2A_END);
+static_assert(ZFP_ZONE_E2A_END == ZFP_ZONE_E2B_START &&
+	      ZFP_TUN_PC == ZFP_ZONE_E2B_START &&
+	      ZFP_TUN_PC + ZFP_TUN_WORDS == ZFP_FRAG_PC &&
+	      ZFP_FRAG_PC + ZFP_FRAG_WORDS <= ZFP_ZONE_E2B_END &&
+	      ZFP_ZONE_E2B_END == ZX279133_PPU_OEM_TAIL_START);
 
 #define ZX279133_PPU_RX_HASH2_TUN_BLK_PC	8776U
 #define ZX279133_PPU_RX_HASH2_KEEP_BLK_PC	8880U
 #define ZX279133_PPU_PC8196_ORIG	ZX279133_PPU_BR_INSN(8197U, 8456U, 0x28c0U)
 #define ZX279133_PPU_PC8196_HOOK	ZX279133_PPU_BR_INSN(8197U, 5272U, 0x28c0U)
 #define ZX279133_PPU_PC8464_ORIG	ZX279133_PPU_BR_INSN(8465U, 8730U, 0x28c0U)
-#define ZX279133_PPU_PC8464_HOOK	ZX279133_PPU_BR_INSN(8465U, 5284U, 0x28c0U)
+#define ZX279133_PPU_PC8464_HOOK	ZX279133_PPU_BR_INSN(8465U, 5282U, 0x28c0U)
 #define ZX279133_PPU_PC8740_ORIG	ZX279133_PPU_BR_INSN(8741U, 8893U, 0x28c0U)
-#define ZX279133_PPU_PC8740_HOOK	ZX279133_PPU_BR_INSN(8741U, 5294U, 0x28c0U)
+#define ZX279133_PPU_PC8740_HOOK	ZX279133_PPU_BR_INSN(8741U, 5293U, 0x28c0U)
 #define ZX279133_PPU_PC8779_ORIG	ZX279133_PPU_BR_INSN(8813U, 8780U, 0x2860U)
-#define ZX279133_PPU_PC8779_HOOK	ZX279133_PPU_JMP_INSN(ZX279133_PPU_TUN_D04_PC, 8779U)
+#define ZX279133_PPU_PC8779_HOOK	ZX279133_PPU_JMP_INSN(ZFP_TUN_PC, 8779U)
 #define ZX279133_PPU_PC8883_CLEAR_TUN	0x0107fa0008000522ULL
 #define ZX279133_PPU_PC8883_KEEP_TUN	0x0107fe0002000520ULL
 
 /*
- * D-10 v2 @ PC 5272..5303 (32 slots in Zone G, hooks rx_hash @ 8196/8464/8740):
+ * zfp-esp @ PC 5272..5303 (32 slots in Zone G, hooks zfp-rss @ 8196/8464/8740):
  * Role-inverted dual-stack IPsec ESP (IPPROTO_ESP = 50) symmetric RSS bounce.
- * Relocating zero-CBR rx_hash (716 slots) to Zone E1 (8192..8907) while keeping
+ * Relocating zero-CBR zfp-rss (716 slots) to Zone E1 (8192..8907) while keeping
  * this 32-slot `cbr != 50` discriminator in Zone G (< 8192) saves 768 golden
  * slots. Sub0/Sub1 use SPR[16]; Sub2 uses SPR[2] to preserve live SPR[16] QID.
+ *
+ * Sub0 (PC 8196 <- OEM PC 1558) inherits SPR[6][23:16] = L3_off from OEM PC 131
+ * / PC 642. Sub1 (PC 8464 <- OEM PC 1893) and Sub2 (PC 8740 <- OEM PC 2216) are
+ * reached by non-TCP/UDP packets that bypassed PC 642 (SPR[6][23:16] == 0), so
+ * both prime SPR[6][23:16] = SPR[18][15:8] + SPR[20][23:16] before LD_PKT using
+ * the is_ipv6 branch as the 1-cycle RAW guard (also feeding zfp-tnl-rss).
  */
-static const u64 zx279133_esp_rss_ext_prog[ZX279133_PPU_ESP_D10_WORDS] = {
-	/* Sub-block 0 @ PC 5272..5283 (caller: PC 8196 no_pc; scratch SPR[16]) */
+static const u64 zx279133_esp_rss_ext_prog[ZFP_ESP_WORDS] = {
+	/* Sub-block 0 @ PC 5272..5281 (caller: PC 8196 no_pc; scratch SPR[16]) */
 	0x01080a4c8a4ea860ULL, /* 5272: branch is_ipv6 -> 5277 : 5273 */
 	0x0704000028120520ULL, /* 5273: LD_PKT SPR[16] <- L3+9 (v4 proto) */
 	0x0000000000000000ULL, /* 5274: NOP (RAW guard) */
@@ -4631,22 +4678,22 @@ static const u64 zx279133_esp_rss_ext_prog[ZX279133_PPU_ESP_D10_WORDS] = {
 	0x0000000000000000ULL, /* 5278: NOP (RAW guard) */
 	0x0290a480000c2647ULL, /* 5279: cbr SPR[16]!=50 -> PC 5281 */
 	0x01080a5090138520ULL, /* 5280: JMP -> PC 8231 (v6 ESP hit) */
-	0x01080a5110840520ULL, /* 5281: JMP -> PC 8456 (non-ESP miss) */
-	0x0000000000000000ULL, /* 5282: pad */
-	0x0000000000000000ULL, /* 5283: pad */
-	/* Sub-block 1 @ PC 5284..5293 (caller: PC 8464 no_pc; scratch SPR[16]) */
-	0x01080a528a54a860ULL, /* 5284: branch is_ipv6 -> 5289 : 5285 */
-	0x0704000028120520ULL, /* 5285: LD_PKT SPR[16] <- L3+9 */
-	0x0000000000000000ULL, /* 5286: NOP (RAW guard) */
-	0x0290a480000da647ULL, /* 5287: cbr SPR[16]!=50 -> PC 5293 */
-	0x01080a5490888520ULL, /* 5288: JMP -> PC 8465 (ESP hit) */
-	0x07040000280c0520ULL, /* 5289: LD_PKT SPR[16] <- L3+6 */
-	0x0000000000000000ULL, /* 5290: NOP (RAW guard) */
-	0x0290a480000da647ULL, /* 5291: cbr SPR[16]!=50 -> PC 5293 */
-	0x01080a5690888520ULL, /* 5292: JMP -> PC 8465 (ESP hit) */
-	0x01080a57110d0520ULL, /* 5293: JMP -> PC 8730 (non-ESP miss) */
-	/* Sub-block 2 @ PC 5294..5303 (caller: PC 8740 no_pc; MUST use SPR[2]!) */
-	0x01080a578a59a860ULL, /* 5294: branch is_ipv6 -> 5299 : 5295 */
+	0x01080a5110840520ULL, /* 5281: JMP -> PC 8456 (non-ESP miss / zfp-tnl-rss Sub0) */
+	/* Sub-block 1 @ PC 5282..5292 (caller: PC 8464 no_pc; scratch SPR[16]) */
+	0x0601a092148000e7ULL, /* 5282: SPR[6][23:16] = SPR[18][15:8] + SPR[20][23:16] (L3_off) */
+	0x01080a520a542860ULL, /* 5283: branch is_ipv6 -> 5288 : 5284 (RAW guard) */
+	0x0704000028120520ULL, /* 5284: LD_PKT SPR[16] <- L3+9 */
+	0x0000000000000000ULL, /* 5285: NOP (RAW guard) */
+	0x0290a480000d8647ULL, /* 5286: cbr SPR[16]!=50 -> PC 5292 */
+	0x01080a5410888520ULL, /* 5287: JMP -> PC 8465 (ESP hit) */
+	0x07040000280c0520ULL, /* 5288: LD_PKT SPR[16] <- L3+6 */
+	0x0000000000000000ULL, /* 5289: NOP (RAW guard) */
+	0x0290a480000d8647ULL, /* 5290: cbr SPR[16]!=50 -> PC 5292 */
+	0x01080a5610888520ULL, /* 5291: JMP -> PC 8465 (ESP hit) */
+	0x01080a56910d0520ULL, /* 5292: JMP -> PC 8730 (non-ESP miss / zfp-tnl-rss Sub1) */
+	/* Sub-block 2 @ PC 5293..5303 (caller: PC 8740 no_pc; MUST use SPR[2]!) */
+	0x0601a092148000e7ULL, /* 5293: SPR[6][23:16] = SPR[18][15:8] + SPR[20][23:16] (L3_off) */
+	0x01080a578a59a860ULL, /* 5294: branch is_ipv6 -> 5299 : 5295 (RAW guard) */
 	0x0700800028120520ULL, /* 5295: LD_PKT SPR[2] <- L3+9 */
 	0x0000000000000000ULL, /* 5296: NOP (RAW guard) */
 	0x0290a410000ee647ULL, /* 5297: cbr SPR[2]!=50 -> PC 5303 */
@@ -4655,11 +4702,11 @@ static const u64 zx279133_esp_rss_ext_prog[ZX279133_PPU_ESP_D10_WORDS] = {
 	0x0000000000000000ULL, /* 5300: NOP (RAW guard) */
 	0x0290a410000ee647ULL, /* 5301: cbr SPR[2]!=50 -> PC 5303 */
 	0x01080a5b91128520ULL, /* 5302: JMP -> PC 8741 (ESP hit) */
-	0x01080a5c17280520ULL, /* 5303: JMP -> PC 11856 (D-12 L3_UNFRAG) */
+	0x01080a5c17280520ULL, /* 5303: JMP -> PC 11856 (zfp-frag L3_UNFRAG / zfp-tnl-rss Sub2) */
 };
 
-/* D-12 @ PC 11856..11867 (Zone E2): unfragmented non-TCP/UDP/ESP L3 stamp -> PC 8903 */
-static const u64 zx279133_l3_unfrag_d12_prog[ZX279133_PPU_TUN_D12_WORDS] = {
+/* zfp-frag @ PC 11856..11867 (Zone E2B): unfragmented non-TCP/UDP/ESP L3 stamp -> PC 8903 */
+static const u64 zx279133_l3_unfrag_d12_prog[ZFP_FRAG_WORDS] = {
 	0x0700800018600523ULL, /* 11856: LD_META SPR[2] <- meta[0x1860] */
 	0x0000000000000000ULL, /* 11857: NOP (RAW guard) */
 	0x0100ba0002000520ULL, /* 11858: MOVI SPR[2][29] <- 1 (L3_UNFRAG) */
@@ -4672,6 +4719,79 @@ static const u64 zx279133_l3_unfrag_d12_prog[ZX279133_PPU_TUN_D12_WORDS] = {
 	0x0000000000000000ULL, /* 11865: pad */
 	0x0000000000000000ULL, /* 11866: pad */
 	0x0000000000000000ULL, /* 11867: pad */
+};
+
+
+/*
+ * zfp-tnl-rss @ Zone G PC 5724..5747 (24 slots) + Zone E2 PC 11200..11315
+ * (116 slots, 0 CALL / SPR[1] preserved): symmetric inner-IP (SIP ^ DIP)
+ * multi-core RSS hashing for outer protocols 4 (IPIP/4in6), 41 (SIT 6rd/6in6)
+ * and 47 (GREv4/GREv6). Reuses outer protocol already loaded by zfp-esp.
+ */
+#define ZFP_TNL_HASH_PAIR(base_pc, off_a, off_b, fold_pc) \
+	ZFP_LD_PKT32_L3_INSN(2U, (off_a)), \
+	ZFP_LD_PKT32_L3_INSN(16U, (off_b)), \
+	0x0000000000000000ULL, \
+	ZFP_XOR32_R2_R16_INSN, \
+	ZX279133_PPU_JMP_INSN((fold_pc), (base_pc) + 4U)
+
+#define ZFP_TNL_PROTO_BLK(base_pc, v4_a, v4_b, v6_a, v6_b, fold_pc) \
+	ZX279133_PPU_BR_INSN((base_pc) + 6U, (base_pc) + 1U, 0x2860U), \
+	ZFP_TNL_HASH_PAIR((base_pc) + 1U, (v4_a), (v4_b), (fold_pc)), \
+	ZFP_TNL_HASH_PAIR((base_pc) + 6U, (v6_a), (v6_b), (fold_pc))
+
+#define ZFP_TNL_SUB2_PROTO_BLK(base_pc, v4_a, v4_b, v6_a, v6_b) \
+	0x040000f80000069bULL, /* ST_META meta[0x1868] <- SPR[31] */ \
+	0x0000000000000000ULL, /* NOP */ \
+	0x0507c0800000053fULL, /* SPR[31] <- SPR[16] */ \
+	ZFP_TNL_PROTO_BLK((base_pc) + 3U, (v4_a), (v4_b), (v6_a), (v6_b), ZFP_RSS2_PC + 60U)
+
+static const u64 zx279133_zfp_tnl_rss_disp_prog[ZFP_TNL_RSS_DISP_WORDS] = {
+	/* Sub0 @ 5724..5731 (proto in SPR[16][7:0]; miss -> 8456) */
+	ZFP_CBR_INSN(ZFP_TNL_RSS_DISP_PC + 4U, 16U, 0U, 8U, 4U, 0U),
+	ZFP_CBR_INSN(ZFP_TNL_RSS_DISP_PC + 5U, 16U, 0U, 8U, 41U, 0U),
+	ZFP_CBR_INSN(ZFP_TNL_RSS_DISP_PC + 6U, 16U, 0U, 8U, 47U, 0U),
+	ZX279133_PPU_JMP_INSN(ZFP_RSS0_PC + 264U, ZFP_TNL_RSS_DISP_PC + 3U),
+	ZX279133_PPU_JMP_INSN(ZFP_TNL_RSS_BODY_PC + 0U, ZFP_TNL_RSS_DISP_PC + 4U),
+	ZX279133_PPU_JMP_INSN(ZFP_TNL_RSS_BODY_PC + 11U, ZFP_TNL_RSS_DISP_PC + 5U),
+	ZX279133_PPU_JMP_INSN(ZFP_TNL_RSS_BODY_PC + 22U, ZFP_TNL_RSS_DISP_PC + 6U),
+	0x0000000000000000ULL,
+	/* Sub1 @ 5732..5739 (proto in SPR[16][7:0]; miss -> 8730) */
+	ZFP_CBR_INSN(ZFP_TNL_RSS_DISP_PC + 12U, 16U, 0U, 8U, 4U, 0U),
+	ZFP_CBR_INSN(ZFP_TNL_RSS_DISP_PC + 13U, 16U, 0U, 8U, 41U, 0U),
+	ZFP_CBR_INSN(ZFP_TNL_RSS_DISP_PC + 14U, 16U, 0U, 8U, 47U, 0U),
+	ZX279133_PPU_JMP_INSN(ZFP_RSS1_PC + 270U, ZFP_TNL_RSS_DISP_PC + 11U),
+	ZX279133_PPU_JMP_INSN(ZFP_TNL_RSS_BODY_PC + 36U, ZFP_TNL_RSS_DISP_PC + 12U),
+	ZX279133_PPU_JMP_INSN(ZFP_TNL_RSS_BODY_PC + 47U, ZFP_TNL_RSS_DISP_PC + 13U),
+	ZX279133_PPU_JMP_INSN(ZFP_TNL_RSS_BODY_PC + 58U, ZFP_TNL_RSS_DISP_PC + 14U),
+	0x0000000000000000ULL,
+	/* Sub2 @ 5740..5747 (proto in SPR[2][7:0], SPR[16] LIVE; miss -> ZFP_FRAG_PC) */
+	ZFP_CBR_INSN(ZFP_TNL_RSS_DISP_PC + 20U, 2U, 0U, 8U, 4U, 0U),
+	ZFP_CBR_INSN(ZFP_TNL_RSS_DISP_PC + 21U, 2U, 0U, 8U, 41U, 0U),
+	ZFP_CBR_INSN(ZFP_TNL_RSS_DISP_PC + 22U, 2U, 0U, 8U, 47U, 0U),
+	ZX279133_PPU_JMP_INSN(ZFP_FRAG_PC, ZFP_TNL_RSS_DISP_PC + 19U),
+	ZX279133_PPU_JMP_INSN(ZFP_TNL_RSS_BODY_PC + 72U, ZFP_TNL_RSS_DISP_PC + 20U),
+	ZX279133_PPU_JMP_INSN(ZFP_TNL_RSS_BODY_PC + 86U, ZFP_TNL_RSS_DISP_PC + 21U),
+	ZX279133_PPU_JMP_INSN(ZFP_TNL_RSS_BODY_PC + 100U, ZFP_TNL_RSS_DISP_PC + 22U),
+	0x0000000000000000ULL,
+};
+
+static const u64 zx279133_zfp_tnl_rss_body_prog[ZFP_TNL_RSS_BODY_WORDS] = {
+	/* Sub0 @ 11200..11235 -> fold @ 8214 */
+	ZFP_TNL_PROTO_BLK(ZFP_TNL_RSS_BODY_PC + 0U,  32U, 36U, 52U, 56U, ZFP_RSS0_PC + 22U),
+	ZFP_TNL_PROTO_BLK(ZFP_TNL_RSS_BODY_PC + 11U, 40U, 56U, 60U, 76U, ZFP_RSS0_PC + 22U),
+	ZFP_TNL_PROTO_BLK(ZFP_TNL_RSS_BODY_PC + 22U, 36U, 40U, 56U, 60U, ZFP_RSS0_PC + 22U),
+	0ULL, 0ULL, 0ULL,
+	/* Sub1 @ 11236..11271 -> fold @ 8486 */
+	ZFP_TNL_PROTO_BLK(ZFP_TNL_RSS_BODY_PC + 36U, 32U, 36U, 52U, 56U, ZFP_RSS1_PC + 26U),
+	ZFP_TNL_PROTO_BLK(ZFP_TNL_RSS_BODY_PC + 47U, 40U, 56U, 60U, 76U, ZFP_RSS1_PC + 26U),
+	ZFP_TNL_PROTO_BLK(ZFP_TNL_RSS_BODY_PC + 58U, 36U, 40U, 56U, 60U, ZFP_RSS1_PC + 26U),
+	0ULL, 0ULL, 0ULL,
+	/* Sub2 @ 11272..11315 -> save SPR[31]/SPR[16] + fold @ 8796 */
+	ZFP_TNL_SUB2_PROTO_BLK(ZFP_TNL_RSS_BODY_PC + 72U,  32U, 36U, 52U, 56U),
+	ZFP_TNL_SUB2_PROTO_BLK(ZFP_TNL_RSS_BODY_PC + 86U,  40U, 56U, 60U, 76U),
+	ZFP_TNL_SUB2_PROTO_BLK(ZFP_TNL_RSS_BODY_PC + 100U, 36U, 40U, 56U, 60U),
+	0ULL, 0ULL,
 };
 
 static int zx279133_ppu_check_idle_range(const struct firmware *fw,
@@ -4700,7 +4820,7 @@ static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
 	};
 	const struct zx279133_rx_hash_program *programs = rx_hash_ipv6 ?
 		zx279133_rx_hash_ipv6_programs : zx279133_rx_hash_programs;
-	bool want_esp = !eth->is_zx279132 && rx_hash_ipv6 && rx_hash_esp;
+	bool want_esp = rx_hash_ipv6 && rx_hash_esp;
 	unsigned int which, i;
 	int ret;
 
@@ -4709,29 +4829,61 @@ static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
 		if (programs[0].inst[4] != ZX279133_PPU_PC8196_ORIG ||
 		    programs[1].inst[4] != ZX279133_PPU_PC8464_ORIG ||
 		    programs[2].inst[4] != ZX279133_PPU_PC8740_ORIG ||
-		    zx279133_ppu_check_idle_range(fw,
-						  ZX279133_PPU_ESP_D10_PC,
-						  ZX279133_PPU_ESP_D10_WORDS) ||
-		    zx279133_ppu_check_idle_range(fw,
-						  ZX279133_PPU_TUN_D12_PC,
-						  ZX279133_PPU_TUN_D12_WORDS)) {
+		    zx279133_ppu_check_idle_range(fw, ZFP_ESP_PC,
+						  ZFP_ESP_WORDS) ||
+		    zx279133_ppu_check_idle_range(fw, ZFP_FRAG_PC,
+						  ZFP_FRAG_WORDS)) {
 			dev_warn(eth->dev,
 				 "RX hash ESP anchor mismatch; retaining TCP/UDP RSS only\n");
 			want_esp = false;
 		} else {
-			for (i = 0; i < ARRAY_SIZE(zx279133_esp_rss_ext_prog);
-			     i += 4) {
-				ret = zx279133_ppu_hash_write(
-					eth, ZX279133_PPU_ESP_D10_PC + i,
-					&zx279133_esp_rss_ext_prog[i]);
-				if (ret)
-					return ret;
-			}
+			u64 esp_img[ZFP_ESP_WORDS];
+			bool want_tnl_rss =
+				!zx279133_ppu_check_idle_range(
+					fw, ZFP_TNL_RSS_DISP_PC,
+					ZFP_TNL_RSS_DISP_WORDS) &&
+				!zx279133_ppu_check_idle_range(
+					fw, ZFP_TNL_RSS_BODY_PC,
+					ZFP_TNL_RSS_BODY_WORDS);
+
+			memcpy(esp_img, zx279133_esp_rss_ext_prog,
+			       sizeof(esp_img));
 			for (i = 0; i < ARRAY_SIZE(zx279133_l3_unfrag_d12_prog);
 			     i += 4) {
 				ret = zx279133_ppu_hash_write(
-					eth, ZX279133_PPU_TUN_D12_PC + i,
+					eth, ZFP_FRAG_PC + i,
 					&zx279133_l3_unfrag_d12_prog[i]);
+				if (ret)
+					return ret;
+			}
+			if (want_tnl_rss) {
+				for (i = 0; i < ARRAY_SIZE(zx279133_zfp_tnl_rss_body_prog);
+				     i += 4) {
+					ret = zx279133_ppu_hash_write(
+						eth, ZFP_TNL_RSS_BODY_PC + i,
+						&zx279133_zfp_tnl_rss_body_prog[i]);
+					if (ret)
+						return ret;
+				}
+				for (i = 0; i < ARRAY_SIZE(zx279133_zfp_tnl_rss_disp_prog);
+				     i += 4) {
+					ret = zx279133_ppu_hash_write(
+						eth, ZFP_TNL_RSS_DISP_PC + i,
+						&zx279133_zfp_tnl_rss_disp_prog[i]);
+					if (ret)
+						return ret;
+				}
+				esp_img[9] = ZX279133_PPU_JMP_INSN(
+					ZFP_TNL_RSS_DISP_PC + 0U, ZFP_ESP_PC + 9U);
+				esp_img[20] = ZX279133_PPU_JMP_INSN(
+					ZFP_TNL_RSS_DISP_PC + 8U, ZFP_ESP_PC + 20U);
+				esp_img[31] = ZX279133_PPU_JMP_INSN(
+					ZFP_TNL_RSS_DISP_PC + 16U, ZFP_ESP_PC + 31U);
+				WRITE_ONCE(eth->zfp_tnl_rss_active, true);
+			}
+			for (i = 0; i < ARRAY_SIZE(esp_img); i += 4) {
+				ret = zx279133_ppu_hash_write(
+					eth, ZFP_ESP_PC + i, &esp_img[i]);
 				if (ret)
 					return ret;
 			}
@@ -4930,7 +5082,7 @@ static int zx279133_ppu_sg351_pppoe_prepare(struct zx279133_eth *eth,
 		0x0000000000000000ULL, /* 8943: pad */
 	};
 	/*
-	 * D-14 v2 @ PC 10808..10823 (Zone E2, hook PC 612 My-MAC==1: 622 -> 10808):
+	 * zfp-acl @ PC 10808..10823 (Zone E2, hook PC 612 My-MAC==1: 622 -> 10808):
 	 * Direct multi-port L3/PPPoE-only LAN ingress SMAC upload PLCR (CALL 2450).
 	 * Zero CBR and zero 0x533/0x30..0x33 -> native on ZX279133 & ZX279132.
 	 */
@@ -5063,15 +5215,91 @@ static int zx279133_ppu_sg351_pppoe_prepare(struct zx279133_eth *eth,
 
 	for (i = 0; i < 4; i++)
 		block[i] = get_unaligned_be64(fw->data + 16 + (612 + i) * 8);
-	/* PC 612: My-MAC==1 -> 10808 (D-14 v2 L3/PPPoE upload PLCR), no -> 613 */
+	/* PC 612: My-MAC==1 -> 10808 (zfp-acl L3/PPPoE upload PLCR), no -> 613 */
 	block[0] = ZX279133_PPU_BR_INSN(ZX279133_PPU_SG351_D14_V2_PC, 613U, 0x2840U);
 	ret = zx279133_ppu_hash_write(eth, 612, block);
 	if (ret)
 		return ret;
 
+	/*
+	 * zfp-tnl @ Zone G PC 5716..5723 (8 slots) + Zone E2 PC 11196..11199
+	 * (4 slots): closes the single-pass 4in6 & PPPoE+4in6 encapsulation gap
+	 * at PC 805 -> PC 3079..3130 -> ZFP_PPPOE_MAIN_PC (5308) across all
+	 * direct multi-port / PON boards while preserving SPR[2][1:0] via BIT(2).
+	 */
+	if (get_unaligned_be64(fw->data + 16 + 805 * 8) ==
+		    0x02905f078004e041ULL &&
+	    get_unaligned_be64(fw->data + 16 + 3079 * 8) ==
+		    0x0108060400912c80ULL &&
+	    get_unaligned_be64(fw->data + 16 + 3120 * 8) ==
+		    0x0108061880910520ULL &&
+	    get_unaligned_be64(fw->data + 16 + 3130 * 8) ==
+		    0x0108061d80910520ULL &&
+	    !zx279133_ppu_check_idle_range(fw, ZFP_TNL_DISP_PC,
+					   ZFP_TNL_DISP_WORDS) &&
+	    !zx279133_ppu_check_idle_range(fw, ZFP_TNL_RET_PC,
+					   ZFP_TNL_RET_WORDS)) {
+		static const u64 zfp_tnl_disp[ZFP_TNL_DISP_WORDS] = {
+			0x02905f078004e041ULL, /* 5716: r32[31:30]==2 -> 3047 (DECAP) */
+			ZFP_CBR_INSN(ZFP_TNL_DISP_PC + 4U, 32U, 30U, 2U, 1U, 0U),
+			ZX279133_PPU_JMP_INSN(806U, ZFP_TNL_DISP_PC + 2U),
+			0x0000000000000000ULL,
+			ZFP_MOVI_INSN(2U, 2U, 1U, 1U), /* 5720: SPR[2][2] <- 1 */
+			ZX279133_PPU_JMP_INSN(3079U, ZFP_TNL_DISP_PC + 5U),
+			0x0000000000000000ULL,
+			0x0000000000000000ULL,
+		};
+		static const u64 zfp_tnl_ret[ZFP_TNL_RET_WORDS] = {
+			ZFP_CBR_INSN(290U, 2U, 2U, 1U, 0U, 0U),
+			ZFP_MOVI_INSN(2U, 2U, 1U, 0U), /* 11197: SPR[2][2] <- 0 */
+			ZX279133_PPU_JMP_INSN(ZFP_PPPOE_MAIN_PC,
+					      ZFP_TNL_RET_PC + 2U),
+			0x0000000000000000ULL,
+		};
+		u64 rblk[4];
+
+		for (i = 0; i < ARRAY_SIZE(zfp_tnl_disp); i += 4) {
+			ret = zx279133_ppu_hash_write(
+				eth, ZFP_TNL_DISP_PC + i, &zfp_tnl_disp[i]);
+			if (ret)
+				return ret;
+		}
+		ret = zx279133_ppu_hash_write(eth, ZFP_TNL_RET_PC, zfp_tnl_ret);
+		if (ret)
+			return ret;
+
+		ret = zx279133_ppu_instruction_read(eth, 3076, rblk);
+		if (ret)
+			return ret;
+		rblk[3] = ZX279133_PPU_BR_INSN(ZFP_TNL_RET_PC, 3080U, 0x2c80U);
+		ret = zx279133_ppu_hash_write(eth, 3076, rblk);
+		if (ret)
+			return ret;
+
+		ret = zx279133_ppu_instruction_read(eth, 3120, rblk);
+		if (ret)
+			return ret;
+		rblk[0] = ZX279133_PPU_JMP_INSN(ZFP_TNL_RET_PC, 3120U);
+		ret = zx279133_ppu_hash_write(eth, 3120, rblk);
+		if (ret)
+			return ret;
+
+		ret = zx279133_ppu_instruction_read(eth, 3128, rblk);
+		if (ret)
+			return ret;
+		rblk[2] = ZX279133_PPU_JMP_INSN(ZFP_TNL_RET_PC, 3130U);
+		ret = zx279133_ppu_hash_write(eth, 3128, rblk);
+		if (ret)
+			return ret;
+
+		WRITE_ONCE(eth->zfp_tnl_4in6_active, true);
+	}
+
 	for (i = 0; i < 4; i++)
 		block[i] = get_unaligned_be64(fw->data + 16 + (804 + i) * 8);
-	block[3] = ZX279133_PPU_JMP_INSN(ZX279133_PPU_SG351_PPPOE_MAIN_PC, 807U);
+	if (READ_ONCE(eth->zfp_tnl_4in6_active))
+		block[1] = ZX279133_PPU_JMP_INSN(ZFP_TNL_DISP_PC, 805U);
+	block[3] = ZX279133_PPU_JMP_INSN(ZFP_PPPOE_MAIN_PC, 807U);
 	ret = zx279133_ppu_hash_write(eth, 804, block);
 	if (ret)
 		return ret;
@@ -5131,21 +5359,21 @@ static int zx279133_ppu_sg351_pppoe_prepare(struct zx279133_eth *eth,
 	return zx279133_ppu_hash_write(eth, 840, block);
 }
 
-/* D-07 @ PC 10800..10807 (Zone E2, hooked at PC 2334 when NPU-SQM enabled) */
+/* zfp-sqm @ PC 10800..10807 (Zone E2, hooked at PC 2334 when NPU-SQM enabled) */
 #define ZX279133_PPU_PC289_ORIG		0x029064efc0000020ULL
 #define ZX279133_PPU_PC806_ORIG		0x029062e7c0036020ULL
 #define ZX279133_PPU_PC2334_ORIG	0x050640e680008524ULL
 #define ZX279133_PPU_PC2334_HOOK	ZX279133_PPU_JMP_INSN(ZX279133_PPU_SQM_D07_PC, 2334U)
 
 static const u64 zx279133_sqm_ext_prog[ZX279133_PPU_SQM_D07_WORDS] = {
-	0x050640e680008524ULL, /* 10800: D-07: copy SPR[25][4:0] <- SPR[28][30:26], clr=1 */
-	0x029048e7c0040000ULL, /* 10801: D-07: cbr SPR[28][31]==0 -> PC 2336 (<8192) */
-	0x05064aee80000525ULL, /* 10802: D-07: copy SPR[25][10:5] <- SPR[29][31:26], clr=0 */
-	0x0000000000000000ULL, /* 10803: D-07: NOP (RAW guard) */
-	0x050656e7c0000520ULL, /* 10804: D-07: copy SPR[25][11] <- SPR[28][31] (=1), clr=0 */
-	0x0108151b04908520ULL, /* 10805: D-07: branch -> PC 2337 */
-	0x0000000000000000ULL, /* 10806: D-07: pad */
-	0x0000000000000000ULL, /* 10807: D-07: pad */
+	0x050640e680008524ULL, /* 10800: zfp-sqm: copy SPR[25][4:0] <- SPR[28][30:26], clr=1 */
+	0x029048e7c0040000ULL, /* 10801: zfp-sqm: cbr SPR[28][31]==0 -> PC 2336 (<8192) */
+	0x05064aee80000525ULL, /* 10802: zfp-sqm: copy SPR[25][10:5] <- SPR[29][31:26], clr=0 */
+	0x0000000000000000ULL, /* 10803: zfp-sqm: NOP (RAW guard) */
+	0x050656e7c0000520ULL, /* 10804: zfp-sqm: copy SPR[25][11] <- SPR[28][31] (=1), clr=0 */
+	0x0108151b04908520ULL, /* 10805: zfp-sqm: branch -> PC 2337 */
+	0x0000000000000000ULL, /* 10806: zfp-sqm: pad */
+	0x0000000000000000ULL, /* 10807: zfp-sqm: pad */
 };
 
 static int zx279133_ppu_sqm_ext_prepare(struct zx279133_eth *eth,
@@ -5451,7 +5679,7 @@ static const u64 zx279133_ppu_d16b_ext_132[ZX279133_PPU_WIFI_D16B_EXT_WORDS] = {
  *  - Zone G WOE_LOW_OVERLAY (PC 5640..5647, 8 words): 4 CBR-targeted REO trap
  *    reason stubs + JMP -> 11005 (dead post-EOP PC 2172 tail retired).
  *  - Zone E2 WOE_HIGH_OVERLAY (PC 10896..11027, 132 words, mutually-exclusive
- *    with mt76): D-18a TCL3 TX (10896..10935, 40 words) + D-18b REO8 0-CPU RX
+ *    with mt76): zfp-woe-qca-tx TCL3 TX (10896..10935, 40 words) + zfp-woe-qca-rx REO8 0-CPU RX
  *    fastpath & trap62 commit body (10936..11027, 92 words), 0 fastpath cycles.
  */
 #define ZX279133_PPU_PC4899_D18_HOOK		ZX279133_PPU_JMP_INSN(ZX279133_PPU_WIFI_D18A_PC, 4899U)
@@ -5542,7 +5770,7 @@ static int zx279133_ppu_wifi_d15_prepare(struct zx279133_eth *eth,
 		blk4840[i] = get_unaligned_be64(fw->data + 16 + (4840 + i) * 8);
 	}
 	blk1936[0] = ZX279133_PPU_PC1936_HOOK;
-	/* Always arm D-15a first; WOE activates post-SPA in woe_mode_sync */
+	/* Always arm zfp-wifi-tx first; WOE activates post-SPA in woe_mode_sync */
 	blk4840[2] = ZX279133_PPU_PC4842_HOOK;
 
 	ret = zx279133_ppu_hash_write(eth, 1936, blk1936);
@@ -5788,7 +6016,7 @@ int zx279133_np_wifi_woe_mode_sync_locked(struct zx279133_eth *eth,
 	/* Never touch PPU/SPA on non-Wi-Fi boards when WOE was never armed */
 	if (!woe_hw_active && !READ_ONCE(eth->wifi_woe_ppu_armed))
 		return 0;
-	/* Never unhook PC 4842 into Intel WAV600 TX unless D-16 is loaded */
+	/* Never unhook PC 4842 into Intel WAV600 TX unless zfp-woe-mtk is loaded */
 	if (woe_hw_active && !eth->ppu_wifi_d16_loaded)
 		return -EOPNOTSUPP;
 
@@ -5797,11 +6025,11 @@ int zx279133_np_wifi_woe_mode_sync_locked(struct zx279133_eth *eth,
 
 	if (woe_hw_active) {
 		/*
-		 * Race-free enable: arm D-16 TX hooks (4899/4902 -> Zone E2),
+		 * Race-free enable: arm zfp-woe-mtk-tx hooks (4899/4902 -> Zone E2),
 		 * remap Q16 Wi-Fi traps (4799/4918/4956 -> Q11), route DUP[3]
 		 * 0x62 trap (4960) to clean punt stub 10876, force multi-port
 		 * post-Reorder WOE RX (4757) into PC 561, and point RX SPA
-		 * entries (mem[49..54/50] -> Zone E2 D-16b entry) BEFORE
+		 * entries (mem[49..54/50] -> Zone E2 zfp-woe-mtk-rx entry) BEFORE
 		 * unhooking PC 4842. Roll back atomically on any mid-way error.
 		 */
 		ret = zx279133_ppu_patch_slot_locked(
@@ -6266,7 +6494,7 @@ int zx279133_np_wltbl_init_locked(struct zx279133_eth *eth, bool woe_hw_active,
 	 * gnode[1] -> r32 (wifi_exist[31], mul_to_uni_dis[30], wmm_qos[28],
 	 * idm_q[13:9], staid_num[8:0]) and gnode[0] -> r33 (mtu[31:16],
 	 * r33[11:4]=0).
-	 * Only clear mul_to_uni_dis (BIT(30)) when D-17c (PC 4878 safe trap)
+	 * Only clear mul_to_uni_dis (BIT(30)) when zfp-wmm (PC 4878 safe trap)
 	 * is loaded so SDT 0x6f misses punt cleanly to CPU instead of dropping.
 	 */
 	u32 r32 = 0U;
@@ -6842,11 +7070,11 @@ int zx279133_ppu_sqm_hooks_set(struct zx279133_eth *eth, bool arm)
 		}
 
 		/*
-		 * D-07 extended PLCR-4K (2100..4095) sets fast[19] BIT(7)
+		 * zfp-sqm extended PLCR-4K (2100..4095) sets fast[19] BIT(7)
 		 * (SPR[28][31]) and fast[3][7:2] (SPR[29][31:26]). NOP the
 		 * unused OEM tunnel encap/decap branches at PC 289 (SPR[29][31]
 		 * -> PC 3200) and PC 806 (SPR[28][31] -> PC 3163) BEFORE
-		 * arming D-07 so extended policer flows are never corrupted.
+		 * arming zfp-sqm so extended policer flows are never corrupted.
 		 */
 		blk288[1] = 0ULL;
 		wrote_288 = true;
@@ -6869,7 +7097,7 @@ int zx279133_ppu_sqm_hooks_set(struct zx279133_eth *eth, bool arm)
 		goto out_gate;
 	}
 
-	/* Disarm path: unhook D-07 at PC 2334, drain, then restore PC 806/289. */
+	/* Disarm path: unhook zfp-sqm at PC 2334, drain, then restore PC 806/289. */
 	{
 		int r_sub;
 
@@ -7037,7 +7265,7 @@ err_rollback:
 }
 
 /*
- * D-04 @ PC 11800..11855 (56 slots in Tail Zone B, dynamically hooked from
+ * zfp-tun @ PC 11800..11855 (56 slots in Zone E2B, dynamically hooked from
  * PC 6635 when a running IFF_TUN | IFF_NO_PI device is bound via npu_tun):
  * Zero-DDR-lookup dual-stack dynamic bit-tree Fake-IP hardware pre-filter.
  * Preserves SPR[10] in scratch SPR[2], stamps meta[0x1860] BIT(30) on match,
@@ -7064,7 +7292,7 @@ err_rollback:
 #define ZX279133_D13_EXT_EG_TAG_OUT_PC	(ZX279133_PPU_L2BR_D13_EXT_PC + 126U)
 #define ZX279133_D13_EXT_EG_PUSH_OUT_PC	(ZX279133_PPU_L2BR_D13_EXT_PC + 137U)
 
-/* D-13 v2 Base: PC 5356..5483 (128 words in Zone G, contiguous with Ext) */
+/* zfp-l2b Base: PC 5356..5483 (128 words in Zone G, contiguous with Ext) */
 static const u64 zx279133_l2br_d13_tmpl[ZX279133_PPU_L2BR_D13_WORDS] = {
 	/*  5356 */ 0x01080a768ab52840ULL, 0x0290aa9600054401ULL, 0x01080ab60a77b220ULL, 0x0290aa7000054405ULL,
 	/*  5360 */ 0x0000000000000000ULL, 0x0290aa9400054442ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
@@ -7100,7 +7328,7 @@ static const u64 zx279133_l2br_d13_tmpl[ZX279133_PPU_L2BR_D13_WORDS] = {
 	/*  5480 */ 0x01080ab480b58520ULL, 0x0000000000000000ULL, 0x0290128c00144127ULL, 0x01080ab601300520ULL,
 };
 
-/* D-13 v2 Ext: PC 5484..5627 (144 words in Zone G, 0 gap after Base) */
+/* zfp-l2b Ext: PC 5484..5627 (144 words in Zone G, 0 gap after Base) */
 static const u64 zx279133_l2br_d13_ext_tmpl[ZX279133_PPU_L2BR_D13_EXT_WORDS] = {
 	/*  5484 */ 0x0290ac9400012042ULL, 0x0290aa9400054402ULL, 0x01080ab78ab50520ULL, 0x0000000000000000ULL,
 	/*  5488 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
@@ -7182,27 +7410,55 @@ static u64 zx279133_ppu_movi_u16(u8 dst, u8 dst_bit, u8 width, u16 imm16)
 #define ZX279133_PPU_PC921_D20_HOOK	ZX279133_PPU_JMP_INSN(ZX279133_PPU_COMP_D20_STUB_B_PC, 921U)
 
 /*
- * Zone E2 @ PC 11124..11135 (12 words, 0 golden slots):
- *  - 11124..11127: D-19_ext (Hook PC 590)
- *  - 11128..11131: D-20 Stub A'_ext (Hook PC 344; wired <16 returns in 1 cycle)
- *  - 11132..11135: D-20 Stub B'_ext (Hook PC 921; wired <16 returns in 1 cycle)
+ * zfp-x2g5 + zfp-mesh Zone E2 blocks (0 golden slots):
+ *  - ZFP_X2G5_IN_PC   (11124..11135, 12 words): UNI 57 ingress + 8-word FTTR gemport reserve
+ *  - ZFP_X2G5_STUB_PC (11164..11179, 16 words): Stub A' (344) & Stub B' (921) routing
+ *    r15 < 16 -> wired, 16..55/58+ -> Wi-Fi PC 4842, r15 == 56 -> ZFP_MESH_PC, r15 == 57 -> UNI 57
+ *  - ZFP_MESH_PC      (11180..11195, 16 words): FTTR mini-OLT UNI 56 (0x0702) pre-reserved target
  */
-static const u64 zx279133_ppu_comp_ext_prog[ZX279133_PPU_COMP_EXT_WORDS] = {
-	/* 11124 */ 0x0110000004db31e0ULL, 0x011000000529b1a0ULL,
-	ZX279133_PPU_BR_INSN(2189U, ZX279133_PPU_COMP_D19_PC + 3U, 0x2820U),
-	ZX279133_PPU_JMP_INSN(591U, ZX279133_PPU_COMP_D19_PC + 3U),
-	/* 11128 */ 0x02980a7800033a07ULL, 0x02909678000d4727ULL,
-	ZX279133_PPU_CALL_INSN(ZX279133_PPU_COMP_D20_CORE_PC),
-	ZX279133_PPU_JMP_INSN(345U, ZX279133_PPU_COMP_D20_STUB_A_PC + 3U),
-	/* 11132 */ 0x02981c7800035a07ULL, 0x02909678000d4727ULL,
-	ZX279133_PPU_CALL_INSN(ZX279133_PPU_COMP_D20_CORE_PC),
-	ZX279133_PPU_JMP_INSN(922U, ZX279133_PPU_COMP_D20_STUB_B_PC + 3U),
+static const u64 zx279133_ppu_comp_ext_prog[ZFP_X2G5_IN_WORDS] = {
+	/* 11124..11127: Hook PC 590 */
+	0x0110000004db31e0ULL, 0x011000000529b1a0ULL,
+	ZX279133_PPU_BR_INSN(2189U, ZFP_X2G5_IN_PC + 3U, 0x2820U),
+	ZX279133_PPU_JMP_INSN(591U, ZFP_X2G5_IN_PC + 3U),
+	/* 11128..11135: 8-word IDLE reserve for FTTR 0x0702 gemport_id snapshot */
+	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
+	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
+	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
+	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
+};
+
+#define ZFP_X2G5_STUB_V3(stub_pc, ret_pc) \
+	ZFP_CBR_CMP_INSN((ret_pc), 15U, 0U, 8U, 16U, 6U), \
+	ZFP_CBR_CMP_INSN(4842U, 15U, 0U, 8U, ZX279133_ZX201_FTTR_UNI_PORT, 6U), \
+	ZFP_CBR_CMP_INSN(4842U, 15U, 0U, 8U, ZX279133_ZX201_UNI_PORT + 1U, 5U), \
+	0x0500807800008520ULL, /* copy SPR[2][0] <- SPR[15][0], clr=1 */ \
+	0x0000000000000000ULL, /* 1-cycle RAW guard */ \
+	ZX279133_PPU_BR_INSN((stub_pc) + 6U, ZFP_MESH_PC, 0x1000U), \
+	ZX279133_PPU_CALL_INSN(ZFP_X2G5_CORE_PC), \
+	ZX279133_PPU_JMP_INSN((ret_pc), (stub_pc) + 7U)
+
+static const u64 zx279133_zfp_x2g5_stubs_prog[ZFP_X2G5_STUB_WORDS] = {
+	ZFP_X2G5_STUB_V3(ZFP_X2G5_STUB_A_PC, 345U),
+	ZFP_X2G5_STUB_V3(ZFP_X2G5_STUB_B_PC, 922U),
+};
+
+static const u64 zx279133_zfp_mesh_prog[ZFP_MESH_WORDS] = {
+	/* Safe 0-CPU discard anchor (PC 4256) until FTTR downlink arms 0x0702 encap */
+	ZX279133_PPU_JMP_INSN(4256U, ZFP_MESH_PC),
+	0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
+	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
+	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
+	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
+	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
+	ZX279133_PPU_IDLE_INSN, ZX279133_PPU_IDLE_INSN,
 };
 
 /*
  * Zone G @ PC 5324..5355 (32 golden slots):
  *  - 5324..5351: d20_uni57_tx (<60B zero-pad loop + 4B 0x0703 push + r15=5)
- *  - 5352..5355: Stub C (CBR target from D-21b & JMP target from D-13 -> PC 924)
+ *  - 5352..5355: Stub C (CBR target from zfp-l2b-wifi & JMP target from zfp-l2b -> PC 924)
  */
 static const u64 zx279133_ppu_comp_d20_core_prog[ZX279133_PPU_COMP_D20_CORE_WORDS +
 						 ZX279133_PPU_COMP_D20_STUB_C_WORDS] = {
@@ -7229,26 +7485,43 @@ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
 	if (get_unaligned_be64(fw->data + 16 + 590 * 8) != ZX279133_PPU_PC590_ORIG ||
 	    get_unaligned_be64(fw->data + 16 + 344 * 8) != ZX279133_PPU_PC344_ORIG ||
 	    get_unaligned_be64(fw->data + 16 + 921 * 8) != ZX279133_PPU_PC921_ORIG ||
-	    zx279133_ppu_check_idle_range(fw, ZX279133_PPU_COMP_D19_PC,
+	    zx279133_ppu_check_idle_range(fw, ZFP_X2G5_IN_PC,
 					  ARRAY_SIZE(zx279133_ppu_comp_ext_prog)) ||
-	    zx279133_ppu_check_idle_range(fw, ZX279133_PPU_COMP_D20_CORE_PC,
+	    zx279133_ppu_check_idle_range(fw, ZFP_X2G5_STUB_A_PC,
+					  ZFP_X2G5_STUB_WORDS + ZFP_MESH_WORDS) ||
+	    zx279133_ppu_check_idle_range(fw, ZFP_X2G5_CORE_PC,
 					  ARRAY_SIZE(zx279133_ppu_comp_d20_core_prog)))
 		return -ESTALE;
 
 	for (i = 0; i < ARRAY_SIZE(zx279133_ppu_comp_d20_core_prog); i += 4) {
 		ret = zx279133_ppu_hash_write(
-			eth, ZX279133_PPU_COMP_D20_CORE_PC + i,
+			eth, ZFP_X2G5_CORE_PC + i,
 			&zx279133_ppu_comp_d20_core_prog[i]);
 		if (ret)
 			return ret;
 	}
 	for (i = 0; i < ARRAY_SIZE(zx279133_ppu_comp_ext_prog); i += 4) {
 		ret = zx279133_ppu_hash_write(
-			eth, ZX279133_PPU_COMP_D19_PC + i,
+			eth, ZFP_X2G5_IN_PC + i,
 			&zx279133_ppu_comp_ext_prog[i]);
 		if (ret)
 			return ret;
 	}
+	for (i = 0; i < ARRAY_SIZE(zx279133_zfp_mesh_prog); i += 4) {
+		ret = zx279133_ppu_hash_write(
+			eth, ZFP_MESH_PC + i,
+			&zx279133_zfp_mesh_prog[i]);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < ARRAY_SIZE(zx279133_zfp_x2g5_stubs_prog); i += 4) {
+		ret = zx279133_ppu_hash_write(
+			eth, ZFP_X2G5_STUB_A_PC + i,
+			&zx279133_zfp_x2g5_stubs_prog[i]);
+		if (ret)
+			return ret;
+	}
+	WRITE_ONCE(eth->zfp_mesh_loaded, true);
 
 	for (i = 0; i < 4; i++)
 		blk[i] = get_unaligned_be64(fw->data + 16 + (588 + i) * 8);
@@ -7272,13 +7545,13 @@ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
 		return ret;
 
 	dev_info(eth->dev,
-		 "PPU companion D-19/D-20 armed on mcode_intel (UNI%u)\n",
-		 ZX279133_ZX201_UNI_PORT);
+		 "PPU zfp-x2g5/zfp-mesh armed on mcode_intel (UNI%u + FTTR UNI%u)\n",
+		 ZX279133_ZX201_UNI_PORT, ZX279133_ZX201_FTTR_UNI_PORT);
 	return 0;
 }
 
 /*
- * D-13u split companion for untagged EPON <-> LAN L2 bridge (saving 12 golden
+ * zfp-l2b-epon split companion for untagged EPON <-> LAN L2 bridge (saving 12 golden
  * slots over monolithic < 8192 placement):
  *  - Ingress (d13u[0..11] @ Zone G PC 5628..5639, entered via CBR from PC 5361):
  *    QinQ -> oem_607 (5482); untagged -> SDT 9 SA lookup -> ut_hit_<k>.
@@ -7692,11 +7965,27 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
 	memset(eth->ppu_l2br_d13u_prog, 0, sizeof(eth->ppu_l2br_d13u_prog));
 
 	if (arm) {
+		if (!arm_d13u) {
+			ret = zx279133_ppu_scrub_idle_range(
+				eth, ZFP_L2B_EPON_IN_PC, ZFP_L2B_EPON_IN_WORDS);
+			if (ret)
+				goto out_gate;
+			ret = zx279133_ppu_scrub_idle_range(
+				eth, ZFP_L2B_EPON_EG_PC, ZFP_L2B_EPON_EG_WORDS);
+			if (ret)
+				goto out_gate;
+		}
+		if (!arm_d21) {
+			ret = zx279133_ppu_scrub_idle_range(
+				eth, ZFP_L2B_WIFI_PC, ZFP_L2B_WIFI_WORDS);
+			if (ret)
+				goto out_gate;
+		}
 		if (arm_d13u) {
 			const u64 *d13u_eg =
 				&d13u_prog[ZX279133_PPU_L2BR_D13U_IN_WORDS];
 
-			/* Write split D-13u (5628..5639 & 11116..11123) before D-13. */
+			/* Write split zfp-l2b-epon (5628..5639 & 11116..11123) before zfp-l2b. */
 			for (i = 0; i < ZX279133_PPU_L2BR_D13U_IN_WORDS; i += 4) {
 				ret = zx279133_ppu_hash_write(
 					eth, ZX279133_PPU_L2BR_D13U_IN_PC + i,
@@ -7721,7 +8010,7 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
 					goto out_gate;
 			}
 		}
-		/* Contiguous D-13 v2 Base + Ext @ PC 5356..5627 (Ext first, then Base). */
+		/* Contiguous zfp-l2b Base + Ext @ PC 5356..5627 (Ext first, then Base). */
 		for (i = ZX279133_PPU_L2BR_D13_WORDS; i < total_words; i += 4) {
 			ret = zx279133_ppu_hash_write(
 				eth, ZX279133_PPU_L2BR_D13_PC + i, &prog[i]);
@@ -7750,6 +8039,15 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
 		WRITE_ONCE(eth->ppu_l2br_d21_active, arm_d21);
 		WRITE_ONCE(eth->ppu_l2br_d13u_active, arm_d13u);
 		WRITE_ONCE(eth->ppu_l2br_ext_active, true);
+	} else {
+		(void)zx279133_ppu_scrub_idle_range(
+			eth, ZFP_L2B_PC, ZFP_L2B_WORDS + ZFP_L2B_EXT_WORDS);
+		(void)zx279133_ppu_scrub_idle_range(
+			eth, ZFP_L2B_EPON_IN_PC, ZFP_L2B_EPON_IN_WORDS);
+		(void)zx279133_ppu_scrub_idle_range(
+			eth, ZFP_L2B_EPON_EG_PC, ZFP_L2B_EPON_EG_WORDS);
+		(void)zx279133_ppu_scrub_idle_range(
+			eth, ZFP_L2B_WIFI_PC, ZFP_L2B_WIFI_WORDS);
 	}
 
 out_gate:
@@ -7861,7 +8159,10 @@ static int zx279133_np_tun_sync_rss_locked(struct zx279133_eth *eth,
 			return 0;
 		eth->saved_rx_rss_map[0] = eth->rx_rss_map[0];
 		eth->saved_rx_rss_map[1] = eth->rx_rss_map[1];
-		/* N-15: WAN (port 0) -> CPU0 (Q12..15), LAN (port 1) -> CPU1 (Q4..7) */
+		/* N-15: IDM queue masks are anti-symmetric in BIT(28)^BIT(27):
+		 * BIT(27)=1 maps WAN (port 0, Q8..15) to Q12..15 (DIRECT_RX -> CPU0)
+		 * and LAN (port 1, Q0..7) to Q4..7 (LOCAL_MASK -> CPU1).
+		 */
 		target_map[0] = 0xffU;
 		target_map[1] = 0xffU;
 	} else {
@@ -7925,7 +8226,7 @@ int zx279133_np_tun_runtime_sync(struct zx279133_eth *eth)
 	int ret = 0;
 
 	lockdep_assert_held(&eth->datapath_lock);
-	if (!eth->ppu_mcode_prepared || eth->is_zx279132 ||
+	if (!eth->ppu_mcode_prepared ||
 	    !READ_ONCE(eth->rx_hash_ipv6_active)) {
 		WRITE_ONCE(eth->ppu_tun_ext_active, false);
 		memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
@@ -7975,7 +8276,7 @@ int zx279133_np_tun_runtime_sync(struct zx279133_eth *eth)
 	}
 
 	/* Disarm PC 8779 and drain in-flight PPU microthreads before rewriting
-	 * PC 11800..11855 (D-04) so live packets never fetch half-written code.
+	 * PC 11800..11855 (zfp-tun) so live packets never fetch half-written code.
 	 */
 	if (blk[3] != ZX279133_PPU_PC8779_ORIG) {
 		blk[3] = ZX279133_PPU_PC8779_ORIG;
@@ -8036,6 +8337,19 @@ int zx279133_np_tun_runtime_sync(struct zx279133_eth *eth)
 		if (ret)
 			goto out_gate;
 	} else {
+		static const u64 idle_blk[4] = {
+			ZX279133_PPU_IDLE_INSN,
+			ZX279133_PPU_IDLE_INSN,
+			ZX279133_PPU_IDLE_INSN,
+			ZX279133_PPU_IDLE_INSN,
+		};
+
+		for (i = 0; i < ZX279133_PPU_TUN_D04_WORDS; i += 4) {
+			ret = zx279133_ppu_hash_write(
+				eth, ZX279133_PPU_TUN_D04_PC + i, idle_blk);
+			if (ret)
+				goto out_gate;
+		}
 		ret = zx279133_np_tun_sync_rss_locked(eth, false);
 		if (ret)
 			goto out_gate;
@@ -8285,6 +8599,9 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
 	WRITE_ONCE(eth->rx_hash_active, false);
 	WRITE_ONCE(eth->rx_hash_ipv6_active, false);
 	WRITE_ONCE(eth->rx_hash_esp_active, false);
+	WRITE_ONCE(eth->zfp_tnl_4in6_active, false);
+	WRITE_ONCE(eth->zfp_tnl_rss_active, false);
+	WRITE_ONCE(eth->zfp_mesh_loaded, false);
 	WRITE_ONCE(eth->ppu_tun_ext_active, false);
 	memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
 	WRITE_ONCE(eth->ppu_l2br_ext_active, false);
@@ -8327,6 +8644,12 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
 		return -ESTALE;
 	}
 	agclk = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
+	tail_base = eth->is_zx279132 ?
+		    ZX279132_PPU_OEM_TAIL_START : ZX279133_PPU_OEM_TAIL_START;
+	/* Establish deterministic 100% IDLE baseline across Zone G / E1 / E2 */
+	ret = zx279133_ppu_scrub_idle_range(eth, first, tail_base - first);
+	if (ret)
+		goto out_gate;
 
 	if (eth->is_zx279132) {
 		u64 *img = kvcalloc(first, sizeof(*img), GFP_KERNEL);
@@ -8586,6 +8909,9 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
 	WRITE_ONCE(eth->rx_hash_active, false);
 	WRITE_ONCE(eth->rx_hash_ipv6_active, false);
 	WRITE_ONCE(eth->rx_hash_esp_active, false);
+	WRITE_ONCE(eth->zfp_tnl_4in6_active, false);
+	WRITE_ONCE(eth->zfp_tnl_rss_active, false);
+	WRITE_ONCE(eth->zfp_mesh_loaded, false);
 }
 
 static const u32 zx279133_spa_tpid_values[] = {
@@ -8860,7 +9186,7 @@ static void zx279133_nppu_late_prepare(struct zx279133_eth *eth)
 	       eth->base + ZX279133_SPA_IPV6_CRC_MODE);
 	if (!eth->is_zx279132)
 		writel((eth->nppu_late_saved[1] & ~ZX279133_GLB_OAM_MASK) |
-		       (eth->multi_port_mode ? ZX279133_GLB_OAM_SG351_VALUE :
+		       (eth->multi_port_mode ? ZX279133_GLB_OAM_DIRECT_VALUE :
 					       ZX279133_GLB_OAM_VALUE),
 		       eth->base + ZX279133_GLB_OAM_EN);
 	eth->nppu_late_prepared = true;
@@ -9014,8 +9340,8 @@ int zx279133_np_prepare(struct zx279133_eth *eth)
 	dev_info(eth->dev, "NP init: MF port PPU setup done\n");
 
 	if (eth->multi_port_mode) {
-		dev_info(eth->dev, "NP init: SG351 ports bring-up begin\n");
-		ret = zx279133_sg351_ports_bringup(eth);
+		dev_info(eth->dev, "NP init: direct ports bring-up begin\n");
+		ret = zx279133_direct_ports_bringup(eth);
 	} else {
 		dev_info(eth->dev, "NP init: LAN port bring-up begin\n");
 		ret = zx279133_lan_port_bringup(eth);

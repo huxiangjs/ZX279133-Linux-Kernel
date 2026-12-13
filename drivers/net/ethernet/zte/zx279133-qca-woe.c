@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * ZTE ZX279133 QCN9224 Stock Direct WOE backend (REO8 + TCL3/WBM4).
- * Runs on unified mcode_intel.bin via D-18a (PC 10896..10935) & D-18b
- * (Zone G PC 5640..5647 + Zone E2 PC 10936..11027 dual overlay), sharing D-17a/b and D-21 SDT 9 L2 bridge infrastructure.
+ * Runs on unified mcode_intel.bin via zfp-woe-qca-tx (PC 10896..10935) & zfp-woe-qca-rx
+ * (Zone G PC 5640..5647 + Zone E2 PC 10936..11027 dual overlay), sharing zfp-wmm and zfp-l2b-wifi SDT 9 L2 bridge infrastructure.
  */
 
 #include <linux/bitfield.h>
@@ -1806,7 +1806,7 @@ static int zx279133_woe_sta_add(struct zx279133_woe_provider *provider,
 	sta->logical_ssid = logical_ssid;
 	sta->peer = *peer;
 
-	/* SDT 0x6b (4-word ZCAM): D-18b REO8 -> {group * 8, logical_ssid} */
+	/* SDT 0x6b (4-word ZCAM): zfp-woe-qca REO8 -> {group * 8, logical_ssid} */
 	put_unaligned_le32(((u32)peer->vdev_id << 14) | peer->peer_id, v2_key);
 	put_unaligned_le16(group * 8, v2_rsp + 4);
 	v2_rsp[6] = logical_ssid;
@@ -1819,7 +1819,7 @@ static int zx279133_woe_sta_add(struct zx279133_woe_provider *provider,
 		return ret;
 
 	/*
-	 * SDT 0x6e (8-word ZCAM): mcode_intel.bin PC 4748/4881 + D-18a PC 7583:
+	 * SDT 0x6e (8-word ZCAM): mcode_intel.bin PC 4748/4881 + zfp-woe-qca TX:
 	 *  - r44 (mac_rsp[12..15] LE): wcid/peer_id[18:8] | vport[7:2]
 	 *  - r45 (mac_rsp[8..11]  LE): tid_addr[31:16] | peer_id[15:0]
 	 */
@@ -2387,8 +2387,8 @@ EXPORT_SYMBOL_GPL(zte_nppt_woe_get_ops);
 
 /*
  * Unified zte_woe_ops backend callbacks bridging QCN9224 into Slot B's
- * fnoffload.ko, zx279133-host.c (D-21 SDT 9 L2 bridge + SMAC Host),
- * D-17a (per-VAP isolate/hairpin), and D-17b (SQM->WMM DSCP).
+ * fnoffload.ko, zx279133-host.c (zfp-l2b-wifi SDT 9 L2 bridge + SMAC Host),
+ * zfp-wmm (per-VAP isolate/hairpin & SQM->WMM DSCP).
  */
 static bool zx279133_qca_backend_available(struct zx279133_eth *eth)
 {

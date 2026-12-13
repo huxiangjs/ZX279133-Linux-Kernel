@@ -1317,12 +1317,14 @@ static ssize_t npu_esp_rss_show(struct device *dev,
 		return -ENODEV;
 
 	return sysfs_emit(buf,
-			  "enabled=%u active=%u ipv6=%u ppu_pc=%u..%u rx_esp_hash_packets=%lld\n",
-			  !eth->is_zx279132 && zx279133_np_esp_rss_enabled(),
+			  "enabled=%u active=%u ipv6=%u zfp_esp_pc=%u..%u zfp_tnl_4in6=%u zfp_tnl_rss=%u ppu_pc=%u..%u rx_esp_hash_packets=%lld\n",
+			  zx279133_np_esp_rss_enabled(),
 			  READ_ONCE(eth->rx_hash_esp_active),
 			  READ_ONCE(eth->rx_hash_ipv6_active),
-			  ZX279133_PPU_ESP_D10_PC,
-			  ZX279133_PPU_ESP_D10_PC + ZX279133_PPU_ESP_D10_WORDS - 1U,
+			  ZFP_ESP_PC, ZFP_ESP_PC + ZFP_ESP_WORDS - 1U,
+			  READ_ONCE(eth->zfp_tnl_4in6_active) ? 1U : 0U,
+			  READ_ONCE(eth->zfp_tnl_rss_active) ? 1U : 0U,
+			  ZFP_ESP_PC, ZFP_ESP_PC + ZFP_ESP_WORDS - 1U,
 			  (long long)atomic64_read(&eth->rx_esp_hash_packets));
 }
 static DEVICE_ATTR_RO(npu_esp_rss);
@@ -1413,8 +1415,8 @@ static ssize_t npu_tun_show(struct device *dev, struct device_attribute *attr,
 		"enabled=%u active=%u auto=%u route=%u ppu_armed=%u ppu_pc=%u..%u tun_dev=%s bound_dev=%s tun_devs=%s lan_dev=%s lan_gw_mac=%pM lan_net=%pI4 lan_mask=%pI4 fakeip4=%pI4/%u fakeip6=%pI6c/%u bypass_ports=%s bypass_ips=%s rx_xmit_packets=%llu rx_xmit_bytes=%llu rx_csum_valid=%llu rx_route_hits=%llu rx_bypass_hits=%llu rx_ring_drops=%llu rx_fallbacks=%llu\n",
 		eth->tun_cfg.enabled, !!ctx, eth->tun_cfg.auto_discover,
 		eth->tun_cfg.route_fib, READ_ONCE(eth->ppu_tun_ext_active),
-		ZX279133_PPU_TUN_D04_PC,
-		ZX279133_PPU_TUN_D04_PC + ZX279133_PPU_TUN_D04_WORDS - 1U,
+		ZFP_TUN_PC,
+		ZFP_TUN_PC + ZFP_TUN_WORDS - 1U,
 		eth->tun_cfg.tun_name[0] ? eth->tun_cfg.tun_name : "auto",
 		(ctx && ctx->tun_dev) ? ctx->tun_dev->name : "none",
 		devs_list,
@@ -1588,6 +1590,7 @@ static int zx279133_eth_probe(struct platform_device *pdev)
 	spin_lock_init(&eth->rx_buffer_lock);
 	atomic_set(&eth->rx_poll_active, 0);
 	spin_lock_init(&eth->tx_lock);
+	spin_lock_init(&eth->spa_mac_lock);
 	spin_lock_init(&eth->irq_lock);
 	spin_lock_init(&eth->ptp_lock);
 	mutex_init(&eth->ptp_cmd_lock);

@@ -7,15 +7,15 @@
  * to mt_wifi.ko, while also supporting standard cfg80211/mac80211 WLAN netdevs
  * and explicit WLTBL/WOE registration via <linux/zte_woe.h>.
  *
- * Datapath architecture (Disp 1936 @ PPU PC 5316..5323 + D-15a/b @ PC 10824..10847, zero 0x533 ERAM opcodes):
+ * Datapath architecture (Disp 1936 @ PPU PC 5316..5323 + zfp-wifi-tx/rx @ PC 10824..10847, zero 0x533 ERAM opcodes):
  *  - Upstream (mtwifi -> __netif_receive_skb_core -> IDM CPU TX -> PPU PC 561):
  *    Unicast IPv4/IPv6/PPPoE data frames enter PPU with in_port = 16..47;
  *    ZCAM/SE-DDR hits transmit at wire speed out PON (USCH), LAN (SSCH), or
- *    cross-band WiFi (D-15a), applying NAT, PPPoE, 4in6, VLAN, and PLCR-4K SQM.
+ *    cross-band WiFi (zfp-wifi-tx), applying NAT, PPPoE, 4in6, VLAN, and PLCR-4K SQM.
  *    Unlearned/slow frames punt back with source_port = 16..47 and
  *    skb->zte_wifi_punted = 1 so Linux br-lan / nf_flow_table learns them
  *    cleanly without loops.
- *  - Downstream / LAN->WiFi (PON/LAN -> PPU -> D-15a -> IDM Q11/Q15 -> mtwifi):
+ *  - Downstream / LAN->WiFi (PON/LAN -> PPU -> zfp-wifi-tx -> IDM Q11/Q15 -> mtwifi):
  *    PPU executes full NAT/PPPoE/4in6/VLAN/TTL/CSUM/PLCR-4K and stamps
  *    0x57468000 | da_port in desc->metadata[3], steering even vports (2.4G)
  *    to Q11 (CPU1) and odd vports (5G) to Q15 (CPU0) for direct dev_queue_xmit
@@ -80,7 +80,7 @@ static const struct kernel_param_ops zx279133_wifi_d15_en_ops = {
 
 module_param_cb(wifi_d15_en, &zx279133_wifi_d15_en_ops, &wifi_d15_en, 0644);
 MODULE_PARM_DESC(wifi_d15_en,
-		 "Auto-bind WLAN netdevs for D-15 NPU fastpath when hardware WOE is disabled (default: Y)");
+		 "Auto-bind WLAN netdevs for zfp-wifi NPU fastpath when hardware WOE is disabled (default: Y)");
 
 static int zx279133_wifi_wmm_qos_set(const char *val,
 				     const struct kernel_param *kp)
@@ -107,14 +107,14 @@ static const struct kernel_param_ops zx279133_wifi_wmm_qos_ops = {
 
 module_param_cb(wifi_wmm_qos, &zx279133_wifi_wmm_qos_ops, &wifi_wmm_qos, 0644);
 MODULE_PARM_DESC(wifi_wmm_qos,
-		 "Map NPU-SQM v5 / OAF 3.0 queues to MT7916 WMM AC via PPU D-17b (default: Y)");
+		 "Map NPU-SQM v5 / OAF 3.0 queues to MT7916 WMM AC via PPU zfp-wmm (default: Y)");
 
 static inline u32
 zx279133_wifi_slot_policy_flags(const struct zx279133_wifi_slot *s)
 {
 	u32 flags = 0;
 
-	if (READ_ONCE(s->isolate))
+	if (READ_ONCE(s->isolate) && !READ_ONCE(s->is_mesh_backhaul))
 		flags |= ZX279133_WIFI_VPORT_F_ISOLATE;
 	if (READ_ONCE(s->hairpin_cpu))
 		flags |= ZX279133_WIFI_VPORT_F_HAIRPIN_CPU;
@@ -222,6 +222,10 @@ static bool zx279133_wifi_classify_netdev(const struct net_device *dev,
 		u8 b = 0U;
 
 #if IS_ENABLED(CONFIG_CFG80211)
+		/* Keep 802.11s MESH_POINT (mesh0) under SW bridge STP/HWMP control */
+		if (dev->ieee80211_ptr &&
+		    dev->ieee80211_ptr->iftype == NL80211_IFTYPE_MESH_POINT)
+			return false;
 		if (dev->ieee80211_ptr && dev->ieee80211_ptr->wiphy) {
 			struct wiphy *wiphy = dev->ieee80211_ptr->wiphy;
 
@@ -425,8 +429,8 @@ struct net_device *zx279133_wifi_vport_ndev_rcu(const struct zx279133_eth *eth,
  * Check whether a non-PPPoE unicast Ethernet frame arriving on @dev targets a
  * local L3 gateway MAC (unbridged VAP MAC, bridge master MAC, or VLAN/macvlan
  * SVI upper MAC). Pure L2 intra-bridge frames addressed to peer LAN/Wi-Fi
- * hosts must stay on Linux br-lan when hardware Wi-Fi L2 offload (D-21 / WOE)
- * is inactive; steering them into D-15b causes 100% PPU My-MAC/FDB miss and
+ * hosts must stay on Linux br-lan when hardware Wi-Fi L2 offload (zfp-l2b-wifi / WOE)
+ * is inactive; steering them into zfp-wifi-rx causes 100% PPU My-MAC/FDB miss and
  * cross-CPU IDM punt reordering.
  */
 static bool zx279133_wifi_dmac_is_l3_target_rcu(struct net_device *dev,
@@ -466,8 +470,8 @@ static bool zx279133_wifi_dmac_is_l3_target_rcu(struct net_device *dev,
 /*
  * Fast upstream ingress check in __netif_receive_skb_core().
  * Only steers L3-destined unicast non-SYN/FIN/RST IPv4/IPv6/PPPoE TCP/UDP data
- * frames into PPU when hardware flowtable offload is active (D-13 v2 only
- * accelerates wired/PON ports 0..6 when D-21 WOE is off); pure L2 intra-bridge
+ * frames into PPU when hardware flowtable offload is active (zfp-l2b only
+ * accelerates wired/PON ports 0..6 when zfp-l2b-wifi WOE is off); pure L2 intra-bridge
  * traffic and control frames stay on the native Linux stack in-order.
  */
 static bool zx279133_wifi_offload_rx_cb(struct sk_buff *skb)
@@ -493,7 +497,7 @@ static bool zx279133_wifi_offload_rx_cb(struct sk_buff *skb)
 	if (likely(!slot) || unlikely(!READ_ONCE(slot->up)))
 		return false;
 
-	/* Under active HW WOE (D-16/D-18), non-MTK backend, or D-15 opt-out, Wi-Fi SKBs stay on Linux stack */
+	/* Under active HW WOE (zfp-woe-mtk/qca), non-MTK backend, or zfp-wifi opt-out, Wi-Fi SKBs stay on Linux stack */
 	if (!READ_ONCE(slot->is_usb) &&
 	    (READ_ONCE(eth->woe_ops) != &zx279133_mtk_woe_ops ||
 	     READ_ONCE(eth->wifi_woe_hw_active) ||
@@ -720,13 +724,53 @@ void zx279133_wifi_idm_egress_xmit(struct zx279133_eth *eth,
 		skb->zte_wifi_punted = 1;
 		skb_reset_mac_header(skb);
 		proto = eth_hdr(skb)->h_proto;
-		if ((proto == htons(ETH_P_8021Q) ||
-		     proto == htons(ETH_P_8021AD)) &&
-		    skb->len >= VLAN_ETH_HLEN)
-			nhoff = VLAN_ETH_HLEN;
-		skb_set_network_header(skb, nhoff);
-		skb_reset_mac_len(skb);
-		skb->protocol = proto;
+		{
+			__be16 inner_proto = proto;
+
+			if (proto == htons(ETH_P_8021Q) ||
+			    proto == htons(ETH_P_8021AD)) {
+				struct vlan_hdr _vh;
+				const struct vlan_hdr *vh;
+
+				vh = skb_header_pointer(skb, ETH_HLEN,
+							sizeof(_vh), &_vh);
+				if (vh) {
+					nhoff = VLAN_ETH_HLEN;
+					inner_proto =
+						vh->h_vlan_encapsulated_proto;
+					if (!skb->priority)
+						skb->priority =
+							ntohs(vh->h_vlan_TCI) >>
+							VLAN_PRIO_SHIFT;
+				}
+			}
+			skb_set_network_header(skb, nhoff);
+			skb_reset_mac_len(skb);
+			skb->protocol = proto;
+			if (!skb->priority) {
+				if (inner_proto == htons(ETH_P_IP)) {
+					struct iphdr _iph;
+					const struct iphdr *iph;
+
+					iph = skb_header_pointer(skb, nhoff,
+								 sizeof(_iph),
+								 &_iph);
+					if (iph)
+						skb->priority =
+							(iph->tos >> 5) & 0x7U;
+				} else if (inner_proto == htons(ETH_P_IPV6)) {
+					u8 _v6_b0;
+					const u8 *v6_b0;
+
+					v6_b0 = skb_header_pointer(
+						skb, nhoff, sizeof(_v6_b0),
+						&_v6_b0);
+					if (v6_b0)
+						skb->priority =
+							(*v6_b0 >> 1) & 0x7U;
+				}
+			}
+		}
 	}
 
 	if (likely(!net_xmit_eval(dev_queue_xmit(skb)))) {
@@ -817,9 +861,9 @@ static void zx279133_mtk_woe_hw_reprogram_locked(struct zx279133_eth *eth)
 			return;
 	}
 	/*
-	 * Race-free D-17c sequencing: keep mul_to_uni_dis=1 until PPU D-17
+	 * Race-free zfp-wmm sequencing: keep mul_to_uni_dis=1 until PPU zfp-wmm
 	 * (PC 4878 safe trap) is armed; on disable, zero SDT 0x64 before
-	 * disarming D-17 hooks.
+	 * disarming zfp-wmm hooks.
 	 */
 	(void)zx279133_np_wltbl_init_locked(eth, woe_hw, false, false);
 	(void)zx279133_np_wifi_woe_mode_sync_locked(eth, woe_hw);
@@ -927,7 +971,7 @@ static bool zx279133_mtk_woe_sta_present(const struct zx279133_eth *eth,
 		return false;
 
 	spin_lock_irqsave((spinlock_t *)&eth->wifi_sta_lock, flags);
-	for (i = 0; i < ZX279133_WIFI_MAX_WCIDS; i++) {
+	for_each_set_bit(i, eth->wifi_wcid_valid, ZX279133_WIFI_MAX_WCIDS) {
 		if (eth->wifi_stas[i].valid &&
 		    eth->wifi_stas[i].vport == vport &&
 		    ether_addr_equal(eth->wifi_stas[i].mac, mac)) {
@@ -959,7 +1003,7 @@ void zx279133_wifi_note_sta_active(struct zx279133_eth *eth, const u8 *mac)
 
 	now = jiffies;
 	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
-	for (i = 0; i < ZX279133_WIFI_MAX_WCIDS; i++) {
+	for_each_set_bit(i, eth->wifi_wcid_valid, ZX279133_WIFI_MAX_WCIDS) {
 		if (eth->wifi_stas[i].valid &&
 		    ether_addr_equal(eth->wifi_stas[i].mac, mac)) {
 			WRITE_ONCE(eth->wifi_stas[i].last_hw_active, now);
@@ -999,7 +1043,8 @@ bool zte_wifi_sta_is_hw_active(const u8 *mac, unsigned long max_age_jiffies)
 	eth = rcu_dereference(zx279133_wifi_primary_eth);
 	if (eth && READ_ONCE(eth->wifi_woe_hw_active)) {
 		spin_lock_irqsave(&eth->wifi_sta_lock, flags);
-		for (i = 0; i < ZX279133_WIFI_MAX_WCIDS; i++) {
+		for_each_set_bit(i, eth->wifi_wcid_valid,
+				 ZX279133_WIFI_MAX_WCIDS) {
 			if (eth->wifi_stas[i].valid &&
 			    ether_addr_equal(eth->wifi_stas[i].mac, mac)) {
 				last = READ_ONCE(eth->wifi_stas[i].last_hw_active);
@@ -1031,9 +1076,11 @@ zx279133_mtk_woe_sta_snapshot(const struct zx279133_eth *eth,
 		return 0;
 
 	spin_lock_irqsave((spinlock_t *)&eth->wifi_sta_lock, flags);
-	for (i = 0; i < ZX279133_WIFI_MAX_WCIDS && cnt < max_entries; i++) {
+	for_each_set_bit(i, eth->wifi_wcid_valid, ZX279133_WIFI_MAX_WCIDS) {
 		const struct zx279133_wifi_sta_entry *sta = &eth->wifi_stas[i];
 
+		if (cnt >= max_entries)
+			break;
 		if (!sta->valid || !is_valid_ether_addr(sta->mac) ||
 		    sta->vport < ZX279133_WIFI_VPORT_BASE ||
 		    sta->vport > ZX279133_WIFI_VPORT_MAX)
@@ -1071,7 +1118,8 @@ bool zx279133_wifi_sta_on_vport(const struct zx279133_eth *eth,
 
 	if (!eth->woe_ext_desc_32b) {
 		spin_lock_irqsave((spinlock_t *)&eth->wifi_sta_lock, flags);
-		for (i = 0; i < ZX279133_WIFI_MAX_WCIDS; i++) {
+		for_each_set_bit(i, eth->wifi_wcid_valid,
+				 ZX279133_WIFI_MAX_WCIDS) {
 			const struct zx279133_wifi_sta_entry *sta =
 				&eth->wifi_stas[i];
 
@@ -1261,6 +1309,15 @@ static int zx279133_wifi_bind_dev(struct zx279133_eth *eth,
 		slot->vport = (u8)(ZX279133_WIFI_VPORT_BASE +
 				   (slot - &eth->wifi_slots[0]));
 		slot->band_idx = band_idx;
+	{
+		bool mesh_bh = !strncmp(dev->name, "wds", 3);
+#if IS_ENABLED(CONFIG_CFG80211)
+		if (dev->ieee80211_ptr &&
+		    dev->ieee80211_ptr->iftype == NL80211_IFTYPE_AP_VLAN)
+			mesh_bh = true;
+#endif
+		WRITE_ONCE(slot->is_mesh_backhaul, mesh_bh);
+	}
 		slot->bss_idx = bss_idx;
 		slot->explicit_reg = explicit_reg;
 		slot->ifindex = dev->ifindex;
@@ -1714,7 +1771,8 @@ static int zx279133_wifi_vport_set_flag(struct net_device *dev, u32 flag_bit,
 				bool any_sta = false;
 
 				spin_lock_irqsave(&eth->wifi_sta_lock, flags);
-				for (i = 0; i < ZX279133_WIFI_MAX_WCIDS; i++) {
+				for_each_set_bit(i, eth->wifi_wcid_valid,
+						 ZX279133_WIFI_MAX_WCIDS) {
 					if (eth->wifi_stas[i].valid &&
 					    eth->wifi_stas[i].vport ==
 						    target_vport) {
@@ -2278,7 +2336,8 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
 		 * invalid so Pass 0 clears its ZCAM slot before Pass 1 inserts.
 		 */
 		if (mac && is_valid_ether_addr(mac)) {
-			for (j = 0; j < ZX279133_WIFI_MAX_WCIDS; j++) {
+			for_each_set_bit(j, eth->wifi_wcid_valid,
+					 ZX279133_WIFI_MAX_WCIDS) {
 				struct zx279133_wifi_sta_entry *other =
 					&eth->wifi_stas[j];
 
@@ -2286,6 +2345,7 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
 				    !ether_addr_equal(other->mac, mac))
 					continue;
 				other->valid = false;
+				__clear_bit(j, eth->wifi_wcid_valid);
 				other->dirty = true;
 				for (b = 0; b < ZTE_WOE_REORDER_MAX_BAIDS; b++) {
 					if (eth->wifi_bas[b].valid &&
@@ -2333,6 +2393,7 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
 			eth_zero_addr(sta->mac);
 		WRITE_ONCE(sta->last_hw_active, jiffies);
 		sta->valid = true;
+		__set_bit(wcid, eth->wifi_wcid_valid);
 		sta->dirty = true;
 		need_work = true;
 	} else {
@@ -2340,6 +2401,7 @@ int zte_wltbl_sta_update(u16 wcid, u8 vport, const u8 *mac, bool valid)
 			unsigned int b;
 
 			sta->valid = false;
+			__clear_bit(wcid, eth->wifi_wcid_valid);
 			sta->dirty = true;
 			need_work = true;
 			/* Tear down all HW BA sessions owned by this STA */
@@ -2822,7 +2884,7 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
 		seq_printf(s,
 			   "soc=%s mode=%s d15=%u d16=%u d17=%u d21=%u wmm_qos=%u woe_present=%u woe_enabled=%u static_key=%u red_relaxed=%u reorder=%u(active=%u,dual=%u/cap=%u,en=%#x,tu=%#x,age=%#x/%#x,bar=%lld/%lld) stas=%u(zcam=%u,mul=%u) trap62=%lld(p49=%lld,p51=%lld,r14=%lld,last_reason=0x%02x,port=%u) trap63=%lld trap_short=%lld trap_lp13b=%lld q16_23=%lld(irqs=%lld) trap64_tx=%lld rls_recycled=%lld roam_stale_del_ignored=%lld tun_xmit=%lld(%lldB) fakeip_bypass=%lld\n",
 			   eth->is_zx279132 ? "zx279132" : "zx279133",
-			   zte_woe_any_enabled() ? "woe-hw-d16" : (READ_ONCE(wifi_d15_en) ? "idm-direct-d15" : "linux-sw-only"),
+			   zte_woe_any_enabled() ? "zfp-woe-mtk" : (READ_ONCE(wifi_d15_en) ? "zfp-wifi" : "linux-sw-only"),
 			   eth->ppu_wifi_d15_loaded ? 1U : 0U,
 			   eth->ppu_wifi_d16_loaded ? 1U : 0U,
 			   eth->ppu_wifi_d17_loaded ? 1U : 0U,
@@ -2875,7 +2937,7 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
 
 		if (!sl->used || sl->is_usb)
 			continue;
-		seq_printf(s, "%u\t%s\t%s\t%s\t%u\t%c%c%c\t%pM\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\n",
+		seq_printf(s, "%u\t%s\t%s\t%s\t%u\t%c%c%c%c\t%pM\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\n",
 			   sl->vport, sl->ifname,
 			   sl->band_idx ? "5g/6g" : "2.4g",
 			   sl->is_wan ? "WAN" : "LAN",
@@ -2883,6 +2945,7 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
 			   READ_ONCE(sl->isolate) ? 'I' : '-',
 			   READ_ONCE(sl->hairpin_cpu) ? 'H' : '-',
 			   READ_ONCE(sl->mc2uc) ? 'M' : '-',
+			   READ_ONCE(sl->is_mesh_backhaul) ? 'B' : '-',
 			   sl->bssid,
 			   (long long)atomic64_read(&sl->up_ppu_packets),
 			   (long long)atomic64_read(&sl->up_ppu_bytes),
@@ -3005,6 +3068,38 @@ static void zx279133_wifi_cleanup_action(void *data)
 #endif
 }
 
+
+u32 zx279133_wifi_roam_flush_mac(struct zx279133_eth *eth, const u8 *mac,
+				 bool all_backhaul)
+{
+	unsigned long flags;
+	unsigned int i;
+	u32 flushed = 0;
+
+	if (!eth)
+		return 0;
+
+	spin_lock_irqsave(&eth->wifi_sta_lock, flags);
+	for (i = 0; i < ZX279133_WIFI_MAX_WCIDS; i++) {
+		struct zx279133_wifi_sta_entry *sta = &eth->wifi_stas[i];
+
+		if (!sta->valid && !sta->hw_programmed)
+			continue;
+		if (!all_backhaul && (!mac || !ether_addr_equal(sta->mac, mac)))
+			continue;
+		sta->valid = false;
+		__clear_bit(i, eth->wifi_wcid_valid);
+		sta->dirty = true;
+		flushed++;
+	}
+	spin_unlock_irqrestore(&eth->wifi_sta_lock, flags);
+
+	if (flushed)
+		mod_delayed_work(system_percpu_wq, &eth->wifi_sta_work, 0);
+	return flushed;
+}
+EXPORT_SYMBOL_GPL(zx279133_wifi_roam_flush_mac);
+
 int zx279133_wifi_init(struct zx279133_eth *eth)
 {
 	unsigned int i;
@@ -3018,6 +3113,7 @@ int zx279133_wifi_init(struct zx279133_eth *eth)
 		spin_lock_init(&eth->wifi_rx_rls_lock[i]);
 	atomic_set(&eth->wifi_rx_rls_active, 0);
 	bitmap_zero(eth->wifi_sta_slot_used, ZX279133_WIFI_MAX_STA_SLOTS);
+	bitmap_zero(eth->wifi_wcid_valid, ZX279133_WIFI_MAX_WCIDS);
 	for (i = 0; i < ZX279133_WIFI_MAX_WCIDS; i++)
 		eth->wifi_stas[i].sta_slot = ZX279133_WIFI_MAX_STA_SLOTS;
 	INIT_WORK(&eth->wifi_sync_work, zx279133_wifi_sync_work_fn);

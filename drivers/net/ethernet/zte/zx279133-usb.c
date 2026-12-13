@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * ZTE ZX279133 USB WAN NPU hardware flow offload & SMAC0/PHY10 SQM shaper
- * loopback adapter (D-22 @ PC 11136..11163 + Disp 5317, dedicated vport 47 / SSCH Port 0).
+ * loopback adapter (zfp-usb @ PC 11136..11163 + Disp 5317, dedicated vport 47 / SSCH Port 0).
  */
 
 #include <linux/debugfs.h>
@@ -100,6 +100,27 @@ bool zx279133_usb_dev_owned(const struct zx279133_eth *eth,
  * Check DT ge-ports / sg351-ge-ports for an enabled port@0 (reg = <0>), which
  * maps to SMAC0 / HW Port 1 / internal GE PHY 10 in zx279133-ge.c.
  */
+static bool zx279133_usb_dt_has_host(void)
+{
+	static const char * const usb_compats[] = {
+		"generic-xhci",
+		"xhci-platform",
+		"snps,dwc3",
+	};
+	struct device_node *np;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(usb_compats); i++) {
+		for_each_compatible_node(np, NULL, usb_compats[i]) {
+			if (of_device_is_available(np)) {
+				of_node_put(np);
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static bool zx279133_usb_dt_uses_smac0(const struct zx279133_eth *eth)
 {
 	struct device_node *ge_np, *child;
@@ -138,7 +159,7 @@ bool zx279133_usb_smac0_available(const struct zx279133_eth *eth)
 	if (!eth || !eth->multi_port_mode || eth->is_zx279132 ||
 	    eth->primary_hw_port == 1U)
 		return false;
-	if (zx279133_usb_dt_uses_smac0(eth))
+	if (!zx279133_usb_dt_has_host() || zx279133_usb_dt_uses_smac0(eth))
 		return false;
 	for (port = 0; port < ARRAY_SIZE(eth->phys_ports); port++) {
 		if (READ_ONCE(eth->phys_ports[port].ndev) &&

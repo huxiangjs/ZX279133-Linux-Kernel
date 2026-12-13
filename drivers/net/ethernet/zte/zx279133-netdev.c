@@ -673,13 +673,19 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
 			}
 		}
 		if (eth->zx201_tagging &&
-		    (ndev == eth->ndev ||
-		     ndev == rcu_access_pointer(eth->miniolt_ndev) ||
-		     ndev == rcu_access_pointer(eth->companion_lan_ndev)))
+		    ndev == rcu_access_pointer(eth->miniolt_ndev))
+			desc->metadata[4] = cpu_to_le32(0x08010000U);
+		else if (eth->zx201_tagging &&
+			 (ndev == eth->ndev ||
+			  ndev == rcu_access_pointer(eth->companion_lan_ndev)) &&
+			 (!zx279133_qos_enabled() ||
+			  (READ_ONCE(skb->priority) &
+			   ZX279133_SQM_SKB_PRIO_MASK) !=
+			  ZX279133_SQM_SKB_PRIO_MAGIC))
 			desc->metadata[4] = cpu_to_le32(0x08010000U);
 		else
 			desc->metadata[4] = cpu_to_le32(0x08000000U |
-							((u32)qid << 16));
+							((u32)(qid & 0x7U) << 16));
 	}
 	slot->skb = skb;
 	slot->ndev = ndev;
@@ -2915,12 +2921,12 @@ static int zx279133_lan_vlan_sync(struct zx279133_lan_service *service,
 	return zx279133_vlan_config_sync(zx279133_lan_service_to_eth(service), vids);
 }
 
-static void __iomem *zx279133_sg351_get_nppt_base(struct zx279133_lan_service *service)
+static void __iomem *zx279133_get_nppt_base(struct zx279133_lan_service *service)
 {
 	return zx279133_lan_service_to_eth(service)->base;
 }
 
-static int zx279133_sg351_ge_register(struct zx279133_lan_service *service,
+static int zx279133_ge_register(struct zx279133_lan_service *service,
 				      u8 port_idx, u8 mac_idx, u8 hw_port,
 				      struct net_device *ndev)
 {
@@ -2942,7 +2948,7 @@ static int zx279133_sg351_ge_register(struct zx279133_lan_service *service,
 	return 0;
 }
 
-static void zx279133_sg351_ge_unregister(struct zx279133_lan_service *service,
+static void zx279133_ge_unregister(struct zx279133_lan_service *service,
 					u8 port_idx)
 {
 	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
@@ -2974,7 +2980,7 @@ static void zx279133_sg351_ge_unregister(struct zx279133_lan_service *service,
 	synchronize_net();
 }
 
-static int zx279133_sg351_ge_open(struct zx279133_lan_service *service,
+static int zx279133_ge_open(struct zx279133_lan_service *service,
 				  u8 port_idx)
 {
 	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
@@ -3056,7 +3062,7 @@ out_unlock:
 	return ret;
 }
 
-static void zx279133_sg351_ge_stop(struct zx279133_lan_service *service,
+static void zx279133_ge_stop(struct zx279133_lan_service *service,
 				   u8 port_idx)
 {
 	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
@@ -3070,7 +3076,7 @@ static void zx279133_sg351_ge_stop(struct zx279133_lan_service *service,
 	mutex_unlock(&eth->datapath_lock);
 }
 
-static void zx279133_sg351_ge_link_up(struct zx279133_lan_service *service,
+static void zx279133_ge_link_up(struct zx279133_lan_service *service,
 				      u8 mac_idx, int speed, int duplex)
 {
 	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
@@ -3091,7 +3097,7 @@ static void zx279133_sg351_ge_link_up(struct zx279133_lan_service *service,
 	zx279133_wan_port_schedule_sync(eth);
 }
 
-static void zx279133_sg351_ge_link_down(struct zx279133_lan_service *service,
+static void zx279133_ge_link_down(struct zx279133_lan_service *service,
 					u8 mac_idx)
 {
 	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
@@ -3109,7 +3115,7 @@ static void zx279133_sg351_ge_link_down(struct zx279133_lan_service *service,
 	zx279133_wan_port_schedule_sync(eth);
 }
 
-static netdev_tx_t zx279133_sg351_ge_xmit(struct zx279133_lan_service *service,
+static netdev_tx_t zx279133_ge_xmit(struct zx279133_lan_service *service,
 					  struct sk_buff *skb,
 					  struct net_device *ndev, u8 hw_port)
 {
@@ -3123,21 +3129,21 @@ static netdev_tx_t zx279133_sg351_ge_xmit(struct zx279133_lan_service *service,
 	return zx279133_start_xmit_common(skb, eth->ndev, ndev);
 }
 
-static void zx279133_sg351_ge_rx_mode(struct zx279133_lan_service *service)
+static void zx279133_ge_rx_mode(struct zx279133_lan_service *service)
 {
 	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
 
 	schedule_work(&eth->rx_mode_work);
 }
 
-static int zx279133_sg351_ge_vlan_update(struct zx279133_lan_service *service,
+static int zx279133_ge_vlan_update(struct zx279133_lan_service *service,
 					 __be16 proto, u16 vid, bool add)
 {
 	return zx279133_wan_vlan_update(zx279133_lan_service_to_eth(service),
 					proto, vid, add);
 }
 
-/* The SG351 PON child shares the IDM rings with the four Ethernet ports. */
+/* The ZTE PON child shares the IDM rings with the direct Ethernet ports. */
 int zx279133_pon_prepare(struct zx279133_eth *eth, bool datapath)
 {
 	int ret;
@@ -3230,14 +3236,14 @@ const struct zx279133_lan_service_ops zx279133_lan_service_ops = {
 	.netdev_setup_tc = zx279133_lan_netdev_setup_tc,
 	.port_wan_set = zx279133_lan_port_wan_set,
 	.vlan_sync = zx279133_lan_vlan_sync,
-	.sg351_ge_register = zx279133_sg351_ge_register,
-	.sg351_ge_unregister = zx279133_sg351_ge_unregister,
-	.sg351_ge_open = zx279133_sg351_ge_open,
-	.sg351_ge_stop = zx279133_sg351_ge_stop,
-	.sg351_ge_link_up = zx279133_sg351_ge_link_up,
-	.sg351_ge_link_down = zx279133_sg351_ge_link_down,
-	.sg351_ge_xmit = zx279133_sg351_ge_xmit,
-	.sg351_get_nppt_base = zx279133_sg351_get_nppt_base,
-	.sg351_ge_rx_mode = zx279133_sg351_ge_rx_mode,
-	.sg351_ge_vlan_update = zx279133_sg351_ge_vlan_update,
+	.ge_register = zx279133_ge_register,
+	.ge_unregister = zx279133_ge_unregister,
+	.ge_open = zx279133_ge_open,
+	.ge_stop = zx279133_ge_stop,
+	.ge_link_up = zx279133_ge_link_up,
+	.ge_link_down = zx279133_ge_link_down,
+	.ge_xmit = zx279133_ge_xmit,
+	.get_nppt_base = zx279133_get_nppt_base,
+	.ge_rx_mode = zx279133_ge_rx_mode,
+	.ge_vlan_update = zx279133_ge_vlan_update,
 };

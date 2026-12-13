@@ -11,15 +11,18 @@
 #include <linux/workqueue.h>
 
 /*
- * D-22 (Zone E2 PC 11136..11163, 28 words; dispatched via unified PC 1936
+ * zfp-usb (Zone E2 PC 11136..11163, 28 words; dispatched via unified PC 1936
  * flat header at PC 5316..5323 slot +1/+5 -> PC 11148, 0 extra golden slots):
  *  - 11136..11147: SMAC0 (hw_port 1) shaped loopback egress -> IDM RX Q11
  *                  stamped with desc->metadata[3] = 0x55538000 ('US' | BIT(15)).
  *  - 11148..11163: USB WAN downstream ingress -> PC 561 (in_port = 47, WAN attr).
  */
-#define ZX279133_PPU_USB_D22_PC		11136U
-#define ZX279133_PPU_USB_D22C_PC	11148U
-#define ZX279133_PPU_USB_D22_WORDS	28U
+#define ZFP_USB_PC			11136U
+#define ZFP_USB_IN_PC			11148U
+#define ZFP_USB_WORDS			28U
+#define ZX279133_PPU_USB_D22_PC		ZFP_USB_PC
+#define ZX279133_PPU_USB_D22C_PC	ZFP_USB_IN_PC
+#define ZX279133_PPU_USB_D22_WORDS	ZFP_USB_WORDS
 #define ZX279133_PPU_META3_USB_MASK	0xffff8000U
 #define ZX279133_PPU_META3_USB_MAGIC	0x55538000U
 #define ZX279133_IDM_TX_META4_USB_DN	0x68000000U

@@ -24,4 +24,4 @@ fnoffload-y := zx279133-offload.o
 obj-$(CONFIG_ZTE_ZX279133_DIRECT_GE) += zx279133-ge.o
 
 obj-$(CONFIG_ZTE_ZX279133_PON) += npu-pon.o
-npu-pon-y := zx279133-pon.o
+npu-pon-y := zx279133-pon.o zx279133-pon-serdes.o
