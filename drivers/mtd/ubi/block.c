@@ -40,6 +40,8 @@
 #include <linux/hdreg.h>
 #include <linux/scatterlist.h>
 #include <linux/idr.h>
+#include <linux/of.h>
+#include <linux/root_dev.h>
 #include <asm/div64.h>
 
 #include "ubi-media.h"
@@ -325,6 +327,11 @@ static const struct blk_mq_ops ubiblock_mq_ops = {
 	.init_request	= ubiblock_init_request,
 };
 
+static bool ubiblock_is_initrd_boot(void)
+{
+	return of_chosen && of_get_property(of_chosen, "linux,initrd-start", NULL);
+}
+
 static int calc_disk_capacity(struct ubi_volume_info *vi, u64 *disk_capacity)
 {
 	u64 size = vi->used_bytes >> 9;
@@ -431,6 +438,14 @@ int ubiblock_create(struct ubi_volume_info *vi)
 	dev_info(disk_to_dev(dev->gd), "created from ubi%d:%d(%s)",
 		 dev->ubi_num, dev->vol_id, vi->name);
 	mutex_unlock(&devices_mutex);
+
+	if (!strcmp(vi->name, "rootfs") && ROOT_DEV == 0 &&
+	    !ubiblock_is_initrd_boot()) {
+		pr_notice("ubiblock: device ubiblock%d_%d (%s) set to be root filesystem\n",
+			  dev->ubi_num, dev->vol_id, vi->name);
+		ROOT_DEV = MKDEV(gd->major, gd->first_minor);
+	}
+
 	return 0;
 
 out_remove_minor:
@@ -575,9 +590,47 @@ match_volume_desc(struct ubi_volume_info *vi, const char *name, int ubi_num, int
 	return true;
 }
 
+#define UBIFS_NODE_MAGIC	0x06101831
+
+static inline int ubi_vol_is_ubifs(struct ubi_volume_desc *desc)
+{
+	uint32_t magic_of, magic;
+	int ret;
+
+	ret = ubi_read(desc, 0, (char *)&magic_of, 0, 4);
+	if (ret)
+		return 0;
+	magic = le32_to_cpu(magic_of);
+	return magic == UBIFS_NODE_MAGIC;
+}
+
+static void ubiblock_create_auto_rootfs(struct ubi_volume_info *vi)
+{
+	struct ubi_volume_desc *desc;
+	int ret, is_ubifs;
+
+	if (strcmp(vi->name, "rootfs"))
+		return;
+
+	desc = ubi_open_volume(vi->ubi_num, vi->vol_id, UBI_READONLY);
+	if (IS_ERR(desc))
+		return;
+
+	is_ubifs = ubi_vol_is_ubifs(desc);
+	ubi_close_volume(desc);
+	if (is_ubifs)
+		return;
+
+	ret = ubiblock_create(vi);
+	if (ret)
+		pr_err("UBI error: block: can't add '%s' volume, err=%d\n",
+		       vi->name, ret);
+}
+
 static void
 ubiblock_create_from_param(struct ubi_volume_info *vi)
 {
+	bool got_param = false;
 	int i, ret = 0;
 	struct ubiblock_param *p;
 
@@ -591,6 +644,7 @@ ubiblock_create_from_param(struct ubi_volume_info *vi)
 		if (!match_volume_desc(vi, p->name, p->ubi_num, p->vol_id))
 			continue;
 
+		got_param = true;
 		ret = ubiblock_create(vi);
 		if (ret) {
 			pr_err(
@@ -599,6 +653,9 @@ ubiblock_create_from_param(struct ubi_volume_info *vi)
 		}
 		break;
 	}
+
+	if (!got_param && !ubiblock_is_initrd_boot())
+		ubiblock_create_auto_rootfs(vi);
 }
 
 static int ubiblock_notify(struct notifier_block *nb,
