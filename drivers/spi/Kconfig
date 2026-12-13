@@ -1464,4 +1464,10 @@ config SPI_OFFLOAD_TRIGGER_PWM
 
 endif # SPI_OFFLOAD
 
+config SPI_ZX279133_SSP
+	tristate "ZTE ZX279133 SSP controller"
+	depends on (ARM64 && OF) || COMPILE_TEST
+	help
+	  PIO management transactions on the ZX279133 SSP controller.
+
 endif # SPI
