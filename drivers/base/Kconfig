@@ -132,7 +132,7 @@ config ALLOW_DEV_COREDUMP
 	  If unsure, say Y.
 
 config DEV_COREDUMP
-	bool
+	bool "Device coredump support"
 	default y if WANT_DEV_COREDUMP
 	depends on ALLOW_DEV_COREDUMP
 
