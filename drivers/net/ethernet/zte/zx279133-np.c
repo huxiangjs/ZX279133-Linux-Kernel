@@ -2111,9 +2111,14 @@ static int zx279133_np_ppu_init_tail(struct zx279133_eth *eth)
 			u8 sdt_wan = (active == ZX279133_WAN_PORT_NONE) ? 0x3fU :
 				     (zx279133_is_pon_hw_port(eth, active) ?
 				      (READ_ONCE(pon_sdt_wan_port) & 0x3fU) :
-				      (active & 0x3fU));
+				      ((eth->zx201_tagging &&
+					active == eth->primary_hw_port) ?
+				       ZX279133_ZX201_UNI_PORT :
+				       (active & 0x3fU)));
 
 			data[0] = (u32)sdt_wan << 8;
+			if (eth->zx201_tagging)
+				data[0] |= (2U << 26) | ((u32)eth->primary_hw_port << 20);
 			if (!zx279133_qos_enabled())
 				data[3] &= ~BIT(26);
 		}
@@ -2687,8 +2692,13 @@ int zx279133_np_set_global_wan_port(struct zx279133_eth *eth, u8 hw_port)
 				  data, 4, ZX279133_SMMU0_CMD_READ);
 	if (ret)
 		return ret;
+	if (eth->zx201_tagging && !no_wan && !is_pon_wan &&
+	    hw_port == eth->primary_hw_port)
+		sdt_wan = ZX279133_ZX201_UNI_PORT;
 	data[0] &= ~(GENMASK(29, 20) | GENMASK(13, 8));
 	data[0] |= (u32)sdt_wan << 8;
+	if (eth->zx201_tagging)
+		data[0] |= (2U << 26) | ((u32)eth->primary_hw_port << 20);
 	data[1] &= ~GENMASK(5, 0);
 	{
 		u8 *bytes = (u8 *)data;
@@ -2818,9 +2828,11 @@ static int zx279133_direct_port_mode_write(struct zx279133_eth *eth,
 					   u32 hw_port, bool wan)
 {
 	u32 table[ZX279133_PRO_BLOCKS_PER_PORT][ZX279133_SMMU0_WORDS];
+	bool comp_phys = eth->zx201_tagging && hw_port == eth->primary_hw_port;
 	u32 attr19 = wan ? 0x148e0000U : 0x148c0000U;
+	u32 attr19_phys = comp_phys ? (attr19 | BIT(13)) : attr19;
 	u32 mf_entry[ZX279133_SMMU0_WORDS] = {
-		0, 0x0e014400, 0x000001f1, attr19,
+		0, 0x0e014400, 0x000001f1, attr19_phys,
 	};
 	u32 sdt6_entry[ZX279133_SMMU0_WORDS] = {
 		0x00000040, 0, 0, wan ? 0U : ZX279133_PORT_TYPE_LAN,
@@ -2839,7 +2851,7 @@ static int zx279133_direct_port_mode_write(struct zx279133_eth *eth,
 	if (ret)
 		return ret;
 
-	ret = zx279133_spa_indirect_write(eth, hw_port, 19, attr19);
+	ret = zx279133_spa_indirect_write(eth, hw_port, 19, attr19_phys);
 	if (ret)
 		return ret;
 	if (hw_port == 5 || (hw_port == 6 && eth->primary_hw_port == 6)) {
@@ -2870,13 +2882,16 @@ static int zx279133_direct_port_mode_write(struct zx279133_eth *eth,
 		if (ret)
 			return ret;
 		for (k = 0; k < ARRAY_SIZE(comp_cfg); k++) {
+			u32 cval = comp_cfg[k].val;
+
+			if (comp_phys && comp_cfg[k].word == 13)
+				cval |= 6U << 6;
 			ret = zx279133_spa_indirect_write(eth, comp_mem,
-							  comp_cfg[k].word,
-							  comp_cfg[k].val);
+							  comp_cfg[k].word, cval);
 			if (ret)
 				return ret;
 		}
-		ret = zx279133_spa_indirect_write(eth, comp_mem, 19, attr19);
+		ret = zx279133_spa_indirect_write(eth, comp_mem, 19, attr19_phys);
 		if (ret)
 			return ret;
 		ret = zx279133_mf_eram_entry_write(eth, comp_mem, mf_entry);
@@ -2937,6 +2952,26 @@ static int zx279133_direct_port_mode_write(struct zx279133_eth *eth,
 				    hw_port) << 7,
 				   sdt6_entry, ARRAY_SIZE(sdt6_entry),
 				   ZX279133_SMMU0_CMD_WRITE);
+	if (!ret && comp_phys) {
+		u32 uni_mf[ZX279133_SMMU0_WORDS] = {
+			0, 0x0e014400, 0x000001f1, attr19,
+		};
+
+		ret = zx279133_proto_table_write(eth, ZX279133_ZX201_UNI_PORT,
+						 table);
+		if (!ret)
+			ret = zx279133_spa_indirect_write(eth,
+				ZX279133_ZX201_UNI_PORT, 19, attr19);
+		if (!ret)
+			ret = zx279133_mf_eram_entry_write(eth,
+				ZX279133_ZX201_UNI_PORT, uni_mf);
+		if (!ret)
+			ret = zx279133_smmu0_write(eth,
+				(zx279133_eram_post_qmg_block(eth, ZX279133_PORT_TYPE_ERAM_BASE_BLOCK) +
+				 ZX279133_ZX201_UNI_PORT) << 7,
+				sdt6_entry, ARRAY_SIZE(sdt6_entry),
+				ZX279133_SMMU0_CMD_WRITE);
+	}
 	if (!ret && is_eth) {
 		if (wan)
 			eth->programmed_port_wan_mask |= BIT(hw_port);
@@ -3163,7 +3198,8 @@ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
 	ret = zx279133_spa_indirect_write(eth, 10, 10, 0x01f4000c);
 	if (ret)
 		return ret;
-	ret = zx279133_spa_indirect_write(eth, 10, 13, 0x00008008);
+	ret = zx279133_spa_indirect_write(eth, 10, 13,
+		eth->zx201_tagging ? (0x00008008U | (6U << 6)) : 0x00008008U);
 	if (ret)
 		return ret;
 	ret = zx279133_spa_indirect_write(eth, 10, 19, 0x00042000);
@@ -3178,7 +3214,9 @@ static int zx279133_lan_port_bringup(struct zx279133_eth *eth)
 	ret = zx279133_spa_indirect_write(eth, 5, 10, 0x01f4000c);
 	if (ret)
 		return ret;
-	ret = zx279133_spa_indirect_write(eth, 5, 13, 0x00650650);
+	ret = zx279133_spa_indirect_write(eth, 5, 13,
+		eth->zx201_tagging ?
+		((0x00650650U & ~GENMASK(8, 6)) | (6U << 6)) : 0x00650650U);
 	if (ret)
 		return ret;
 	ret = zx279133_spa_indirect_write(eth, 5, 14, 0x00650650);
@@ -3227,7 +3265,9 @@ int zx279133_direct_port_bringup(struct zx279133_eth *eth, u32 hw_port)
 	ret = zx279133_spa_indirect_write(eth, hw_port, 10, 0x01f4000c);
 	if (ret)
 		return ret;
-	ret = zx279133_spa_indirect_write(eth, hw_port, 13, 0x00008008);
+	ret = zx279133_spa_indirect_write(eth, hw_port, 13,
+		(eth->zx201_tagging && hw_port == eth->primary_hw_port) ?
+		(0x00008008U | (6U << 6)) : 0x00008008U);
 	if (ret)
 		return ret;
 	ret = zx279133_spa_indirect_write(eth, hw_port, 17, 0x0e014400);
@@ -3420,6 +3460,7 @@ static const u32 zx279133_core_sdt_info[][4] = {
 	{ 0x6e, 3, 0x6, 0x88 },    { 0x6b, 3, 0x4, 0x45 },
 	{ 0x6f, 3, 0x4, 0x44 },
 	{ 0x69, 4, 0xa0, 0x40000000 },
+	{ 0x34, 1, 0x7, 0x8 },
 };
 
 static const u32 zx279133_se_sdt_bit_len[8] = {
@@ -3665,6 +3706,9 @@ static int zx279133_se_sdt_create(struct zx279133_eth *eth)
 		u32 a = zx279133_core_sdt_info[i][2];
 		u32 b = zx279133_core_sdt_info[i][3];
 
+		if (sdt_no == 0x34 && !eth->zx201_tagging)
+			continue;
+
 		switch (type) {
 		case 1:
 		case 5:
@@ -3677,6 +3721,20 @@ static int zx279133_se_sdt_create(struct zx279133_eth *eth)
 				return dev_err_probe(eth->dev, ret,
 					"SE ERAM SDT %#x write failed\n",
 					sdt_no);
+			if (sdt_no == 0x34) {
+				u32 tag_map[ZX279133_SMMU0_WORDS] = {
+					0xc0450000U, 0x80398045U,
+					0x0000a045U, 0U,
+				};
+
+				ret = zx279133_smmu0_write(eth, base << 7,
+							   tag_map,
+							   ARRAY_SIZE(tag_map),
+							   ZX279133_SMMU0_CMD_WRITE);
+				if (ret)
+					return dev_err_probe(eth->dev, ret,
+						"SE SDT 0x34 companion tag map write failed\n");
+			}
 			if (type == 5) {
 				node[0] = depth << 2;
 				node[1] = (16 * (base & 0xffff)) |
@@ -6056,7 +6114,7 @@ int zx279133_np_sqm_runtime_sync(struct zx279133_eth *eth, bool enabled)
 		mutex_lock(&eth->np_ind_lock);
 		ssch = readl(eth->base + ZX279133_SSCH_CFG);
 		ssch_orig = ssch;
-		if (enabled)
+		if (enabled || eth->zx201_tagging)
 			ssch |= BIT(0) | BIT(1);
 		else
 			ssch = (ssch & ~BIT(0)) | BIT(1);
@@ -6445,6 +6503,144 @@ static u64 zx279133_ppu_movi_u16(u8 dst, u8 dst_bit, u8 width, u16 imm16)
 	       ((u64)((width - 1U) & 0x1fU));
 }
 
+#define ZX279133_PPU_COMP_D19_PC		7764U
+#define ZX279133_PPU_COMP_D20_PC		7796U
+#define ZX279133_PPU_COMP_D20_STUB_C_PC		7840U
+#define ZX279133_PPU_PC590_ORIG			0x0110000004db31e0ULL
+#define ZX279133_PPU_PC590_D19_HOOK		0x010801278f2a0520ULL
+#define ZX279133_PPU_PC344_ORIG			0x0298967800055607ULL
+#define ZX279133_PPU_PC344_D20_HOOK		0x010800ac8f3a0520ULL
+#define ZX279133_PPU_PC921_ORIG			0x0298967800055607ULL
+#define ZX279133_PPU_PC921_D20_HOOK		0x010801cd0f3e0520ULL
+
+static const u64 zx279133_ppu_comp_d19_prog[4] = {
+	0x0110000004db31e0ULL, /* 7764: replay PC 590: [r11.15] call 2486 */
+	0x011000000529b1a0ULL, /* 7765: [r11.13] call 2643 (OEM mode-2 strip -> UNI57) */
+	0x01080f2b8446a820ULL, /* 7766: [r10.1] br yes=2189 no=7767 (0x0701 OMCI -> CPU) */
+	0x01080f2c01278520ULL, /* 7767: jmp 591 (resume before SDT9/D-14/D-13) */
+};
+
+static const u64 zx279133_ppu_comp_d20_prog[48] = {
+	/* Stub A (PC 7796..7803): Hook PC 344 (LAN->LAN / LAN->SSCH-WAN) */
+	0x0290f278000f0327ULL, /* 7796: b.eq r15[7:0], 57 -> 7800 */
+	0x0298967800055607ULL, /* 7797: replay PC 344: b.ge r15[7:0], 16 -> 4842 */
+	0x01080f3b80ac8520ULL, /* 7798: jmp 345 */
+	0x0000000000000000ULL, /* 7799: nop */
+	0x011000000f420520ULL, /* 7800: call 7812 (d20_uni57_tx) */
+	0x01080f3d00ac8520ULL, /* 7801: jmp 345 */
+	0x0000000000000000ULL, /* 7802: nop */
+	0x0000000000000000ULL, /* 7803: nop */
+	/* Stub B (PC 7804..7811): Hook PC 921 (WAN->LAN / SSCH) */
+	0x0290f47800080327ULL, /* 7804: b.eq r15[7:0], 57 -> 7808 */
+	0x0298967800055607ULL, /* 7805: replay PC 921: b.ge r15[7:0], 16 -> 4842 */
+	0x01080f3f81cd0520ULL, /* 7806: jmp 922 */
+	0x0000000000000000ULL, /* 7807: nop */
+	0x011000000f420520ULL, /* 7808: call 7812 (d20_uni57_tx) */
+	0x01080f4101cd0520ULL, /* 7809: jmp 922 */
+	0x0000000000000000ULL, /* 7810: nop */
+	0x0000000000000000ULL, /* 7811: nop */
+	/* Shared d20_uni57_tx (PC 7812..7839): <60B zero-pad + 4B 0x0703 push + r15=5 */
+	0x0298f4a0000a978dULL, /* 7812: b.ge r20[13:0], 60 -> 7828 */
+	0x0500c0300000053fULL, /* 7813: mov r3 <- r6 */
+	0x050100a00000852dULL, /* 7814: mov.x r4[13:0] <- r20[13:0] */
+	0x050180a400008527ULL, /* 7815: mov.x r6[7:0] <- r20[23:16] (h1 = live L2_off) */
+	0x0000000000000000ULL, /* 7816: nop */
+	0x0601a030140001e8ULL, /* 7817: add r6[24:16] = r6[7:0] + r20[8:0] (h5 = L2+len) */
+	0x0000000000000000ULL, /* 7818: nop */
+	0x0300000000010008ULL, /* 7819: st_pkt8 [h5+0] <- 0x00 */
+	0x02010020000041efULL, /* 7820: add r4[15:0], 1 */
+	0x0201a03400004108ULL, /* 7821: add r6[24:16], 1 */
+	0x0000000000000000ULL, /* 7822: nop */
+	0x0298f42000097b8fULL, /* 7823: b.lt r4[15:0], 60 -> 7819 */
+	0x050180180000053fULL, /* 7824: mov r6 <- r3 */
+	0x010500007800052fULL, /* 7825: movi r20[15:0] <- 60 */
+	0x0000000000000000ULL, /* 7826: nop */
+	0x0000000000000000ULL, /* 7827: nop */
+	0x029884a4000fda87ULL, /* 7828: b.lt r20[23:16], 52 -> 4286 (headroom drop) */
+	0x021520a4000100e7ULL, /* 7829: sub r20[23:16], 4 (L2_off -= 4) */
+	0x020500a0000101efULL, /* 7830: add r20[13:0], 4 (pkt_len += 4) */
+	0x0103c0000a000525ULL, /* 7831: movi r15[5:0] <- 5 (XMAC0) */
+	0x050180a400008527ULL, /* 7832: mov.x r6[7:0] <- r20[23:16] (h1 = new L2_off) */
+	0x0501a0a400000527ULL, /* 7833: mov r6[23:16] <- r20[23:16] (h5 = new L2_off) */
+	0x0000000000000000ULL, /* 7834: nop */
+	0x040800002808000dULL, /* 7835: memmove 6B DA [h1+0] <- [h5+4] */
+	0x04080000281400cdULL, /* 7836: memmove 6B SA [h1+6] <- [h5+10] */
+	0x0300000038180189ULL, /* 7837: st_pkt16 [h1+12] <- 0x0703 */
+	0x03000000000001c9ULL, /* 7838: st_pkt16 [h1+14] <- 0x0000 */
+	0x0508000800000520ULL, /* 7839: ret */
+	/* Stub C (PC 7840..7843): D-13 v2 / D-21b companion egress -> PC 924 */
+	0x02901c78000b8727ULL, /* 7840: b.ne r15[7:0], 57 -> 924 */
+	0x011000000f420520ULL, /* 7841: call 7812 (d20_uni57_tx) */
+	0x01080f5181ce0520ULL, /* 7842: jmp 924 */
+	0x0000000000000000ULL, /* 7843: nop */
+};
+
+static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
+					  const struct firmware *fw)
+{
+	u64 blk[4];
+	unsigned int i;
+	int ret;
+
+	if (!eth->zx201_tagging || eth->is_zx279132 || fw->size != 103456)
+		return 0;
+
+	if (get_unaligned_be64(fw->data + 16 + 590 * 8) != ZX279133_PPU_PC590_ORIG ||
+	    get_unaligned_be64(fw->data + 16 + 344 * 8) != ZX279133_PPU_PC344_ORIG ||
+	    get_unaligned_be64(fw->data + 16 + 921 * 8) != ZX279133_PPU_PC921_ORIG)
+		return -ESTALE;
+
+	for (i = 0; i < ARRAY_SIZE(zx279133_ppu_comp_d19_prog); i++)
+		if (get_unaligned_be64(fw->data + 16 +
+				       (ZX279133_PPU_COMP_D19_PC + i) * 8) !=
+		    0x0018000000000040ULL)
+			return -ESTALE;
+	for (i = 0; i < ARRAY_SIZE(zx279133_ppu_comp_d20_prog); i++)
+		if (get_unaligned_be64(fw->data + 16 +
+				       (ZX279133_PPU_COMP_D20_PC + i) * 8) !=
+		    0x0018000000000040ULL)
+			return -ESTALE;
+
+	for (i = 0; i < ARRAY_SIZE(zx279133_ppu_comp_d19_prog); i += 4) {
+		ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_COMP_D19_PC + i,
+					      &zx279133_ppu_comp_d19_prog[i]);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < ARRAY_SIZE(zx279133_ppu_comp_d20_prog); i += 4) {
+		ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_COMP_D20_PC + i,
+					      &zx279133_ppu_comp_d20_prog[i]);
+		if (ret)
+			return ret;
+	}
+
+	for (i = 0; i < 4; i++)
+		blk[i] = get_unaligned_be64(fw->data + 16 + (588 + i) * 8);
+	blk[2] = ZX279133_PPU_PC590_D19_HOOK;
+	ret = zx279133_ppu_hash_write(eth, 588, blk);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < 4; i++)
+		blk[i] = get_unaligned_be64(fw->data + 16 + (344 + i) * 8);
+	blk[0] = ZX279133_PPU_PC344_D20_HOOK;
+	ret = zx279133_ppu_hash_write(eth, 344, blk);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < 4; i++)
+		blk[i] = get_unaligned_be64(fw->data + 16 + (920 + i) * 8);
+	blk[1] = ZX279133_PPU_PC921_D20_HOOK;
+	ret = zx279133_ppu_hash_write(eth, 920, blk);
+	if (ret)
+		return ret;
+
+	dev_info(eth->dev,
+		 "PPU companion D-19/D-20 armed on mcode_intel (UNI%u)\n",
+		 ZX279133_ZX201_UNI_PORT);
+	return 0;
+}
+
 static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
 					 u64 *prog,
 					 u64 d21_prog[ZX279133_PPU_L2BR_D21_WORDS])
@@ -6496,8 +6692,12 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
 			    !(s->lan_untag_mask & BIT(p)))
 				continue;
 			if (ut_idx < 6U) {
+				u16 lp = (eth->zx201_tagging &&
+					  p == eth->primary_hw_port) ?
+					 ZX279133_ZX201_UNI_PORT : (u16)p;
+
 				ext_prog[2U + ut_idx] = zx279133_ppu_cbr_raw(
-					ut_hit_pcs[k], 14U, 0U, 6U, (u16)p, false);
+					ut_hit_pcs[k], 14U, 0U, 6U, lp, false);
 				ut_idx++;
 			}
 			break;
@@ -6546,8 +6746,10 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
 				7022U, ZX279133_PPU_L2BR_D21_PC + 6U);
 			d21_prog[8] = zx279133_ppu_cbr_raw(924U, 15U, 4U, 2U,
 							   0U, false);
-			d21_prog[9] = zx279133_ppu_cbr_raw(921U, 15U, 4U, 2U,
-							   3U, false);
+			d21_prog[9] = zx279133_ppu_cbr_raw(
+				eth->zx201_tagging ?
+				ZX279133_PPU_COMP_D20_STUB_C_PC : 921U,
+				15U, 4U, 2U, 3U, false);
 			d21_prog[10] = zx279133_ppu_cbr_raw(1591U, 2U, 4U, 1U,
 							    0U, true);
 			d21_prog[11] = zx279133_ppu_jmp_raw(
@@ -6564,6 +6766,19 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
 			ext_prog[2U + ut_idx] = zx279133_ppu_jmp_raw(
 				7022U,
 				(u16)(ZX279133_PPU_L2BR_D13_EXT_PC + 2U + ut_idx));
+			if (eth->zx201_tagging)
+				prog[7012U - ZX279133_PPU_L2BR_D13_PC] =
+					zx279133_ppu_jmp_raw(
+						ZX279133_PPU_COMP_D20_STUB_C_PC,
+						7012U);
+		}
+		if (eth->zx201_tagging) {
+			ext_prog[7158U - ZX279133_PPU_L2BR_D13_EXT_PC] =
+				zx279133_ppu_jmp_raw(
+					ZX279133_PPU_COMP_D20_STUB_C_PC, 7158U);
+			ext_prog[7169U - ZX279133_PPU_L2BR_D13_EXT_PC] =
+				zx279133_ppu_jmp_raw(
+					ZX279133_PPU_COMP_D20_STUB_C_PC, 7169U);
 		}
 	}
 
@@ -6609,10 +6824,14 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
 			ext_prog[tcoff + 0U] = zx279133_ppu_cbr_raw(
 				tg_nxt_pcs[k], 19U, 16U, 12U, lan_vid, true);
 			for (p = 1U; p <= 6U; p++) {
+				u16 lp = (eth->zx201_tagging &&
+					  p == eth->primary_hw_port) ?
+					 ZX279133_ZX201_UNI_PORT : (u16)p;
+
 				if (!(s->lan_tag_mask & BIT(p)))
 					continue;
 				ext_prog[tcoff + idx] = zx279133_ppu_cbr_raw(
-					tg_hit_pcs[k], 14U, 0U, 6U, (u16)p, false);
+					tg_hit_pcs[k], 14U, 0U, 6U, lp, false);
 				idx++;
 			}
 			if (idx <= 6U)
@@ -6626,10 +6845,14 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
 				3U, 0U, 16U, lan_tci);
 			idx = 1U;
 			for (p = 1U; p <= 6U; p++) {
+				u16 lp = (eth->zx201_tagging &&
+					  p == eth->primary_hw_port) ?
+					 ZX279133_ZX201_UNI_PORT : (u16)p;
+
 				if (!(s->lan_tag_mask & BIT(p)))
 					continue;
 				ext_prog[eloff + idx] = zx279133_ppu_cbr_raw(
-					7146U, 0x24U, 22U, 6U, (u16)p, false);
+					7146U, 0x24U, 22U, 6U, lp, false);
 				idx++;
 			}
 			if (idx <= 6U)
@@ -7319,6 +7542,11 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
 		ret = zx279133_ppu_wifi_d15_prepare(eth, fw);
 		if (ret)
 			goto out_gate;
+		if (eth->zx201_tagging) {
+			ret = zx279133_ppu_companion_prepare(eth, fw);
+			if (ret)
+				goto out_gate;
+		}
 	}
 	p = fw->data + 8 * inst_num + 16;
 	end = fw->data + fw->size;
@@ -7493,6 +7721,10 @@ static void zx279133_spa_port_attr_init(struct zx279133_eth *eth)
 
 		if (!zx279133_spa_indirect_read(eth, mem_id, 13, &value)) {
 			value = (value & ~GENMASK(23, 0)) | 0x8008;
+			if (eth->zx201_tagging &&
+			    (mem_id == eth->primary_hw_port ||
+			     mem_id == ZX279133_LAN_COMPANION_PORT))
+				value |= 6U << 6;
 			zx279133_spa_indirect_write(eth, mem_id, 13, value);
 		}
 	}
@@ -7923,6 +8155,8 @@ int zx279133_native_sdt128_io(struct zx279133_eth *eth, u32 sdt, u32 index,
 		const u32 *entry = zx279133_core_sdt_info[i];
 		u32 bits, depth, sdt_base;
 
+		if (entry[0] == 0x34 && !eth->zx201_tagging)
+			continue;
 		if (entry[1] != 1 && entry[1] != 5)
 			continue;
 		bits = zx279133_se_sdt_bit_len[entry[2] & 7];

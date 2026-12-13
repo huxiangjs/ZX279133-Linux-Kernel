@@ -45,7 +45,8 @@ zx279133_mac_select_pcs(struct phylink_config *config,
 	struct zx279133_eth *eth = container_of(config, struct zx279133_eth,
 					       phylink_config);
 
-	if (interface != PHY_INTERFACE_MODE_2500BASEX &&
+	if (interface != PHY_INTERFACE_MODE_10GBASER &&
+	    interface != PHY_INTERFACE_MODE_2500BASEX &&
 	    interface != PHY_INTERFACE_MODE_SGMII)
 		return ERR_PTR(-EOPNOTSUPP);
 
@@ -377,7 +378,8 @@ static int zx279133_mac_prepare(struct phylink_config *config,
 
 	if (!eth->hardware_prepared || eth->serdes_interface == interface)
 		return 0;
-	if (interface != PHY_INTERFACE_MODE_2500BASEX &&
+	if (interface != PHY_INTERFACE_MODE_10GBASER &&
+	    interface != PHY_INTERFACE_MODE_2500BASEX &&
 	    interface != PHY_INTERFACE_MODE_SGMII)
 		return -EOPNOTSUPP;
 
@@ -425,7 +427,8 @@ static void zx279133_mac_config(struct phylink_config *config,
 			       const struct phylink_link_state *state)
 {
 	/* XMAC1 is programmed by mac_link_up() once link parameters resolve. */
-	if (state->interface != PHY_INTERFACE_MODE_2500BASEX &&
+	if (state->interface != PHY_INTERFACE_MODE_10GBASER &&
+	    state->interface != PHY_INTERFACE_MODE_2500BASEX &&
 	    state->interface != PHY_INTERFACE_MODE_SGMII)
 		return;
 }
@@ -528,27 +531,67 @@ static void zx279133_xmac_reset(struct zx279133_eth *eth)
 		zx279133_xmac_stats_start(eth);
 }
 
-static int zx279133_xmac_2500basex_init(struct zx279133_eth *eth)
+static int zx279133_xpcs_10gbaser_quirk(struct zx279133_eth *eth)
 {
+	int control;
+	int ret;
+
+	ret = zx279133_xpcs_write(eth, MDIO_MMD_PCS, MDIO_CTRL2, 0);
+	if (ret)
+		return ret;
+	control = zx279133_xpcs_read(eth, MDIO_MMD_PCS, MDIO_CTRL1);
+	if (control < 0)
+		return control;
+	ret = zx279133_xpcs_write(eth, MDIO_MMD_PCS, MDIO_CTRL1,
+				   control | MDIO_CTRL1_LPOWER);
+	if (ret)
+		return ret;
+	usleep_range(1000, 1100);
+	return zx279133_xpcs_write(eth, MDIO_MMD_PCS, MDIO_CTRL1,
+				   control & ~MDIO_CTRL1_LPOWER);
+}
+
+static int zx279133_xmac_baser_init(struct zx279133_eth *eth,
+				    phy_interface_t interface)
+{
+	bool restart_uni = eth->zx201_tagging &&
+			   interface == PHY_INTERFACE_MODE_10GBASER;
 	u32 gate, value;
 	int ret;
 
-	/* xmac_init_by_work_mode(4): reset/configure, then publish SOPC. */
+	/* xmac_init_by_work_mode(1/4): reset/configure, then publish SOPC. */
 	zx279133_xmac_set_enabled(eth, false);
 	writel(0, eth->base + zx279133_xmac_sopc_send_reg(eth));
 
 	ret = zx279133_xpcs_init(eth);
 	if (ret)
 		return ret;
+	if (restart_uni) {
+		ret = phy_power_off(eth->serdes);
+		if (ret)
+			return ret;
+		eth->serdes_powered = false;
+	}
 	zx279133_xmac_reset(eth);
-	ret = zx279133_xpcs_2500basex_quirk(eth);
+	if (restart_uni) {
+		ret = phy_power_on(eth->serdes);
+		if (ret)
+			return ret;
+		eth->serdes_powered = true;
+		usleep_range(2000, 2500);
+	}
+	if (interface == PHY_INTERFACE_MODE_10GBASER)
+		ret = zx279133_xpcs_10gbaser_quirk(eth);
+	else
+		ret = zx279133_xpcs_2500basex_quirk(eth);
 	if (ret)
 		return ret;
 	ret = zx279133_xpcs_set_bypass(eth, true);
 	if (ret)
 		return ret;
 
-	zx279133_xmac_program(eth, 6, DUPLEX_FULL);
+	zx279133_xmac_program(eth,
+		interface == PHY_INTERFACE_MODE_10GBASER ? 0 : 6, DUPLEX_FULL);
 	gate = readl(eth->base + 0x00b8);
 	if (gate & BIT(4))
 		writel(gate & ~BIT(4), eth->base + 0x00b8);
@@ -627,7 +670,8 @@ static int zx279133_mac_finish(struct phylink_config *config,
 	struct zx279133_eth *eth = container_of(config, struct zx279133_eth,
 					       phylink_config);
 
-	if (interface != PHY_INTERFACE_MODE_2500BASEX &&
+	if (interface != PHY_INTERFACE_MODE_10GBASER &&
+	    interface != PHY_INTERFACE_MODE_2500BASEX &&
 	    interface != PHY_INTERFACE_MODE_SGMII)
 		return -EOPNOTSUPP;
 
@@ -647,6 +691,7 @@ static void zx279133_mac_link_down(struct phylink_config *config,
 	if (eth->hardware_prepared)
 		zx279133_xmac_set_enabled(eth, false);
 	mutex_unlock(&eth->xmac_lock);
+	zx279133_miniolt_update_carrier(eth);
 	zx279133_wan_port_schedule_sync(eth);
 }
 
@@ -688,17 +733,21 @@ static void zx279133_mac_link_up(struct phylink_config *config,
 			goto out_unlock;
 		}
 	} else {
-		if (speed != SPEED_2500) {
+		int expected = (interface == PHY_INTERFACE_MODE_10GBASER) ?
+			       SPEED_10000 : SPEED_2500;
+
+		if (speed != expected) {
 			dev_info(eth->dev,
-				 "unsupported 2500BASE-X link speed %d, XMAC not enabled\n",
-				 speed);
+				 "unsupported %s link speed %d, XMAC not enabled\n",
+				 phy_modes(interface), speed);
 			goto out_unlock;
 		}
 
-		ret = zx279133_xmac_2500basex_init(eth);
+		ret = zx279133_xmac_baser_init(eth, interface);
 		if (ret) {
 			dev_err(eth->dev,
-				"2.5GBASE-X XMAC initialization failed: %d\n", ret);
+				"%s XMAC initialization failed: %d\n",
+				phy_modes(interface), ret);
 			goto out_unlock;
 		}
 	}
@@ -711,6 +760,7 @@ static void zx279133_mac_link_up(struct phylink_config *config,
 
 out_unlock:
 	mutex_unlock(&eth->xmac_lock);
+	zx279133_miniolt_update_carrier(eth);
 	zx279133_wan_port_schedule_sync(eth);
 }
 

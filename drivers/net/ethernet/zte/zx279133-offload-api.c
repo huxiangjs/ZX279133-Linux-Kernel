@@ -504,7 +504,8 @@ bool zx279133_nppt_host_port_valid(struct zte_nppt *np, u16 port)
 		return np && np->eth != NULL;
 	if (np && np->eth && np->eth->multi_port_mode)
 		return (port >= 1 && port <= 5) ||
-		       (port == 6 && np->eth->primary_hw_port == 6);
+		       (port == 6 && np->eth->primary_hw_port == 6) ||
+		       (np->eth->zx201_tagging && port == ZX279133_ZX201_UNI_PORT);
 	return port >= 59 && port <= 62;
 }
 
@@ -677,6 +678,8 @@ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
 			*gemport = 0;
 			return ZX279133_FLOW_PORT_NONE;
 		}
+		if (eth->zx201_tagging && base_dev == eth->ndev)
+			*gemport = ZX279133_ZX201_UNI_PORT;
 		/* All direct Ethernet WAN ports egress via SSCH (8 queues) */
 		if (role == ZX279133_FLOW_PORT_WAN && pon_tcont)
 			*pon_tcont = ZX279133_PON_TCONT_SSCH_WAN;
@@ -2847,7 +2850,8 @@ bool zx279133_nppt_l2br_resolve_port(struct zte_nppt *np, int br_ifindex,
 		   hw_port < ARRAY_SIZE(snap.lan_subif_idx) &&
 		   !snap.lan_subif_idx[hw_port] &&
 		   (snap.lan_port_mask & BIT(hw_port))) {
-		*npu_port = hw_port;
+		*npu_port = (eth->zx201_tagging && base_dev == eth->ndev) ?
+			    ZX279133_ZX201_UNI_PORT : hw_port;
 		*br_bit = (u8)BIT(match_k);
 		ok = true;
 	} else if (is_vlan_dev(dev)) {
@@ -2861,7 +2865,9 @@ bool zx279133_nppt_l2br_resolve_port(struct zte_nppt *np, int br_ifindex,
 		    hw_port < ARRAY_SIZE(snap.lan_subif_idx) &&
 		    (snap.lan_tag_mask & BIT(hw_port)) &&
 		    snap.lan_subif_idx[hw_port] == port_ifindex) {
-			*npu_port = hw_port;
+			*npu_port = (eth->zx201_tagging &&
+				     base_dev == eth->ndev) ?
+				    ZX279133_ZX201_UNI_PORT : hw_port;
 			*br_bit = (u8)BIT(match_k);
 			ok = true;
 		}

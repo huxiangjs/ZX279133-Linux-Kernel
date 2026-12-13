@@ -1522,6 +1522,13 @@ static int zx279133_eth_probe(struct platform_device *pdev)
 			eth->primary_hw_port = 6;
 		}
 	}
+	eth->woe_ext_desc_32b = !eth->is_zx279132 &&
+		of_property_read_bool(dev->of_node, "zte,woe-ext-desc-32b");
+	eth->zx201_tagging = !eth->is_zx279132 && eth->multi_port_mode &&
+		eth->primary_hw_port == 5 &&
+		of_property_read_bool(dev->of_node, "zte,companion-port");
+	eth->companion_miniolt = eth->zx201_tagging &&
+		of_property_read_bool(dev->of_node, "zte,companion-miniolt");
 	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++)
 		zx279133_netdev_stats_init(&eth->phys_ports[i].stats);
 	zx279133_netdev_stats_init(&eth->pon_stats);
@@ -1852,6 +1859,11 @@ static int zx279133_eth_probe(struct platform_device *pdev)
 	eth->phylink_config.mac_capabilities =
 		MAC_2500FD | MAC_1000FD |
 		MAC_100 | MAC_10;
+	if (eth->host_interface == PHY_INTERFACE_MODE_10GBASER) {
+		eth->phylink_config.mac_capabilities |= MAC_10000FD;
+		__set_bit(PHY_INTERFACE_MODE_10GBASER,
+			  eth->phylink_config.supported_interfaces);
+	}
 	__set_bit(PHY_INTERFACE_MODE_2500BASEX,
 		  eth->phylink_config.supported_interfaces);
 	__set_bit(PHY_INTERFACE_MODE_SGMII,
@@ -1943,9 +1955,13 @@ static int zx279133_eth_probe(struct platform_device *pdev)
 	ndev->vlan_features |= NETIF_F_RXCSUM;
 	ndev->hw_features |= NETIF_F_RXHASH;
 	ndev->features |= NETIF_F_RXHASH;
-	ndev->xdp_features = NETDEV_XDP_ACT_BASIC | NETDEV_XDP_ACT_REDIRECT |
-			     NETDEV_XDP_ACT_NDO_XMIT |
-			     NETDEV_XDP_ACT_XSK_ZEROCOPY;
+	if (eth->zx201_tagging)
+		ndev->xdp_features = 0;
+	else
+		ndev->xdp_features = NETDEV_XDP_ACT_BASIC |
+				     NETDEV_XDP_ACT_REDIRECT |
+				     NETDEV_XDP_ACT_NDO_XMIT |
+				     NETDEV_XDP_ACT_XSK_ZEROCOPY;
 	ndev->min_mtu = ETH_MIN_MTU;
 	ndev->max_mtu = ZX279133_MAX_MTU;
 	ret = of_get_ethdev_address(dev->of_node, ndev);
@@ -2109,6 +2125,11 @@ static int zx279133_eth_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "failed to populate LAN child devices\n");
+
+	ret = zx279133_miniolt_register(eth);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "failed to register companion mini-OLT netdev\n");
 
 	/* An active child datapath owns its own independent clock reference. */
 	devm_release_action(dev, zx279133_probe_clocks_disable, eth);

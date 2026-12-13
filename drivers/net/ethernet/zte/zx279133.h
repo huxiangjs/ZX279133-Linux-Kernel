@@ -76,6 +76,11 @@
 #define ZX279133_LAN_MAX_MTU		(ZX279133_MAX_MTU + VLAN_HLEN)
 #define ZX279133_TX_RECLAIM_DELAY_MS	10
 #define ZX279133_MAX_PHYS_PORTS		4
+#define ZX279133_ZX201_TAG_LEN		4
+#define ZX279133_ZX201_TAG_TPID		0x0703U
+#define ZX279133_ZX201_OMCI_TPID	0x0701U
+#define ZX279133_ZX201_UNI_PORT		57U
+#define ZX279133_ZX201_RJ45_RX_PORT	58U
 #define ZX279133_DATAPATH_USER_WAN	BIT(0)
 #define ZX279133_DATAPATH_USER_LAN	BIT(1)
 #define ZX279133_DATAPATH_USER_PORT(p)	BIT(2 + (p))
@@ -999,6 +1004,10 @@ struct zx279133_eth {
 	bool is_zx279132;
 	bool has_pon_port;
 	bool multi_port_mode;
+	bool woe_ext_desc_32b;
+	bool zx201_tagging;
+	bool companion_miniolt;
+	struct net_device __rcu *miniolt_ndev;
 	u8 primary_xmac_index;
 	u8 primary_hw_port;
 	struct zx279133_phys_port phys_ports[ZX279133_MAX_PHYS_PORTS];
@@ -1623,6 +1632,7 @@ void zx279133_smac_stats_post_reset(struct zx279133_eth *eth,
 				    unsigned int smac_idx);
 void zx279133_xmac_stats_work(struct work_struct *work);
 
+u32 zx279133_ssch_companion_fill(struct zx279133_eth *eth);
 int zx279133_hardware_prepare(struct zx279133_eth *eth);
 int zx279133_vlan_config_sync(struct zx279133_eth *eth,
 			      const unsigned long *vids);
@@ -1631,6 +1641,8 @@ int zx279133_wan_vlan_update(struct zx279133_eth *eth, __be16 proto,
 			    u16 vid, bool add);
 void zx279133_hardware_unprepare(struct zx279133_eth *eth);
 void zx279133_shutdown(struct zx279133_eth *eth);
+void zx279133_miniolt_update_carrier(struct zx279133_eth *eth);
+int zx279133_miniolt_register(struct zx279133_eth *eth);
 extern const struct ethtool_ops zx279133_ethtool_ops;
 extern const struct net_device_ops zx279133_netdev_ops;
 extern const struct zx279133_lan_service_ops zx279133_lan_service_ops;

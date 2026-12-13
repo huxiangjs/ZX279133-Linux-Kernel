@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/bitfield.h>
+#include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/math64.h>
 #include <linux/device.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -262,11 +264,18 @@ static int zx279133_qmg_prepare(struct zx279133_eth *eth)
 {
 	u32 ram_mask = eth->is_zx279132 ?
 		       ZX279132_QMG_RAM_MASK : ZX279133_QMG_RAM_MASK;
-	u32 woe_red_wm = eth->is_zx279132 ? 0x4e00 : 0x5e00;
-	u32 wm_hi = eth->is_zx279132 ? 0x4800 : 0x2bb8;
-	u32 wm_lo = eth->is_zx279132 ? 0x4e00 : 0x2fa0;
-	u32 desc_out = eth->is_zx279132 ? 0x3000 : 0x4e00;
-	u32 desc_in_lo = eth->is_zx279132 ? 0x5000 : 0x3000;
+	u32 woe_red_wm = eth->is_zx279132 ? 0x4e00 :
+			 (eth->woe_ext_desc_32b ? 0x3e00 : 0x5e00);
+	u32 wm_hi = eth->is_zx279132 ? 0x4800 :
+		    (eth->woe_ext_desc_32b ? 0x4bb8 : 0x2bb8);
+	u32 wm_lo = eth->is_zx279132 ? 0x4e00 :
+		    (eth->woe_ext_desc_32b ? 0x4fa0 : 0x2fa0);
+	u32 desc_out = eth->is_zx279132 ? 0x3000 :
+		       (eth->woe_ext_desc_32b ? 0x3e00 : 0x4e00);
+	u32 woe_out = eth->woe_ext_desc_32b ? 0 : 0x0fa0;
+	u32 desc_in_hi = eth->woe_ext_desc_32b ? 0x5000 : 0x4000;
+	u32 desc_in_lo = (eth->is_zx279132 || eth->woe_ext_desc_32b) ?
+			 0x5000 : 0x3000;
 	u32 value;
 	unsigned int i;
 	int ret;
@@ -296,9 +305,9 @@ static int zx279133_qmg_prepare(struct zx279133_eth *eth)
 		writel((eth->qmg_saved[3] &
 			~(ZX279133_QMG_ENABLE_BIT | ZX279133_QMG_LOW16_MASK)) |
 		       ZX279133_QMG_ENABLE_BIT |
-		       FIELD_PREP(ZX279133_QMG_LOW16_MASK, 0x0fa0),
+		       FIELD_PREP(ZX279133_QMG_LOW16_MASK, woe_out),
 		       eth->base + ZX279133_QMG_WOE_OUT);
-	writel(FIELD_PREP(ZX279133_QMG_HIGH16_MASK, 0x4000) |
+	writel(FIELD_PREP(ZX279133_QMG_HIGH16_MASK, desc_in_hi) |
 	       FIELD_PREP(ZX279133_QMG_LOW16_MASK, desc_in_lo),
 	       eth->base + ZX279133_QMG_DESC_IN);
 	writel(FIELD_PREP(ZX279133_QMG_VR_TOTAL_MASK, 70) |
@@ -844,8 +853,28 @@ static int zx279133_ssch_ind_write_locked(struct zx279133_eth *eth, u8 ram,
 static_assert(ARRAY_SIZE(zx279133_ssch_offsets) ==
 	      ARRAY_SIZE(((struct zx279133_eth *)0)->ssch_saved));
 
+u32 zx279133_ssch_companion_fill(struct zx279133_eth *eth)
+{
+	u64 clock = 0;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(eth->clocks); i++)
+		if (eth->clocks[i].id && !strcmp(eth->clocks[i].id, "woe1-wclk"))
+			clock = clk_get_rate(eth->clocks[i].clk);
+	if (!clock)
+		return 0x1fffffffU;
+	clock = div64_u64(clock * 768ULL, 1000ULL);
+	if (!clock)
+		return 0x1fffffffU;
+	/* Pace 10GBASE-R XMAC0 companion uplink to 2.2 Gb/s for 2.5G RJ45 PHY */
+	return (u32)min_t(u64, DIV_ROUND_UP_ULL(2200000ULL * 32000ULL * 1025ULL, clock),
+			  0x1fffffffULL);
+}
+
 static int zx279133_ssch_prepare(struct zx279133_eth *eth)
 {
+	u32 comp_fill = eth->zx201_tagging ?
+			zx279133_ssch_companion_fill(eth) : 0x1fffffffU;
 	unsigned int i;
 	u32 gate;
 	int ret = 0;
@@ -888,10 +917,15 @@ static int zx279133_ssch_prepare(struct zx279133_eth *eth)
 			goto out_gate;
 	}
 	for (i = 0; i < ZX279133_SSCH_PORT_COUNT; i++) {
-		ret = zx279133_ssch_ind_write_locked(eth, 1, i, 0x1fffffffU);
+		bool pace_comp = eth->zx201_tagging && i == 4U &&
+				 comp_fill < 0x1fffffffU;
+
+		ret = zx279133_ssch_ind_write_locked(eth, 1, i,
+						     pace_comp ? comp_fill : 0x1fffffffU);
 		if (ret)
 			goto out_gate;
-		ret = zx279133_ssch_ind_write_locked(eth, 2, i, 0x1fffffU);
+		ret = zx279133_ssch_ind_write_locked(eth, 2, i,
+						     pace_comp ? 2560U : 0x1fffffU);
 		if (ret)
 			goto out_gate;
 	}
@@ -909,7 +943,8 @@ out_gate:
 	       eth->base + ZX279133_SSCH_FILL_TIME);
 	writel(250000000, eth->base + ZX279133_SSCH_AGING_TIME);
 	writel((eth->ssch_saved[0] & ~ZX279133_SSCH_FLAT_CFG_MASK) |
-	       (zx279133_qos_enabled() ? 0x3003U : 0x3002U),
+	       (eth->zx201_tagging ? 0x3043U :
+		(zx279133_qos_enabled() ? 0x3003U : 0x3002U)),
 	       eth->base + ZX279133_SSCH_CFG);
 	return 0;
 }

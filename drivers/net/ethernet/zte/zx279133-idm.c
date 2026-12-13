@@ -340,7 +340,8 @@ static bool zx279133_idm_rx_parsed(struct zx279133_eth *eth, u32 word1, bool lan
 	u16 port = (word1 >> 16) & 0x3f;
 
 	if (eth->multi_port_mode)
-		return port == 0 || (port >= 1 && port <= 6);
+		return port == 0 || (port >= 1 && port <= 6) ||
+		       (eth->zx201_tagging && port == ZX279133_ZX201_UNI_PORT);
 
 	if (lan_source)
 		return port == ZX279133_LAN_TX_PORT ||
@@ -739,6 +740,10 @@ static bool zx279133_idm_rx_try_tun(struct zx279133_eth *eth,
 		u8 source_port = (word1 >> 16) & 0x3f;
 		u16 eth_proto;
 
+		if (eth->zx201_tagging &&
+		    (source_port == ZX279133_ZX201_UNI_PORT ||
+		     source_port == ZX279133_ZX201_RJ45_RX_PORT))
+			source_port = eth->primary_hw_port;
 		if ((source_port == 0) || source_port >= 32 ||
 		    !(ctx->lan_port_mask & BIT(source_port)) ||
 		    zx279133_is_pon_hw_port(eth, source_port) ||
@@ -1188,7 +1193,8 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
 				is_short_wifi_trap = true;
 		}
 		if ((!is_short_wifi_trap && len < ETH_HLEN) ||
-		    len > ZX279133_IDM_RX_FRAME_LIMIT) {
+		    len > ZX279133_IDM_RX_FRAME_LIMIT +
+			  (eth->zx201_tagging ? ZX279133_ZX201_TAG_LEN : 0)) {
 			zx279133_stats_rx_error(eth, ndev);
 			zx279133_stats_rx_length_error(eth, ndev);
 			goto reuse_buffer;
@@ -1552,6 +1558,8 @@ deliver_skb:
 				}
 			}
 
+			bool zx201_sw_stripped = false;
+
 			if (source_port >= ZX279133_WIFI_VPORT_BASE &&
 			    source_port <= ZX279133_WIFI_VPORT_MAX) {
 				rx_ndev = zx279133_wifi_vport_ndev_rcu(
@@ -1563,8 +1571,43 @@ deliver_skb:
 				skb->zte_wifi_punted = 1;
 				zx279133_wifi_note_punt(eth, source_port);
 			} else if (eth->multi_port_mode) {
-				if (source_port == eth->primary_hw_port) {
+				bool zx201_rx = eth->zx201_tagging &&
+					(source_port == eth->primary_hw_port ||
+					 source_port == ZX279133_ZX201_UNI_PORT ||
+					 source_port == ZX279133_ZX201_RJ45_RX_PORT);
+
+				if (zx201_rx &&
+				    rcu_access_pointer(eth->miniolt_ndev) &&
+				    skb->len >= VLAN_ETH_HLEN &&
+				    get_unaligned_be16(skb->data + 2 * ETH_ALEN) ==
+				    ZX279133_ZX201_OMCI_TPID) {
+					struct net_device *miniolt;
+
+					rcu_read_lock();
+					miniolt = rcu_dereference(eth->miniolt_ndev);
+					if (miniolt && netif_running(miniolt)) {
+						dev_sw_netstats_rx_add(miniolt,
+								       skb->len);
+						skb->protocol = eth_type_trans(skb,
+									       miniolt);
+						netif_receive_skb(skb);
+					} else {
+						dev_kfree_skb_any(skb);
+					}
+					rcu_read_unlock();
+					goto release_desc;
+				}
+				if (source_port == eth->primary_hw_port || zx201_rx) {
 					rx_ndev = eth->ndev;
+					if (zx201_rx && skb->len >= VLAN_ETH_HLEN &&
+					    get_unaligned_be16(skb->data + 2 * ETH_ALEN) ==
+					    ZX279133_ZX201_TAG_TPID) {
+						memmove(skb->data + ZX279133_ZX201_TAG_LEN,
+							skb->data, 2 * ETH_ALEN);
+						skb_pull(skb, ZX279133_ZX201_TAG_LEN);
+						len = skb->len;
+						zx201_sw_stripped = true;
+					}
 				} else if (source_port == 4) {
 					rx_ndev = eth->phys_ports[0].ndev;
 				} else if (source_port == 3) {
@@ -1610,7 +1653,8 @@ deliver_skb:
 					zx279133_idm_rx_prepare_dsa(skb, word1);
 				}
 			}
-			if (!xdp_ran && (rx_ndev->features & NETIF_F_RXCSUM) &&
+			if (!xdp_ran && !zx201_sw_stripped &&
+			    (rx_ndev->features & NETIF_F_RXCSUM) &&
 			    zx279133_idm_rx_parsed(eth, word1, lan_source) &&
 			    zx279133_idm_rx_l4_valid(skb)) {
 				skb->ip_summed = CHECKSUM_UNNECESSARY;
@@ -1619,7 +1663,7 @@ deliver_skb:
 			/* The terminal PPU program marks only parsed transport tuples.
 			 * XDP may have changed that tuple before XDP_PASS delivery.
 			 */
-			if (!xdp_ran && eth->rx_hash_active) {
+			if (!xdp_ran && !zx201_sw_stripped && eth->rx_hash_active) {
 				u32 meta3 = le32_to_cpu(READ_ONCE(desc->metadata[3]));
 				bool l4_valid = zx279133_idm_rx_l4_valid(skb);
 				bool esp_valid = !l4_valid &&
@@ -2366,6 +2410,7 @@ unsigned int zx279133_idm_tx_reclaim_queue_locked(struct zx279133_eth *eth,
 	if (!READ_ONCE(eth->tx_stopping) &&
 	    tx->pending < ZX279133_IDM_TX_DEPTH - 1) {
 		struct net_device *pon = READ_ONCE(eth->pon_ndev);
+		struct net_device *miniolt;
 		int p;
 
 		if (__netif_subqueue_stopped(eth->ndev, queue))
@@ -2379,6 +2424,13 @@ unsigned int zx279133_idm_tx_reclaim_queue_locked(struct zx279133_eth *eth,
 		if (pon && queue < pon->num_tx_queues && netif_running(pon) &&
 		    __netif_subqueue_stopped(pon, queue))
 			netif_wake_subqueue(pon, queue);
+		rcu_read_lock();
+		miniolt = rcu_dereference(eth->miniolt_ndev);
+		if (miniolt && queue < miniolt->num_tx_queues &&
+		    netif_running(miniolt) &&
+		    __netif_subqueue_stopped(miniolt, queue))
+			netif_wake_subqueue(miniolt, queue);
+		rcu_read_unlock();
 		for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
 			struct net_device *pdev = READ_ONCE(eth->phys_ports[p].ndev);
 

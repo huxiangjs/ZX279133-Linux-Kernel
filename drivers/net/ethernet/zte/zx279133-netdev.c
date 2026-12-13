@@ -23,8 +23,15 @@
 #include <net/xdp.h>
 #include <net/xdp_sock_drv.h>
 
+#include <linux/unaligned.h>
+
 #include "zx279133.h"
 #include "zx279133-lan.h"
+
+static bool companion_miniolt_netdev;
+module_param(companion_miniolt_netdev, bool, 0444);
+MODULE_PARM_DESC(companion_miniolt_netdev,
+		 "Expose the companion 0x0701 mini-OLT management netdev");
 
 u32 zx279133_tx_pon_control = 0x080003ff;
 EXPORT_SYMBOL_GPL(zx279133_tx_pon_control);
@@ -151,6 +158,15 @@ static bool zx279133_shared_tx_pause(struct zx279133_eth *eth)
 	if (eth->lan_ndev && netif_running(eth->lan_ndev))
 		netif_tx_disable(eth->lan_ndev);
 	{
+		struct net_device *miniolt;
+
+		rcu_read_lock();
+		miniolt = rcu_dereference(eth->miniolt_ndev);
+		if (miniolt && netif_running(miniolt))
+			netif_tx_disable(miniolt);
+		rcu_read_unlock();
+	}
+	{
 		struct net_device *pon = READ_ONCE(eth->pon_ndev);
 		int p;
 
@@ -180,8 +196,16 @@ static void zx279133_shared_tx_resume(struct zx279133_eth *eth)
 		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
 				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
 	if ((eth->datapath_users & ZX279133_DATAPATH_USER_WAN) &&
-	    netif_running(eth->ndev))
+	    netif_running(eth->ndev)) {
+		struct net_device *miniolt;
+
 		netif_tx_wake_all_queues(eth->ndev);
+		rcu_read_lock();
+		miniolt = rcu_dereference(eth->miniolt_ndev);
+		if (miniolt && netif_running(miniolt))
+			netif_tx_wake_all_queues(miniolt);
+		rcu_read_unlock();
+	}
 	if ((eth->datapath_users & ZX279133_DATAPATH_USER_LAN) &&
 	    eth->lan_datapath_ready && eth->lan_ndev &&
 	    netif_running(eth->lan_ndev))
@@ -452,7 +476,11 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
 	if (unlikely(READ_ONCE(eth->l2br_active_count) > 0))
 		zx279133_nppt_l2br_observe_skb(eth, ndev, skb);
 	if (skb->ip_summed == CHECKSUM_PARTIAL) {
-		hw_csum = !is_pon_tx && zx279133_tx_hw_csum &&
+		bool zx201_sw_csum = eth->zx201_tagging &&
+			(ndev == eth->ndev ||
+			 ndev == rcu_access_pointer(eth->miniolt_ndev));
+
+		hw_csum = !is_pon_tx && !zx201_sw_csum && zx279133_tx_hw_csum &&
 			skb->len >= ETH_ZLEN &&
 			zx279133_tx_csum_supported(skb);
 		if (!hw_csum) {
@@ -461,15 +489,30 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
 			sw_csum = true;
 		}
 	}
-	if (skb_put_padto(skb, ETH_ZLEN)) {
+	if (skb_put_padto(skb,
+			  (eth->zx201_tagging &&
+			   ndev == rcu_access_pointer(eth->miniolt_ndev)) ?
+			  ETH_ZLEN + ZX279133_ZX201_TAG_LEN : ETH_ZLEN)) {
 		spin_lock_bh(&eth->tx_lock);
 		zx279133_idm_tx_flush_queue_locked(eth, queue);
 		spin_unlock_bh(&eth->tx_lock);
 		zx279133_stats_tx_dropped(eth, ndev);
 		return NETDEV_TX_OK;
 	}
+	if (eth->zx201_tagging && ndev == eth->ndev) {
+		if (skb_cow_head(skb, ZX279133_ZX201_TAG_LEN))
+			goto drop;
+		skb_push(skb, ZX279133_ZX201_TAG_LEN);
+		memmove(skb->data, skb->data + ZX279133_ZX201_TAG_LEN,
+			2 * ETH_ALEN);
+		put_unaligned_be16(ZX279133_ZX201_TAG_TPID,
+				  skb->data + 2 * ETH_ALEN);
+		put_unaligned_be16(0, skb->data + 2 * ETH_ALEN + 2);
+	}
 	if (eth->multi_port_mode) {
-		if (ndev == eth->ndev) {
+		if (ndev == eth->ndev ||
+		    (eth->zx201_tagging &&
+		     ndev == rcu_access_pointer(eth->miniolt_ndev))) {
 			tx_port = eth->primary_hw_port;
 		} else if (is_pon_tx) {
 			tx_port = 6;
@@ -603,7 +646,13 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
 					qid = 0U;
 			}
 		}
-		desc->metadata[4] = cpu_to_le32(0x08000000U | ((u32)qid << 16));
+		if (eth->zx201_tagging &&
+		    (ndev == eth->ndev ||
+		     ndev == rcu_access_pointer(eth->miniolt_ndev)))
+			desc->metadata[4] = cpu_to_le32(0x08010000U);
+		else
+			desc->metadata[4] = cpu_to_le32(0x08000000U |
+							((u32)qid << 16));
 	}
 	slot->skb = skb;
 	slot->ndev = ndev;
@@ -896,6 +945,8 @@ static int zx279133_xdp_xmit(struct net_device *ndev, int n,
 	int nxmit = 0;
 	int ret = 0;
 
+	if (eth->zx201_tagging)
+		return -EOPNOTSUPP;
 	if (unlikely(flags & ~XDP_XMIT_FLAGS_MASK))
 		return -EINVAL;
 	if (unlikely(!netif_running(ndev)))
@@ -1015,6 +1066,9 @@ static int zx279133_xdp(struct net_device *ndev, struct netdev_bpf *bpf)
 {
 	struct zx279133_eth *eth = netdev_priv(ndev);
 	struct bpf_prog *old_prog;
+
+	if (eth->zx201_tagging)
+		return -EOPNOTSUPP;
 
 	switch (bpf->command) {
 	case XDP_SETUP_PROG:
@@ -2092,6 +2146,124 @@ static int zx279133_vlan_rx_kill_vid(struct net_device *ndev, __be16 proto,
 				     u16 vid)
 {
 	return zx279133_wan_vlan_update(netdev_priv(ndev), proto, vid, false);
+}
+
+void zx279133_miniolt_update_carrier(struct zx279133_eth *eth)
+{
+	struct net_device *miniolt;
+
+	rcu_read_lock();
+	miniolt = rcu_dereference(eth->miniolt_ndev);
+	if (miniolt) {
+		if (READ_ONCE(eth->primary_link_up) && netif_running(eth->ndev))
+			netif_carrier_on(miniolt);
+		else
+			netif_carrier_off(miniolt);
+	}
+	rcu_read_unlock();
+}
+
+static int zx279133_miniolt_open(struct net_device *ndev)
+{
+	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
+
+	if (!netif_running(eth->ndev))
+		return -ENETDOWN;
+	zx279133_miniolt_update_carrier(eth);
+	netif_tx_start_all_queues(ndev);
+	return 0;
+}
+
+static int zx279133_miniolt_stop(struct net_device *ndev)
+{
+	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
+	unsigned int queue, slot;
+
+	netif_tx_disable(ndev);
+	spin_lock_bh(&eth->tx_lock);
+	for (queue = 0; queue < ZX279133_CPU_TX_QUEUES; queue++) {
+		struct zx279133_tx_slot *slots = eth->tx[queue].slots;
+
+		if (slots)
+			for (slot = 0; slot < ZX279133_IDM_TX_DEPTH; slot++)
+				if (slots[slot].ndev == ndev)
+					slots[slot].ndev = NULL;
+		netdev_tx_reset_queue(netdev_get_tx_queue(ndev, queue));
+	}
+	spin_unlock_bh(&eth->tx_lock);
+	return 0;
+}
+
+static netdev_tx_t zx279133_miniolt_xmit(struct sk_buff *skb,
+					 struct net_device *ndev)
+{
+	struct zx279133_eth *eth = *(struct zx279133_eth **)netdev_priv(ndev);
+
+	if (!netif_running(eth->ndev) || skb->len < VLAN_ETH_HLEN ||
+	    get_unaligned_be16(skb->data + 2 * ETH_ALEN) !=
+	    ZX279133_ZX201_OMCI_TPID) {
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+	return zx279133_start_xmit_common(skb, eth->ndev, ndev);
+}
+
+static const struct net_device_ops zx279133_miniolt_ops = {
+	.ndo_open = zx279133_miniolt_open,
+	.ndo_stop = zx279133_miniolt_stop,
+	.ndo_start_xmit = zx279133_miniolt_xmit,
+	.ndo_set_mac_address = eth_mac_addr,
+	.ndo_validate_addr = eth_validate_addr,
+	.ndo_get_stats64 = dev_get_tstats64,
+};
+
+static void zx279133_miniolt_unregister(void *data)
+{
+	struct zx279133_eth *eth = data;
+	struct net_device *ndev = rcu_access_pointer(eth->miniolt_ndev);
+
+	if (!ndev)
+		return;
+	RCU_INIT_POINTER(eth->miniolt_ndev, NULL);
+	synchronize_net();
+	unregister_netdev(ndev);
+}
+
+int zx279133_miniolt_register(struct zx279133_eth *eth)
+{
+	struct net_device *ndev;
+	int ret;
+
+	if (!eth->zx201_tagging ||
+	    (!eth->companion_miniolt && !companion_miniolt_netdev))
+		return 0;
+
+	ndev = devm_alloc_etherdev_mqs(eth->dev, sizeof(eth),
+				       ZX279133_CPU_TX_QUEUES,
+				       ZX279133_CPU_RX_QUEUES);
+	if (!ndev)
+		return -ENOMEM;
+
+	*(struct zx279133_eth **)netdev_priv(ndev) = eth;
+	strscpy(ndev->name, "mini-olt", sizeof(ndev->name));
+	SET_NETDEV_DEV(ndev, eth->dev);
+	ndev->netdev_ops = &zx279133_miniolt_ops;
+	ndev->mtu = ETH_DATA_LEN + ZX279133_ZX201_TAG_LEN;
+	ndev->min_mtu = ETH_MIN_MTU;
+	ndev->max_mtu = ETH_DATA_LEN + ZX279133_ZX201_TAG_LEN;
+	ndev->tstats = devm_netdev_alloc_pcpu_stats(eth->dev,
+						    struct pcpu_sw_netstats);
+	if (!ndev->tstats)
+		return -ENOMEM;
+	eth_hw_addr_random(ndev);
+	netif_carrier_off(ndev);
+
+	ret = register_netdev(ndev);
+	if (ret)
+		return ret;
+	rcu_assign_pointer(eth->miniolt_ndev, ndev);
+	return devm_add_action_or_reset(eth->dev, zx279133_miniolt_unregister,
+					eth);
 }
 
 const struct net_device_ops zx279133_netdev_ops = {
