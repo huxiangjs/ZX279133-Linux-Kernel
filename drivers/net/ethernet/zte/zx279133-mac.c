@@ -347,12 +347,16 @@ static int zx279133_xpcs_2500basex_quirk(struct zx279133_eth *eth)
 				      ZX279133_XPCS_AN_INTR_EN |
 				      ZX279133_XPCS_SGMII_LINK_STS |
 				      ZX279133_XPCS_PCS_MODE_MASK,
+				      eth->is_zx279132 ? 0 :
 				      FIELD_PREP(ZX279133_XPCS_PCS_MODE_MASK, 2));
 }
 
 int zx279133_xpcs_set_bypass(struct zx279133_eth *eth, bool enabled)
 {
 	int value;
+
+	if (eth->is_zx279132)
+		enabled = false;
 
 	value = zx279133_xpcs_read(eth, MDIO_MMD_PCS, ZX279133_XPCS_BYPASS_REG);
 	if (value < 0)
@@ -473,7 +477,7 @@ static void zx279133_xmac_program(struct zx279133_eth *eth, u32 speed_code,
 	else
 		writel(value & ~ZX279133_XMAC_HALF_DUPLEX,
 		       xmac + ZX279133_XMAC_DUPLEX);
-	writel(0x3e800086 | ZX279133_XMAC_RX_IPC,
+	writel(eth->is_zx279132 ? 0x3e800086U : (0x3e800086U | ZX279133_XMAC_RX_IPC),
 	       xmac + ZX279133_XMAC_RX_CTRL);
 	writel(0x80000001, xmac + ZX279133_XMAC_FRAME_CFG);
 	writel(2, xmac + ZX279133_XMAC_MODE_CFG);
@@ -551,10 +555,37 @@ static int zx279133_xpcs_10gbaser_quirk(struct zx279133_eth *eth)
 				   control & ~MDIO_CTRL1_LPOWER);
 }
 
+static int zx279132_xmac_post_uni_rearm(struct zx279133_eth *eth,
+					const char *mode)
+{
+	u32 xmac_link = 0;
+	int ret;
+
+	if (!eth->is_zx279132 || !eth->serdes)
+		return 0;
+
+	if (eth->serdes_powered) {
+		ret = phy_power_off(eth->serdes);
+		if (ret)
+			return ret;
+		eth->serdes_powered = false;
+	}
+	ret = phy_power_on(eth->serdes);
+	if (ret)
+		return ret;
+	eth->serdes_powered = true;
+	readl_poll_timeout(eth->base + 0x84, xmac_link,
+			   xmac_link & BIT(eth->primary_xmac_index),
+			   1000, 1000000);
+	dev_dbg(eth->dev, "ZX279132 XMAC%u %s post-uni link=%#x\n",
+		eth->primary_xmac_index, mode, xmac_link);
+	return 0;
+}
+
 static int zx279133_xmac_baser_init(struct zx279133_eth *eth,
 				    phy_interface_t interface)
 {
-	bool restart_uni = eth->zx201_tagging &&
+	bool restart_uni = !eth->is_zx279132 && eth->zx201_tagging &&
 			   interface == PHY_INTERFACE_MODE_10GBASER;
 	u32 gate, value;
 	int ret;
@@ -592,6 +623,9 @@ static int zx279133_xmac_baser_init(struct zx279133_eth *eth,
 
 	zx279133_xmac_program(eth,
 		interface == PHY_INTERFACE_MODE_10GBASER ? 0 : 6, DUPLEX_FULL);
+	ret = zx279132_xmac_post_uni_rearm(eth, "baser");
+	if (ret)
+		return ret;
 	gate = readl(eth->base + 0x00b8);
 	if (gate & BIT(4))
 		writel(gate & ~BIT(4), eth->base + 0x00b8);
@@ -635,6 +669,9 @@ static int zx279133_xmac_sgmii_init(struct zx279133_eth *eth, int speed,
 
 	zx279133_xmac_program(eth, speed_code, duplex);
 
+	ret = zx279132_xmac_post_uni_rearm(eth, "sgmii");
+	if (ret)
+		return ret;
 	gate = readl(eth->base + 0x00b8);
 	if (gate & BIT(4))
 		writel(gate & ~BIT(4), eth->base + 0x00b8);

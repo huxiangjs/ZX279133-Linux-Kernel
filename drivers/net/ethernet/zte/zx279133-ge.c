@@ -409,13 +409,18 @@ static int sg351_ge_register_port(struct platform_device *pdev,
 	ndev->min_mtu = ETH_MIN_MTU;
 	ndev->max_mtu = ZX279133_LAN_USER_MAX_MTU;
 	ndev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
-	ndev->hw_features |= NETIF_F_HW_TC | NETIF_F_HW_CSUM |
+	ndev->hw_features |= NETIF_F_HW_TC |
 			     NETIF_F_RXCSUM | NETIF_F_RXHASH |
 			     NETIF_F_HW_VLAN_CTAG_FILTER;
-	ndev->features |= NETIF_F_HW_TC | NETIF_F_HW_CSUM |
+	ndev->features |= NETIF_F_HW_TC |
 			  NETIF_F_RXCSUM | NETIF_F_RXHASH |
 			  NETIF_F_HW_VLAN_CTAG_FILTER;
-	ndev->vlan_features |= NETIF_F_HW_CSUM | NETIF_F_RXCSUM;
+	ndev->vlan_features |= NETIF_F_RXCSUM;
+	if (!of_machine_is_compatible("zte,zx279132")) {
+		ndev->hw_features |= NETIF_F_HW_CSUM;
+		ndev->features |= NETIF_F_HW_CSUM;
+		ndev->vlan_features |= NETIF_F_HW_CSUM;
+	}
 	ndev->tstats = devm_netdev_alloc_pcpu_stats(dev, struct pcpu_sw_netstats);
 	if (!ndev->tstats) {
 		of_node_put(phy_np);

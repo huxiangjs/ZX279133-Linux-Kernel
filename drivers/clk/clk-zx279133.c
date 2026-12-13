@@ -790,7 +790,7 @@ static int zx279133_topcrm_clk_probe(struct platform_device *pdev)
 
 	hw = devm_clk_hw_register_gate_parent_hw(dev, "uni_serdes_pclk",
 						 priv->parents[ZX279133_PARENT_SYS_PCLK],
-						 0,
+						 is_zx279132 ? CLK_IGNORE_UNUSED : 0,
 						 base + ZX279133_TOPCRM_UNI_SERDES_GATE_CTRL,
 						 8, 0, &priv->lock);
 	if (IS_ERR(hw))
@@ -800,7 +800,7 @@ static int zx279133_topcrm_clk_probe(struct platform_device *pdev)
 
 	hw = devm_clk_hw_register_gate_parent_hw(dev, "uni_serdes_50m",
 						 priv->parents[ZX279133_PARENT_CLK50M],
-						 0,
+						 is_zx279132 ? CLK_IGNORE_UNUSED : 0,
 						 base + ZX279133_TOPCRM_UNI_SERDES_GATE_CTRL,
 						 9, 0, &priv->lock);
 	if (IS_ERR(hw))
@@ -821,7 +821,7 @@ static int zx279133_topcrm_clk_probe(struct platform_device *pdev)
 	/* NPPT uses the vendor-named PON WOE1 working-clock path. */
 	hw = devm_clk_hw_register_gate_parent_hw(dev, "pon_woe1_wclk",
 						 priv->parents[ZX279133_PARENT_PON_NPPT_WCLK_MUX],
-						 0,
+						 is_zx279132 ? CLK_IGNORE_UNUSED : 0,
 						 base + ZX279133_TOPCRM_PON_GATE_CTRL,
 						 10, 0, &priv->lock);
 	if (IS_ERR(hw))
@@ -844,9 +844,15 @@ static int zx279133_topcrm_clk_probe(struct platform_device *pdev)
 								 &priv->lock);
 		} else {
 			struct clk_hw *parent = priv->parents[desc->parent];
+			unsigned long gflags = desc->flags;
+
+			if (is_zx279132 &&
+			    (desc->reg_offset == ZX279133_TOPCRM_PON_GATE_CTRL ||
+			     desc->reg_offset == ZX279133_TOPCRM_GATE_CTRL))
+				gflags |= CLK_IGNORE_UNUSED;
 
 			hw = devm_clk_hw_register_gate_parent_hw(dev, desc->name,
-								 parent, desc->flags,
+								 parent, gflags,
 								 reg, desc->bit_idx, 0,
 								 &priv->lock);
 		}

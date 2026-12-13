@@ -274,6 +274,10 @@ static void zx279133_uni_serdes_write_profile(struct zx279133_uni_serdes *priv)
 	for (i = 0; i < count; i++) {
 		u32 val = profile[i];
 
+		/* Preserve factory analog calibration word (+0x228) on ZX279132. */
+		if (priv->is_zx279132 && i == 10)
+			continue;
+
 		/*
 		 * OEM plat_132.ko:uni_serdes1_mode_set() keeps offset +0x258
 		 * at 0x08b80050 (whereas uni_serdes_init(0) overrides +0x58 to
@@ -334,9 +338,15 @@ static int zx279133_uni_serdes_power_on(struct phy *phy)
 		zx279133_uni_serdes_disable_hw(priv);
 	}
 
-	ret = zx279133_uni_serdes_reset_pulse(priv);
-	if (ret)
-		goto err_disable_clocks;
+	/*
+	 * On ZX279132, local_reset (0x10e10070) BIT(5) must remain 0; pulsing
+	 * both RX/TX local_reset bits breaks lane 1 PLL lock on G7615 V1.
+	 */
+	if (!priv->is_zx279132) {
+		ret = zx279133_uni_serdes_reset_pulse(priv);
+		if (ret)
+			goto err_disable_clocks;
+	}
 
 	if (priv->is_zx279132) {
 		u32 lane_off = zx279132_uni_lane_off(priv);

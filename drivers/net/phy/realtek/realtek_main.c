@@ -2101,9 +2101,66 @@ static int rtl822x_config_init(struct phy_device *phydev)
 	return rtl822x_set_serdes_option_mode(phydev, true);
 }
 
+static int rtl822xb_zx279132_arm_serdes(struct phy_device *phydev)
+{
+	int dly, val, ret, hold_ret;
+
+	dly = phy_read_mmd(phydev, MDIO_MMD_VEND1, 0x75b5);
+	if (dly < 0)
+		return dly;
+	if ((dly & 0x000f) == 0x0008)
+		return 0;
+
+	ret = phy_modify_mmd(phydev, MDIO_MMD_VEND1, 0x75f3, BIT(0), 0);
+	if (ret < 0)
+		return ret;
+	ret = phy_modify_mmd(phydev, MDIO_MMD_VEND1, RTL822X_VND1_SERDES_OPTION,
+			     RTL822X_VND1_SERDES_OPTION_MODE_MASK,
+			     RTL822X_VND1_SERDES_OPTION_MODE_2500BASEX_SGMII);
+	if (ret < 0)
+		return ret;
+	ret = phy_modify_mmd(phydev, MDIO_MMD_VEND2, 0xa400, 0, BIT(14));
+	if (ret < 0)
+		return ret;
+
+	/* Poll PHY hold status (31.0xa434 BIT(2)) up to 2s; always release hold. */
+	ret = phy_read_mmd_poll_timeout(phydev, MDIO_MMD_VEND2, 0xa434, val,
+					val & BIT(2), 10000, 2000000, false);
+
+	hold_ret = phy_modify_mmd(phydev, MDIO_MMD_VEND2, 0xa400, BIT(14), 0);
+	if (hold_ret < 0)
+		return hold_ret;
+	if (ret < 0 && ret != -ETIMEDOUT)
+		return ret;
+
+	ret = phy_modify_mmd(phydev, MDIO_MMD_AN, MDIO_CTRL1, 0,
+			     MDIO_AN_CTRL1_RESTART);
+	if (ret < 0)
+		return ret;
+
+	return phy_modify_mmd(phydev, MDIO_MMD_VEND1, 0x75b5, 0x000f, BIT(3));
+}
+
 static int rtl822xb_config_init(struct phy_device *phydev)
 {
-	return rtl822x_set_serdes_option_mode(phydev, false);
+	int ret;
+
+	ret = rtl822x_set_serdes_option_mode(phydev, false);
+	if (ret < 0)
+		return ret;
+
+	/*
+	 * On ZTE ZX279132 (G7615 V1) cold boot, RTL8221B's host-side SerDes
+	 * stays silent until 30.0x75b5[3:0] == 8 is latched via a PHY_HOLD
+	 * handshake on 31.0xa400. Skip if already armed by U-Boot.
+	 */
+	if (of_machine_is_compatible("zte,zx279132")) {
+		ret = rtl822xb_zx279132_arm_serdes(phydev);
+		if (ret < 0)
+			return ret;
+	}
+
+	return 0;
 }
 
 static int rtl822x_serdes_write(struct phy_device *phydev, u16 reg, u16 val)

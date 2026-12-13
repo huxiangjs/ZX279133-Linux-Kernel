@@ -1945,8 +1945,8 @@ static int zx279133_eth_probe(struct platform_device *pdev)
 	ndev->netdev_ops = &zx279133_netdev_ops;
 	ndev->ethtool_ops = &zx279133_ethtool_ops;
 	ndev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
-	if (zx279133_tx_hw_csum) {
-		/* IDM checksum generation is IPv4/TCP-only. */
+	if (zx279133_tx_hw_csum && !eth->is_zx279132) {
+		/* IDM checksum generation is IPv4/TCP-only and absent on ZX279132. */
 		ndev->hw_features |= NETIF_F_HW_CSUM;
 		ndev->features |= NETIF_F_HW_CSUM;
 		ndev->vlan_features |= NETIF_F_HW_CSUM;

@@ -2071,6 +2071,33 @@ int zx279133_vlan_runtime_prepare(struct zx279133_eth *eth)
 	u16 vid;
 	int ret;
 
+	/*
+	 * On ZX279132, ERAM SDT0 (blocks 4096..8191) is not zeroed by hardware
+	 * or U-Boot; clear stale VID 1..4095 rows so br-lan PVID/VLAN admission
+	 * does not fail with -EBUSY on stale non-zero ERAM rows.
+	 */
+	if (eth->is_zx279132) {
+		static const u32 zero_row[ZX279133_SMMU0_WORDS] = { 0, 0, 0, 0 };
+		bool paused;
+
+		mutex_lock(&eth->np_ind_lock);
+		paused = zx279133_smmu0_clock_pause(eth);
+		ret = 0;
+		for (vid = 1; vid < 4096; vid++) {
+			ret = __zx279133_smmu0_write(eth,
+						     (vlan_base + vid) << 7,
+						     zero_row,
+						     ZX279133_SMMU0_WORDS,
+						     ZX279133_SMMU0_CMD_WRITE);
+			if (ret)
+				break;
+		}
+		zx279133_smmu0_clock_resume(eth, paused);
+		mutex_unlock(&eth->np_ind_lock);
+		if (ret)
+			return ret;
+	}
+
 	/* SDT0 is a 4096-entry, 128-bit VLAN action table. Apply the board-proven
 	 * port policy to VID 0 and, on DSA-switched boards, to VIDs 59..62.
 	 */

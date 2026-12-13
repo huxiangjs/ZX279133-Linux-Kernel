@@ -490,8 +490,8 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
 			(ndev == eth->ndev ||
 			 ndev == rcu_access_pointer(eth->miniolt_ndev));
 
-		hw_csum = !is_pon_tx && !zx201_sw_csum && zx279133_tx_hw_csum &&
-			skb->len >= ETH_ZLEN &&
+		hw_csum = !eth->is_zx279132 && !is_pon_tx && !zx201_sw_csum &&
+			zx279133_tx_hw_csum && skb->len >= ETH_ZLEN &&
 			zx279133_tx_csum_supported(skb);
 		if (!hw_csum) {
 			if (skb_checksum_help(skb))
