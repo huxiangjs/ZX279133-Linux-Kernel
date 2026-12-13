@@ -2684,6 +2684,13 @@ static void zx279133_idm_tx_configure(struct zx279133_eth *eth)
 	 * unlatched and causes IDM to fetch garbage DMA addresses on RX.
 	 */
 	value = eth->idm_cfg_saved[0];
+	/*
+	 * Bootloaders that cleanly quiesce IDM DMA before Linux handoff
+	 * write 0 to IDM+0x0000, clearing the hardware-default low enable
+	 * bits [2:0] (0x7) and stalling IDM TX indefinitely.
+	 */
+	if (eth->is_zx279132)
+		value |= 0x00000007;
 	value |= 0x000f0000;
 	value = (value & 0xf00fffff) | 0x00f00000;
 	value |= 0x00003000;

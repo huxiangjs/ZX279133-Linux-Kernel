@@ -1958,9 +1958,12 @@ static int zx279133_eth_probe(struct platform_device *pdev)
 		set_bit(zx279133_pon_hw_port(eth), &eth->multi_wan_ports);
 	ndev->hw_features |= NETIF_F_HW_VLAN_CTAG_FILTER;
 	ndev->features |= NETIF_F_HW_VLAN_CTAG_FILTER;
-	ndev->hw_features |= NETIF_F_RXCSUM;
-	ndev->features |= NETIF_F_RXCSUM;
-	ndev->vlan_features |= NETIF_F_RXCSUM;
+	if (!eth->is_zx279132) {
+		/* XMAC1 RX_IPC is disabled on ZX279132; do not mark RX CSUM unnecessary. */
+		ndev->hw_features |= NETIF_F_RXCSUM;
+		ndev->features |= NETIF_F_RXCSUM;
+		ndev->vlan_features |= NETIF_F_RXCSUM;
+	}
 	ndev->hw_features |= NETIF_F_RXHASH;
 	ndev->features |= NETIF_F_RXHASH;
 	if (eth->zx201_tagging)

@@ -481,11 +481,49 @@ void zx279133_pps_agclk_put(struct zx279133_eth *eth, u32 acquired)
 }
 EXPORT_SYMBOL_GPL(zx279133_pps_agclk_put);
 
+#define ZX279132_PPU_PROLOG_SUB_PC	7936U
+#define ZX279132_PPU_PROLOG_STUB_PC	7952U
+
+static const u16 zx279132_ppu_entry_pcs[] = {
+	0, 4, 5, 10, 546, 556, 561, 1802, 2056, 3270,
+	3878, 3980, 4713, 4948, 5174, 6828, 6848, 7296, 7636, 7876,
+};
+
+static u16 zx279132_ppu_entry_remap(const struct zx279133_eth *eth, u16 pc)
+{
+	unsigned int i;
+
+	if (!eth->ppu_prolog_active)
+		return pc;
+	for (i = 0; i < ARRAY_SIZE(zx279132_ppu_entry_pcs); i++) {
+		if (zx279132_ppu_entry_pcs[i] == pc)
+			return ZX279132_PPU_PROLOG_STUB_PC + 4U * i;
+	}
+	return pc;
+}
+
 static int __zx279133_spa_indirect_write(struct zx279133_eth *eth, u32 mem_id,
 					 u32 addr, u32 value)
 {
 	u32 gate, status;
 	int ret;
+
+	if (eth->ppu_prolog_active) {
+		if (mem_id < 64 && addr == 0 && (value & BIT(0))) {
+			u16 pc = (value >> 1) & 0x3fffU;
+			u16 tpc = zx279132_ppu_entry_remap(eth, pc);
+
+			if (tpc != pc)
+				value = (value & ~GENMASK(14, 1)) |
+					((u32)tpc << 1);
+		} else if (mem_id == 64 && (value & BIT(23))) {
+			u16 pc = value & 0x3fffU;
+			u16 tpc = zx279132_ppu_entry_remap(eth, pc);
+
+			if (tpc != pc)
+				value = (value & ~GENMASK(13, 0)) | tpc;
+		}
+	}
 
 	gate = zx279133_nppt_gate_get(eth, ZX279133_SPA_AUTO_GATE_BIT);
 
@@ -4021,9 +4059,19 @@ static void zx279133_se_stat_runtime_prepare(struct zx279133_eth *eth)
 static int zx279133_ppu_dup_entry(struct zx279133_eth *eth, u32 index,
 				  u32 value)
 {
-	u32 agclk = zx279133_pps_agclk_get(eth, ZX279133_PPU_REORDER_AGCLK);
+	u32 agclk;
 	u32 status;
 	int ret;
+
+	if (eth->ppu_prolog_active && (value & BIT(23))) {
+		u16 pc = (value >> 6) & 0xffffU;
+		u16 tpc = zx279132_ppu_entry_remap(eth, pc);
+
+		if (tpc != pc)
+			value = (value & ~GENMASK(21, 6)) | ((u32)tpc << 6);
+	}
+
+	agclk = zx279133_pps_agclk_get(eth, ZX279133_PPU_REORDER_AGCLK);
 
 	ret = readl_poll_timeout_atomic(eth->pps_base +
 					ZX279133_PPU_BLOCK_RDY,
@@ -8145,6 +8193,80 @@ static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
 	return 0;
 }
 
+/*
+ * ZX279132 PPU hardware does not auto-zero microthread SPRs on cold boot or
+ * between packets (factory mcode_mtk.bin runs an 8-instruction clr.hi pair-
+ * clear prologue at every entry point). Install a shared clr.hi r3..r31
+ * subroutine (zeroing r2..r31 in pairs) at PC 7936..7951 plus 4-word call+br
+ * stubs at PC 7952..8031 (< 8192) for all mcode_intel.bin and ZWRT entry PCs.
+ */
+static int zx279132_ppu_prolog_prepare(struct zx279133_eth *eth,
+				       const struct firmware *fw)
+{
+	static const u64 sub[16] = {
+		0x0010c0000001001fULL, /* 7936: clr.hi r3  (r2,  r3)  */
+		0x001140000001001fULL, /* 7937: clr.hi r5  (r4,  r5)  */
+		0x0011c0000001001fULL, /* 7938: clr.hi r7  (r6,  r7)  */
+		0x001240000001001fULL, /* 7939: clr.hi r9  (r8,  r9)  */
+		0x0012c0000001001fULL, /* 7940: clr.hi r11 (r10, r11) */
+		0x001340000001001fULL, /* 7941: clr.hi r13 (r12, r13) */
+		0x0013c0000001001fULL, /* 7942: clr.hi r15 (r14, r15) */
+		0x001440000001001fULL, /* 7943: clr.hi r17 (r16, r17) */
+		0x0014c0000001001fULL, /* 7944: clr.hi r19 (r18, r19) */
+		0x001540000001001fULL, /* 7945: clr.hi r21 (r20, r21) */
+		0x0015c0000001001fULL, /* 7946: clr.hi r23 (r22, r23) */
+		0x001640000001001fULL, /* 7947: clr.hi r25 (r24, r25) */
+		0x0016c0000001001fULL, /* 7948: clr.hi r27 (r26, r27) */
+		0x001740000001001fULL, /* 7949: clr.hi r29 (r28, r29) */
+		0x0017c0000001001fULL, /* 7950: clr.hi r31 (r30, r31) */
+		0x0508000800000520ULL, /* 7951: jr r1                 */
+	};
+	u32 end_pc = ZX279132_PPU_PROLOG_STUB_PC +
+		     4U * ARRAY_SIZE(zx279132_ppu_entry_pcs);
+	u32 i;
+	int ret;
+
+	if (fw->size != 103456)
+		return -EINVAL;
+	for (i = ZX279132_PPU_PROLOG_SUB_PC; i < end_pc; i++) {
+		if (get_unaligned_be64(fw->data + 16 + i * 8) !=
+		    ZX279133_PPU_IDLE_INSN) {
+			dev_err(eth->dev,
+				"ZX279132 PPU prologue slot PC %u not IDLE\n", i);
+			return -EINVAL;
+		}
+	}
+	for (i = 0; i < ARRAY_SIZE(sub); i += 4) {
+		ret = zx279133_ppu_hash_write(eth,
+					      ZX279132_PPU_PROLOG_SUB_PC + i,
+					      &sub[i]);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < ARRAY_SIZE(zx279132_ppu_entry_pcs); i++) {
+		u32 tpc = ZX279132_PPU_PROLOG_STUB_PC + 4U * i;
+		u16 orig = zx279132_ppu_entry_pcs[i];
+		u64 blk[4] = {
+			0x0110000000000520ULL |
+				((u64)ZX279132_PPU_PROLOG_SUB_PC << 15),
+			0x0108000000000520ULL |
+				((u64)(tpc + 2) << 31) | ((u64)orig << 15),
+			0,
+			0,
+		};
+
+		ret = zx279133_ppu_hash_write(eth, tpc, blk);
+		if (ret)
+			return ret;
+	}
+	eth->ppu_prolog_active = true;
+	dev_info(eth->dev,
+		 "ZX279132 PPU SPR zero-prologue installed at PC %u..%u (%zu entries)\n",
+		 ZX279132_PPU_PROLOG_SUB_PC, end_pc - 1,
+		 ARRAY_SIZE(zx279132_ppu_entry_pcs));
+	return 0;
+}
+
 static int zx279133_ppu_usb_d22_prepare(struct zx279133_eth *eth,
 					const struct firmware *fw)
 {
@@ -8220,6 +8342,7 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
 	int ret;
 
 	WRITE_ONCE(eth->ppu_firmware_crc32, 0);
+	eth->ppu_prolog_active = false;
 	eth->ppu_usb_d22_loaded = false;
 	WRITE_ONCE(eth->vid_key_active, false);
 	WRITE_ONCE(eth->ipv6_vid_key_active, false);
@@ -8381,6 +8504,11 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
 			if (ret)
 				goto out_gate;
 		}
+		if (eth->is_zx279132) {
+			ret = zx279132_ppu_prolog_prepare(eth, fw);
+			if (ret)
+				goto out_gate;
+		}
 	}
 	p = fw->data + 8 * inst_num + 16;
 	end = fw->data + fw->size;
@@ -8481,6 +8609,8 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
 	}
 
 out_gate:
+	if (ret)
+		eth->ppu_prolog_active = false;
 	zx279133_pps_agclk_put(eth, agclk);
 	release_firmware(fw);
 	return ret;
@@ -8499,6 +8629,7 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
 {
 	if (READ_ONCE(eth->ppu_sqm_ext_active))
 		(void)zx279133_ppu_sqm_hooks_set(eth, false);
+	eth->ppu_prolog_active = false;
 	eth->ppu_usb_d22_loaded = false;
 	eth->ppu_mcode_prepared = false;
 	eth->ppu_sqm_ext_loaded = false;

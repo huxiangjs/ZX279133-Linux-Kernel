@@ -1241,6 +1241,7 @@ struct zx279133_eth {
 	bool se_hash_prepared;
 	bool se_age_done;
 	bool ppu_mcode_prepared;
+	bool ppu_prolog_active;
 	bool ppu_usb_d22_loaded;
 	u32 ppu_firmware_crc32;
 	bool vid_key_active;
