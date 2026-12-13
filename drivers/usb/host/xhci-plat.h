@@ -9,14 +9,21 @@
 #define _XHCI_PLAT_H
 
 struct device;
+struct clk;
 struct platform_device;
 struct usb_hcd;
 
 struct xhci_plat_priv {
 	const char *firmware_name;
+	const char *extra_clk_name;
+	struct clk *extra_clk;
 	unsigned long long quirks;
 	bool power_lost;
+	bool zx_active;
+	u8 zx_port;
 	unsigned sideband_at_suspend:1;
+	int (*pre_hcd_init)(struct platform_device *, struct usb_hcd *);
+	void (*post_hcd_remove)(struct platform_device *, struct usb_hcd *);
 	void (*plat_start)(struct usb_hcd *);
 	int (*init_quirk)(struct usb_hcd *);
 	int (*suspend_quirk)(struct usb_hcd *);

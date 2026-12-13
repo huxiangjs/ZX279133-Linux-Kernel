@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/usb/zte,zx279133-xhci.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: ZTE ZX279133 USB xHCI controller
+
+maintainers:
+  - cnjn <1779895255@qq.com>
+
+description:
+  The ZX279133 xHCI controller has separate register, core AXI, and CCI AXI
+  interface clocks. All three clocks must remain enabled while the controller
+  can issue DMA transactions.
+
+allOf:
+  - $ref: usb-xhci.yaml#
+
+properties:
+  compatible:
+    oneOf:
+      - const: zte,zx279133-xhci
+      - items:
+          - const: zte,zx279132-xhci
+          - const: zte,zx279133-xhci
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    items:
+      - description: Core AXI clock
+      - description: Register interface clock
+      - description: CCI AXI interface clock
+
+  clock-names:
+    items:
+      - const: core
+      - const: reg
+      - const: cci
+
+  resets:
+    maxItems: 1
+    description: Shared TOPCRM USB subsystem reset line
+
+  zte,usb-top:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Phandle to the USB subsystem top control syscon (0x15000000)
+
+  zte,usb-phy:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Phandle to this controller's USB PHY syscon (0x15004000 or 0x1500c000)
+
+  zte,usb-cci:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Optional phandle to the ZX279133 CCI-400 S2 snoop control syscon (0x01903000)
+
+  zte,usb-port:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 1]
+    description: USB subsystem port index (0 for 0x15008000, 1 for 0x15010000)
+
+  dma-coherent: true
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - clocks
+  - clock-names
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    usb@15010000 {
+        compatible = "zte,zx279133-xhci";
+        reg = <0x15010000 0x4000>;
+        interrupts = <0 65 4>;
+        clocks = <&topcrm 9>, <&topcrm 7>, <&topcrm 8>;
+        clock-names = "core", "reg", "cci";
+        dma-coherent;
+    };
+
+...
