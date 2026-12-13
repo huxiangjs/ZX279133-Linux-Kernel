@@ -202,14 +202,31 @@ static inline int br_mst_get_state(const struct net_device *dev, u16 msti,
 #endif
 
 #if IS_ENABLED(CONFIG_BRIDGE)
+struct notifier_block;
+#if IS_ENABLED(CONFIG_NET_SWITCHDEV)
+int br_fdb_replay(const struct net_device *br_dev, struct notifier_block *nb);
+#else
+static inline int br_fdb_replay(const struct net_device *br_dev,
+				struct notifier_block *nb)
+{
+	return 0;
+}
+#endif
 struct net_device *br_fdb_find_port(const struct net_device *br_dev,
 				    const unsigned char *addr,
 				    __u16 vid);
 void br_fdb_clear_offload(const struct net_device *dev, u16 vid);
 bool br_port_flag_is_set(const struct net_device *dev, unsigned long flag);
 u8 br_port_get_stp_state(const struct net_device *dev);
+u8 br_port_get_stp_state_rcu(const struct net_device *dev);
 clock_t br_get_ageing_time(const struct net_device *br_dev);
 #else
+struct notifier_block;
+static inline int br_fdb_replay(const struct net_device *br_dev,
+				struct notifier_block *nb)
+{
+	return 0;
+}
 static inline struct net_device *
 br_fdb_find_port(const struct net_device *br_dev,
 		 const unsigned char *addr,
@@ -229,6 +246,11 @@ br_port_flag_is_set(const struct net_device *dev, unsigned long flag)
 }
 
 static inline u8 br_port_get_stp_state(const struct net_device *dev)
+{
+	return BR_STATE_DISABLED;
+}
+
+static inline u8 br_port_get_stp_state_rcu(const struct net_device *dev)
 {
 	return BR_STATE_DISABLED;
 }
