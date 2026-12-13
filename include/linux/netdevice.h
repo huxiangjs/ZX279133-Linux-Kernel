@@ -5804,4 +5804,14 @@ extern struct net_device *blackhole_netdev;
 		atomic_long_add((VAL), &(DEV)->stats.__##FIELD)
 #define DEV_STATS_READ(DEV, FIELD) atomic_long_read(&(DEV)->stats.__##FIELD)
 
+DECLARE_STATIC_KEY_FALSE(zte_wifi_offload_needed_key);
+typedef bool (*zte_wifi_offload_rx_hook_t)(struct sk_buff *skb);
+int zte_wifi_offload_set_rx_hook(zte_wifi_offload_rx_hook_t hook);
+void zte_wifi_offload_clear_rx_hook(zte_wifi_offload_rx_hook_t hook);
+
+DECLARE_STATIC_KEY_FALSE(zte_usb_offload_needed_key);
+typedef bool (*zte_usb_offload_tx_hook_t)(struct sk_buff *skb);
+int zte_usb_offload_set_tx_hook(zte_usb_offload_tx_hook_t hook);
+void zte_usb_offload_clear_tx_hook(zte_usb_offload_tx_hook_t hook);
+
 #endif	/* _LINUX_NETDEVICE_H */

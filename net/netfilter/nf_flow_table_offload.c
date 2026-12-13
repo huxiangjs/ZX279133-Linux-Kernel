@@ -2141,12 +2141,22 @@ int nf_flow_table_offload_setup(struct nf_flowtable *flowtable,
 	 */
 	if (cmd == FLOW_BLOCK_UNBIND)
 		nf_flow_table_gc_cleanup(flowtable, NULL);
-	if (dev->netdev_ops->ndo_setup_tc)
+	if (dev->netdev_ops->ndo_setup_tc) {
 		err = nf_flow_table_offload_cmd(&bo, flowtable, dev, cmd,
 						&extack);
-	else
+		/*
+		 * Allow indirect hardware flowtable offload (e.g. ZTE NPU WiFi
+		 * fastpath) to bind cfg80211/mac80211/mt76 netdevs whose
+		 * ndo_setup_tc returns -EOPNOTSUPP when no WED/TC driver is
+		 * attached.
+		 */
+		if (err == -EOPNOTSUPP)
+			err = nf_flow_table_indr_offload_cmd(&bo, flowtable,
+							     dev, cmd, &extack);
+	} else {
 		err = nf_flow_table_indr_offload_cmd(&bo, flowtable, dev, cmd,
 						     &extack);
+	}
 	if (err < 0)
 		return err;
 

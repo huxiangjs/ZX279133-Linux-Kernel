@@ -4859,6 +4859,39 @@ struct netdev_queue *netdev_core_pick_tx(struct net_device *dev,
 	return netdev_get_tx_queue(dev, queue_index);
 }
 
+DEFINE_STATIC_KEY_FALSE(zte_usb_offload_needed_key);
+EXPORT_SYMBOL_GPL(zte_usb_offload_needed_key);
+
+static zte_usb_offload_tx_hook_t __rcu zte_usb_offload_tx_hook __read_mostly;
+static DEFINE_MUTEX(zte_usb_offload_hook_lock);
+
+int zte_usb_offload_set_tx_hook(zte_usb_offload_tx_hook_t hook)
+{
+	int ret = 0;
+
+	if (!hook)
+		return -EINVAL;
+	mutex_lock(&zte_usb_offload_hook_lock);
+	if (rcu_access_pointer(zte_usb_offload_tx_hook) &&
+	    rcu_access_pointer(zte_usb_offload_tx_hook) != hook)
+		ret = -EBUSY;
+	else
+		rcu_assign_pointer(zte_usb_offload_tx_hook, hook);
+	mutex_unlock(&zte_usb_offload_hook_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(zte_usb_offload_set_tx_hook);
+
+void zte_usb_offload_clear_tx_hook(zte_usb_offload_tx_hook_t hook)
+{
+	mutex_lock(&zte_usb_offload_hook_lock);
+	if (rcu_access_pointer(zte_usb_offload_tx_hook) == hook)
+		RCU_INIT_POINTER(zte_usb_offload_tx_hook, NULL);
+	mutex_unlock(&zte_usb_offload_hook_lock);
+	synchronize_rcu();
+}
+EXPORT_SYMBOL_GPL(zte_usb_offload_clear_tx_hook);
+
 /**
  * __dev_queue_xmit() - transmit a buffer
  * @skb:	buffer to transmit
@@ -4934,6 +4967,17 @@ int __dev_queue_xmit(struct sk_buff *skb, struct net_device *sb_dev)
 			txq = netdev_tx_queue_mapping(dev, skb);
 	}
 #endif
+	if (static_branch_unlikely(&zte_usb_offload_needed_key) &&
+	    !skb->zte_usb_shaped) {
+		zte_usb_offload_tx_hook_t usb_hook =
+			rcu_dereference_bh(zte_usb_offload_tx_hook);
+
+		if (usb_hook && usb_hook(skb)) {
+			rc = NET_XMIT_SUCCESS;
+			goto out;
+		}
+	}
+
 	/* If device/qdisc don't need skb->dst, release it right now while
 	 * its hot in this cpu cache.
 	 */
@@ -6100,6 +6144,39 @@ static inline int nf_ingress(struct sk_buff *skb, struct packet_type **pt_prev,
 	return 0;
 }
 
+DEFINE_STATIC_KEY_FALSE(zte_wifi_offload_needed_key);
+EXPORT_SYMBOL_GPL(zte_wifi_offload_needed_key);
+
+static zte_wifi_offload_rx_hook_t __rcu zte_wifi_offload_rx_hook __read_mostly;
+static DEFINE_MUTEX(zte_wifi_offload_hook_lock);
+
+int zte_wifi_offload_set_rx_hook(zte_wifi_offload_rx_hook_t hook)
+{
+	int ret = 0;
+
+	if (!hook)
+		return -EINVAL;
+	mutex_lock(&zte_wifi_offload_hook_lock);
+	if (rcu_access_pointer(zte_wifi_offload_rx_hook) &&
+	    rcu_access_pointer(zte_wifi_offload_rx_hook) != hook)
+		ret = -EBUSY;
+	else
+		rcu_assign_pointer(zte_wifi_offload_rx_hook, hook);
+	mutex_unlock(&zte_wifi_offload_hook_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(zte_wifi_offload_set_rx_hook);
+
+void zte_wifi_offload_clear_rx_hook(zte_wifi_offload_rx_hook_t hook)
+{
+	mutex_lock(&zte_wifi_offload_hook_lock);
+	if (rcu_access_pointer(zte_wifi_offload_rx_hook) == hook)
+		RCU_INIT_POINTER(zte_wifi_offload_rx_hook, NULL);
+	mutex_unlock(&zte_wifi_offload_hook_lock);
+	synchronize_rcu();
+}
+EXPORT_SYMBOL_GPL(zte_wifi_offload_clear_rx_hook);
+
 static int __netif_receive_skb_core(struct sk_buff **pskb, bool pfmemalloc,
 				    struct packet_type **ppt_prev)
 {
@@ -6132,6 +6209,17 @@ static int __netif_receive_skb_core(struct sk_buff **pskb, bool pfmemalloc,
 		skb_reset_transport_header(skb);
 #endif
 	skb_reset_mac_len(skb);
+
+	if (static_branch_unlikely(&zte_wifi_offload_needed_key) &&
+	    !skb->zte_wifi_punted) {
+		zte_wifi_offload_rx_hook_t wifi_hook =
+			rcu_dereference(zte_wifi_offload_rx_hook);
+
+		if (wifi_hook && wifi_hook(skb)) {
+			ret = NET_RX_SUCCESS;
+			goto out;
+		}
+	}
 
 	pt_prev = NULL;
 
