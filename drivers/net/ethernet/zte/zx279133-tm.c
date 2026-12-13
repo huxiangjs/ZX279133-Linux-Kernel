@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/mutex.h>
 
 #include "zx279133.h"
 
@@ -220,7 +222,14 @@ static void zx279133_bmu_prepare(struct zx279133_eth *eth)
 	writel(ZX279133_GREG_BUFFER_USABLE_VALUE,
 	       eth->base + ZX279133_BMU_USABLE_SIZE);
 	writel(1, eth->base + ZX279133_BMU_ENABLE);
-	writel(0x01058080, eth->base + ZX279133_BMU_BPPI_THRESH);
+	/*
+	 * ZX279132 BMU_BPPI_THRESH (0x3c004) has 8-bit [7:0]/[15:8] fields
+	 * (vs 9-bit on ZX279133); vendor tm_bmu_init keeps 0x0104c040 and
+	 * never writes 0x01058080 (which collapses low==high==0x80 and sets
+	 * reserved BIT(16)).
+	 */
+	if (!eth->is_zx279132)
+		writel(0x01058080, eth->base + ZX279133_BMU_BPPI_THRESH);
 	eth->bmu_prepared = true;
 }
 
@@ -250,45 +259,57 @@ static const u32 zx279133_qmg_offsets[] = {
 
 static int zx279133_qmg_prepare(struct zx279133_eth *eth)
 {
+	u32 ram_mask = eth->is_zx279132 ?
+		       ZX279132_QMG_RAM_MASK : ZX279133_QMG_RAM_MASK;
+	u32 woe_red_wm = eth->is_zx279132 ? 0x4e00 : 0x5e00;
+	u32 wm_hi = eth->is_zx279132 ? 0x4800 : 0x2bb8;
+	u32 wm_lo = eth->is_zx279132 ? 0x4e00 : 0x2fa0;
+	u32 desc_out = eth->is_zx279132 ? 0x3000 : 0x4e00;
+	u32 desc_in_lo = eth->is_zx279132 ? 0x5000 : 0x3000;
 	u32 value;
 	unsigned int i;
 	int ret;
 
-	for (i = 0; i < ARRAY_SIZE(zx279133_qmg_offsets); i++)
+	for (i = 0; i < ARRAY_SIZE(zx279133_qmg_offsets); i++) {
+		if (eth->is_zx279132 &&
+		    zx279133_qmg_offsets[i] == ZX279133_QMG_WOE_OUT) {
+			eth->qmg_saved[i] = 0;
+			continue;
+		}
 		eth->qmg_saved[i] = readl(eth->base + zx279133_qmg_offsets[i]);
+	}
 	eth->qmg_prepared = true;
 
 	writel((eth->qmg_saved[0] & ~ZX279133_QMG_HIGH16_MASK) |
-	       FIELD_PREP(ZX279133_QMG_HIGH16_MASK, 0x5e00),
+	       FIELD_PREP(ZX279133_QMG_HIGH16_MASK, woe_red_wm),
 	       eth->base + ZX279133_QMG_WOE_RED_WATERMARK);
-	writel(FIELD_PREP(ZX279133_QMG_HIGH16_MASK, 0x2bb8) |
-	       FIELD_PREP(ZX279133_QMG_LOW16_MASK, 0x2fa0),
+	writel(FIELD_PREP(ZX279133_QMG_HIGH16_MASK, wm_hi) |
+	       FIELD_PREP(ZX279133_QMG_LOW16_MASK, wm_lo),
 	       eth->base + ZX279133_QMG_WATERMARK);
 	writel((eth->qmg_saved[2] &
 		~(ZX279133_QMG_ENABLE_BIT | ZX279133_QMG_LOW16_MASK)) |
 	       ZX279133_QMG_ENABLE_BIT |
-	       FIELD_PREP(ZX279133_QMG_LOW16_MASK, 0x4e00),
+	       FIELD_PREP(ZX279133_QMG_LOW16_MASK, desc_out),
 	       eth->base + ZX279133_QMG_DESC_OUT);
-	writel((eth->qmg_saved[3] &
-		~(ZX279133_QMG_ENABLE_BIT | ZX279133_QMG_LOW16_MASK)) |
-	       ZX279133_QMG_ENABLE_BIT |
-	       FIELD_PREP(ZX279133_QMG_LOW16_MASK, 0x0fa0),
-	       eth->base + ZX279133_QMG_WOE_OUT);
+	if (!eth->is_zx279132)
+		writel((eth->qmg_saved[3] &
+			~(ZX279133_QMG_ENABLE_BIT | ZX279133_QMG_LOW16_MASK)) |
+		       ZX279133_QMG_ENABLE_BIT |
+		       FIELD_PREP(ZX279133_QMG_LOW16_MASK, 0x0fa0),
+		       eth->base + ZX279133_QMG_WOE_OUT);
 	writel(FIELD_PREP(ZX279133_QMG_HIGH16_MASK, 0x4000) |
-	       FIELD_PREP(ZX279133_QMG_LOW16_MASK, 0x3000),
+	       FIELD_PREP(ZX279133_QMG_LOW16_MASK, desc_in_lo),
 	       eth->base + ZX279133_QMG_DESC_IN);
 	writel(FIELD_PREP(ZX279133_QMG_VR_TOTAL_MASK, 70) |
 	       FIELD_PREP(ZX279133_QMG_VR_UP_MASK, 20) |
 	       FIELD_PREP(ZX279133_QMG_VR_DOWN_MASK, 50),
 	       eth->base + ZX279133_QMG_VR_GAP);
-	writel((eth->qmg_saved[6] & ~ZX279133_QMG_RAM_MASK) |
-	       ZX279133_QMG_RAM_MASK,
+	writel((eth->qmg_saved[6] & ~ram_mask) | ram_mask,
 	       eth->base + ZX279133_QMG_RAM_REQ);
 
 	ret = readl_poll_timeout_atomic(eth->base + ZX279133_QMG_RAM_DONE,
 					value,
-					(value & ZX279133_QMG_RAM_MASK) ==
-					ZX279133_QMG_RAM_MASK,
+					(value & ram_mask) == ram_mask,
 					1, 1000);
 	if (ret)
 		dev_err(eth->dev, "QMG RAM initialization timed out: %#x\n",
@@ -304,22 +325,28 @@ static void zx279133_qmg_restore(struct zx279133_eth *eth)
 	if (!eth->qmg_prepared)
 		return;
 
-	for (i = 0; i < ARRAY_SIZE(zx279133_qmg_offsets); i++)
+	for (i = 0; i < ARRAY_SIZE(zx279133_qmg_offsets); i++) {
+		if (eth->is_zx279132 &&
+		    zx279133_qmg_offsets[i] == ZX279133_QMG_WOE_OUT)
+			continue;
 		writel(eth->qmg_saved[i], eth->base + zx279133_qmg_offsets[i]);
+	}
 	eth->qmg_prepared = false;
 }
 
 static void zx279133_sopc_prepare(struct zx279133_eth *eth)
 {
 	eth->sopc_saved[0] = readl(eth->base + ZX279133_SOPC_CRC_PADDING);
-	eth->sopc_saved[1] = readl(eth->base + ZX279133_SOPC_FIFO_THRESHOLD);
+	if (!eth->is_zx279132)
+		eth->sopc_saved[1] = readl(eth->base + ZX279133_SOPC_FIFO_THRESHOLD);
 
 	writel(eth->sopc_saved[0] & ~ZX279133_SOPC_CRC_PADDING_MASK,
 	       eth->base + ZX279133_SOPC_CRC_PADDING);
-	writel((eth->sopc_saved[1] & ~ZX279133_SOPC_FIFO_THRESHOLD_MASK) |
-	       (ZX279133_SOPC_FIFO_THRESHOLD_VALUE &
-		ZX279133_SOPC_FIFO_THRESHOLD_MASK),
-	       eth->base + ZX279133_SOPC_FIFO_THRESHOLD);
+	if (!eth->is_zx279132)
+		writel((eth->sopc_saved[1] & ~ZX279133_SOPC_FIFO_THRESHOLD_MASK) |
+		       (ZX279133_SOPC_FIFO_THRESHOLD_VALUE &
+			ZX279133_SOPC_FIFO_THRESHOLD_MASK),
+		       eth->base + ZX279133_SOPC_FIFO_THRESHOLD);
 	eth->sopc_prepared = true;
 }
 
@@ -329,7 +356,8 @@ static void zx279133_sopc_restore(struct zx279133_eth *eth)
 		return;
 
 	writel(eth->sopc_saved[0], eth->base + ZX279133_SOPC_CRC_PADDING);
-	writel(eth->sopc_saved[1], eth->base + ZX279133_SOPC_FIFO_THRESHOLD);
+	if (!eth->is_zx279132)
+		writel(eth->sopc_saved[1], eth->base + ZX279133_SOPC_FIFO_THRESHOLD);
 	eth->sopc_prepared = false;
 }
 
@@ -484,6 +512,14 @@ static void zx279133_red_buffer_prepare(struct zx279133_eth *eth)
 	zx279133_red_ind_write(eth, 4, q, buffer_cfg, 4);
 }
 
+static bool zx279132_red_skip_reg(u32 off)
+{
+	return off == ZX279133_RED_CPU133_CFG ||
+	       off == ZX279133_RED_IDM_IN_SHARE_MAX ||
+	       off == ZX279133_RED_WOE_IN_SHARE_MAX ||
+	       off == ZX279133_RED_WOE_OUT_SHARE_MAX;
+}
+
 static void zx279133_red_prepare(struct zx279133_eth *eth)
 {
 	u32 normal_count = eth->bmu_normal_count ?: ZX279133_BMU_NORMAL_COUNT;
@@ -493,8 +529,53 @@ static void zx279133_red_prepare(struct zx279133_eth *eth)
 			      0x0e00 : 0x1200;
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(zx279133_red_offsets); i++)
+	for (i = 0; i < ARRAY_SIZE(zx279133_red_offsets); i++) {
+		if (eth->is_zx279132 &&
+		    zx279132_red_skip_reg(zx279133_red_offsets[i])) {
+			eth->red_saved[i] = 0;
+			continue;
+		}
 		eth->red_saved[i] = readl(eth->base + zx279133_red_offsets[i]);
+	}
+
+	if (eth->is_zx279132) {
+		/*
+		 * G7615 np.ko red_init (0xa2a60): RED_CFG=0x16 (cfg_enable=2 |
+		 * share_mode | open_out_en), ALL_SHARE_MAX (0x20050)=0x5800,
+		 * CW_IN_SHARE_MAX (0x20068)=0x500 (CPU/IDM + WOE admission),
+		 * and 0x20088 = (0x20 << 16) | 0x400 (np1/cw desc watermarks).
+		 * Skip CPU133-only 0x2024c/0x20260..74/0x20344..7c.
+		 */
+		eth->red_132_saved[0] =
+			readl(eth->base + ZX279132_RED_ALL_SHARE_MAX);
+		eth->red_132_saved[1] =
+			readl(eth->base + ZX279132_RED_CW_IN_SHARE_MAX);
+
+		writel((eth->red_saved[0] & ~ZX279132_RED_CFG_MASK) |
+		       ZX279132_RED_CFG_VALUE,
+		       eth->base + ZX279133_RED_CFG);
+		writel((eth->red_132_saved[0] & ~ZX279133_RED_LOW16_MASK) |
+		       0x5800U, eth->base + ZX279132_RED_ALL_SHARE_MAX);
+		writel((eth->red_saved[1] & ~ZX279133_RED_SHARE14_MASK) |
+		       in_share_max, eth->base + ZX279133_RED_IN_SHARE_MAX);
+		writel((eth->red_132_saved[1] & ~ZX279133_RED_SHARE14_MASK) |
+		       0x500U, eth->base + ZX279132_RED_CW_IN_SHARE_MAX);
+		writel((eth->red_saved[5] & ~ZX279133_RED_SHARE14_MASK) |
+		       up_in_share_max, eth->base + ZX279133_RED_UP_IN_SHARE_MAX);
+		writel((eth->red_saved[6] & ~ZX279133_RED_SHARE14_MASK) | 0x400,
+		       eth->base + ZX279133_RED_DOWN_IN_SHARE_MAX);
+		writel((eth->red_saved[7] & ~ZX279133_RED_LOW16_MASK) | 0x1000,
+		       eth->base + ZX279133_RED_UP_OUT_MAX);
+		writel((eth->red_saved[8] & ~ZX279133_RED_LOW16_MASK) | 0x3000,
+		       eth->base + ZX279133_RED_DOWN_OUT_MAX);
+		writel((eth->red_saved[9] & ~ZX279133_RED_LOW16_MASK) | 0x4000,
+		       eth->base + ZX279133_RED_ALL_OUT_SHARE_MAX);
+		writel(0x60002000, eth->base + ZX279133_RED_DESC_WATERMARK);
+		writel(0x00200400, eth->base + ZX279133_RED_IDM_DESC_WATERMARK);
+		zx279133_red_buffer_prepare(eth);
+		eth->red_prepared = true;
+		return;
+	}
 
 	writel((eth->red_saved[0] & ~ZX279133_RED_CFG_MASK) | 0x7e,
 	       eth->base + ZX279133_RED_CFG);
@@ -532,9 +613,20 @@ static void zx279133_red_restore(struct zx279133_eth *eth)
 	if (!eth->red_prepared)
 		return;
 
-	for (i = 0; i < ARRAY_SIZE(zx279133_red_offsets); i++)
+	for (i = 0; i < ARRAY_SIZE(zx279133_red_offsets); i++) {
+		if (eth->is_zx279132 &&
+		    zx279132_red_skip_reg(zx279133_red_offsets[i]))
+			continue;
 		writel(eth->red_saved[i], eth->base + zx279133_red_offsets[i]);
-	zx279133_red_np1_restore(eth);
+	}
+	if (eth->is_zx279132) {
+		writel(eth->red_132_saved[0],
+		       eth->base + ZX279132_RED_ALL_SHARE_MAX);
+		writel(eth->red_132_saved[1],
+		       eth->base + ZX279132_RED_CW_IN_SHARE_MAX);
+	} else {
+		zx279133_red_np1_restore(eth);
+	}
 	eth->red_prepared = false;
 }
 
@@ -543,23 +635,125 @@ static const u32 zx279133_ssch_offsets[] = {
 	ZX279133_SSCH_SPEND_BYTE,
 	ZX279133_SSCH_FILL_TIME,
 	ZX279133_SSCH_AGING_TIME,
+	ZX279133_SSCH_MODE0,
+	ZX279133_SSCH_MODE1,
+	ZX279133_SSCH_QUEUE_ENABLE0,
+	ZX279133_SSCH_QUEUE_ENABLE1,
 };
 
-static void zx279133_ssch_prepare(struct zx279133_eth *eth)
+/*
+ * OEM np.ko:ssch_ind_write (0x5ae14): command precedes data (poll 0x2c018
+ * BIT(0) -> write 0x2c014 -> poll 0x2c018 BIT(0) -> write 0x2c01c), serialized
+ * under np_ind_lock with 0x00b8 BIT(6) scheduler auto-gate cleared.
+ */
+static int zx279133_ssch_ind_write_locked(struct zx279133_eth *eth, u8 ram,
+					  u8 index, u32 val)
+{
+	u32 cmd, status;
+	int ret;
+
+	ret = readl_poll_timeout_atomic(eth->base + ZX279133_SSCH_IND_DONE,
+					status,
+					status & ZX279133_SSCH_IND_DONE_BIT,
+					1, 1000);
+	if (ret)
+		return ret;
+
+	cmd = (readl(eth->base + ZX279133_SSCH_IND_CMD) &
+	       ~ZX279133_SSCH_IND_CMD_MASK) |
+	      ((u32)(ram & 0xfU) << 22) | (index & 0x7fU);
+	writel(cmd, eth->base + ZX279133_SSCH_IND_CMD);
+
+	ret = readl_poll_timeout_atomic(eth->base + ZX279133_SSCH_IND_DONE,
+					status,
+					status & ZX279133_SSCH_IND_DONE_BIT,
+					1, 1000);
+	if (ret)
+		return ret;
+
+	writel(val, eth->base + ZX279133_SSCH_IND_DATA);
+	return 0;
+}
+
+static_assert(ARRAY_SIZE(zx279133_ssch_offsets) ==
+	      ARRAY_SIZE(((struct zx279133_eth *)0)->ssch_saved));
+
+static int zx279133_ssch_prepare(struct zx279133_eth *eth)
 {
 	unsigned int i;
+	u32 gate;
+	int ret = 0;
 
 	for (i = 0; i < ARRAY_SIZE(zx279133_ssch_offsets); i++)
 		eth->ssch_saved[i] = readl(eth->base + zx279133_ssch_offsets[i]);
+	eth->ssch_prepared = true;
 
-	writel((eth->ssch_saved[0] & ~ZX279133_SSCH_CFG_MASK) | 0x3003,
+	/*
+	 * SoC-level cold-start initialization across all boards (SR1010,
+	 * SR1010 Max, and PON ONUs) without relying on U-Boot residuals:
+	 *  - Quiesce global shaper BIT(0)=0 and clear all per-port/per-queue
+	 *    shapers (0x2c000 BIT(11:2)=0, 0x2c060=0, 0x2c064=0) while loading
+	 *    indirect RAMs, with SP mode cleared (MODE0=0, MODE1=0 = pure DWRR).
+	 *  - Program MTU-safe uniform 0x1000 (4096 B >= 1536 B) DWRR quantum
+	 *    across all physical UNI/WAN queues Q0..Q63 (ports 0..7), while
+	 *    preserving OEM 0x100 on Port 8 (Q64..71 = RED 384..391 CPU RX).
+	 */
+	writel((eth->ssch_saved[0] & ~ZX279133_SSCH_FLAT_CFG_MASK) | 0x3002U,
 	       eth->base + ZX279133_SSCH_CFG);
-	writel((eth->ssch_saved[1] & ~ZX279133_SSCH_SPEND_BYTE_MASK) | 0x814,
+	writel(0, eth->base + ZX279133_SSCH_MODE0);
+	writel(0, eth->base + ZX279133_SSCH_MODE1);
+	writel(0, eth->base + ZX279133_SSCH_QUEUE_ENABLE0);
+	writel(0, eth->base + ZX279133_SSCH_QUEUE_ENABLE1);
+
+	mutex_lock(&eth->np_ind_lock);
+	gate = readl(eth->base + ZX279133_SCH_AUTO_GATE_REG);
+	if (gate & ZX279133_SCH_AUTO_GATE_BIT)
+		writel(gate & ~ZX279133_SCH_AUTO_GATE_BIT,
+		       eth->base + ZX279133_SCH_AUTO_GATE_REG);
+
+	for (i = 0; i < ZX279133_SSCH_QUEUE_COUNT; i++) {
+		u32 ssch_q_weight = (i < 64U) ? 0x1000U : 0x100U;
+
+		ret = zx279133_ssch_ind_write_locked(eth, 0, i, ssch_q_weight);
+		if (ret)
+			goto out_gate;
+		ret = zx279133_ssch_ind_write_locked(eth, 3, i, 0x1fffffffU);
+		if (ret)
+			goto out_gate;
+		ret = zx279133_ssch_ind_write_locked(eth, 4, i, 0x1fffffU);
+		if (ret)
+			goto out_gate;
+	}
+	for (i = 0; i < ZX279133_SSCH_PORT_COUNT; i++) {
+		ret = zx279133_ssch_ind_write_locked(eth, 1, i, 0x1fffffffU);
+		if (ret)
+			goto out_gate;
+		ret = zx279133_ssch_ind_write_locked(eth, 2, i, 0x1fffffU);
+		if (ret)
+			goto out_gate;
+	}
+
+out_gate:
+	if (gate & ZX279133_SCH_AUTO_GATE_BIT) {
+		u32 cur = readl(eth->base + ZX279133_SCH_AUTO_GATE_REG);
+
+		writel(cur | ZX279133_SCH_AUTO_GATE_BIT,
+		       eth->base + ZX279133_SCH_AUTO_GATE_REG);
+	}
+	mutex_unlock(&eth->np_ind_lock);
+	if (ret)
+		return dev_err_probe(eth->dev, ret,
+				     "SSCH indirect RAM init timed out\n");
+
+	writel((eth->ssch_saved[1] & ~ZX279133_SSCH_SPEND_BYTE_MASK) | 0x814U,
 	       eth->base + ZX279133_SSCH_SPEND_BYTE);
-	writel((eth->ssch_saved[2] & ~ZX279133_SSCH_FILL_TIME_MASK) | 0x400,
+	writel((eth->ssch_saved[2] & ~ZX279133_SSCH_FILL_TIME_MASK) | 0x400U,
 	       eth->base + ZX279133_SSCH_FILL_TIME);
 	writel(250000000, eth->base + ZX279133_SSCH_AGING_TIME);
-	eth->ssch_prepared = true;
+	writel((eth->ssch_saved[0] & ~ZX279133_SSCH_FLAT_CFG_MASK) |
+	       (zx279133_qos_enabled() ? 0x3003U : 0x3002U),
+	       eth->base + ZX279133_SSCH_CFG);
+	return 0;
 }
 
 static void zx279133_ssch_restore(struct zx279133_eth *eth)
@@ -602,6 +796,10 @@ static_assert(ARRAY_SIZE(zx279133_wsch_offsets) ==
 static void zx279133_wsch_prepare(struct zx279133_eth *eth)
 {
 	unsigned int i, q;
+
+	/* WSCH (0x2c400..0x2c4a4) is a ZX279133-only scheduler block. */
+	if (eth->is_zx279132)
+		return;
 
 	for (i = 0; i < ARRAY_SIZE(zx279133_wsch_offsets); i++)
 		eth->wsch_saved[i] = readl(eth->base + zx279133_wsch_offsets[i]);
@@ -660,34 +858,183 @@ static void zx279133_woe_sch_restore(struct zx279133_eth *eth)
 	eth->woe_sch_prepared = false;
 }
 
-static void zx279133_usch_prepare(struct zx279133_eth *eth)
-{
-	eth->usch_saved[0] = readl(eth->base + ZX279133_USCH_CFG);
-	eth->usch_saved[1] = readl(eth->base + ZX279133_USCH_AGING_TIME);
-	eth->usch_saved[2] = readl(eth->base + ZX279133_USCH_SPEND_BYTE);
+static const u32 zx279133_usch_offsets[] = {
+	ZX279133_USCH_CFG,
+	ZX279133_USCH_AGING_TIME,
+	ZX279133_USCH_SPEND_BYTE,
+	ZX279133_USCH_FILL_TIME,
+	ZX279133_USCH_PON_SHARP_FILL,
+	ZX279133_USCH_PON_SHARP_MAX,
+	ZX279133_USCH_SW_AGE_CFG,
+};
 
-	if (eth->multi_port_mode) {
-		writel((eth->usch_saved[0] & ~ZX279133_USCH_CFG_MASK) |
-		       ZX279133_USCH_SG351_CFG_MASK,
-		       eth->base + ZX279133_USCH_CFG);
-		writel((eth->usch_saved[2] & ~ZX279133_USCH_SPEND_BYTE_MASK) | 20,
-		       eth->base + ZX279133_USCH_SPEND_BYTE);
-	} else {
-		writel(eth->usch_saved[0] | ZX279133_USCH_CFG_MASK,
-		       eth->base + ZX279133_USCH_CFG);
-	}
-	writel(250000000, eth->base + ZX279133_USCH_AGING_TIME);
+/*
+ * OEM np.ko:usch_ind_write (0x5ec6c) + usch_set_indirect_rw_cmd (0x5e920):
+ * command precedes data (poll 0x28018 BIT(0) -> write 0x28014 -> poll 0x28018
+ * BIT(0) -> write 0x2801c), serialized under np_ind_lock with 0x00b8 BIT(6)
+ * scheduler auto-gate cleared across the transaction.
+ */
+static int zx279133_usch_ind_write_locked(struct zx279133_eth *eth, u8 ram,
+					  u16 index, u32 val)
+{
+	u32 cmd, status;
+	int ret;
+
+	ret = readl_poll_timeout_atomic(eth->base + ZX279133_USCH_IND_DONE,
+					status,
+					status & ZX279133_USCH_IND_DONE_BIT,
+					1, 1000);
+	if (ret)
+		return ret;
+
+	cmd = (readl(eth->base + ZX279133_USCH_IND_CMD) &
+	       ~ZX279133_USCH_IND_CMD_MASK) |
+	      ((u32)(ram & 0xfU) << 22) | (index & 0x1ffU);
+	writel(cmd, eth->base + ZX279133_USCH_IND_CMD);
+
+	ret = readl_poll_timeout_atomic(eth->base + ZX279133_USCH_IND_DONE,
+					status,
+					status & ZX279133_USCH_IND_DONE_BIT,
+					1, 1000);
+	if (ret)
+		return ret;
+
+	writel(val, eth->base + ZX279133_USCH_IND_DATA);
+	return 0;
+}
+
+static_assert(ARRAY_SIZE(zx279133_usch_offsets) ==
+	      ARRAY_SIZE(((struct zx279133_eth *)0)->usch_saved));
+
+static int zx279133_usch_prepare(struct zx279133_eth *eth)
+{
+	unsigned int i, tcont, q;
+	u32 gate;
+	int ret = 0;
+
+	for (i = 0; i < ARRAY_SIZE(zx279133_usch_offsets); i++)
+		eth->usch_saved[i] = readl(eth->base + zx279133_usch_offsets[i]);
+	for (tcont = 0; tcont < ZX279133_USCH_TCONT_COUNT; tcont++)
+		eth->usch_mount_saved[tcont] =
+			readl(eth->base + ZX279133_USCH_QUESCH_MOUNT(tcont));
 	eth->usch_prepared = true;
+
+	/*
+	 * SoC-level cold-start initialization across all boards (SR1010,
+	 * SR1010 Max, and PON ONUs) without relying on U-Boot residuals:
+	 *  1. Quiesce USCH_CFG (0x28000) and clear USCH_SW_AGE_CFG (0x28008).
+	 *  2. Mount all 8 queues Q0..Q7 onto stage-2 secsch 0 (0x000000ff) at
+	 *     0x28340 + 4*tcont for all 40 T-CONTs per OEM switch.ko:sw_qos_init
+	 *     (0xb0e0..0xb1a4) + np.ko:usch_set_quesch_mount_tcont_que (0x5f4a8).
+	 *  3. Initialize all 10 writable USCH indirect RAMs (RAM 0..3, 5..10)
+	 *     and enable DWRR + secsch DWRR + non-drop aging (USCH_CFG = 0x4e,
+	 *     all four pon/quesch/tcont/pq shaper bits [7,5,4,0] = 0).
+	 */
+	writel(eth->usch_saved[0] &
+	       ~(ZX279133_USCH_PON_SHARP_EN | ZX279133_USCH_CFG_MASK),
+	       eth->base + ZX279133_USCH_CFG);
+	writel(eth->usch_saved[6] & ~ZX279133_USCH_SW_AGE_MASK,
+	       eth->base + ZX279133_USCH_SW_AGE_CFG);
+	for (tcont = 0; tcont < ZX279133_USCH_TCONT_COUNT; tcont++)
+		writel(0x000000ffU,
+		       eth->base + ZX279133_USCH_QUESCH_MOUNT(tcont));
+
+	mutex_lock(&eth->np_ind_lock);
+	gate = readl(eth->base + ZX279133_SCH_AUTO_GATE_REG);
+	if (gate & ZX279133_SCH_AUTO_GATE_BIT)
+		writel(gate & ~ZX279133_SCH_AUTO_GATE_BIT,
+		       eth->base + ZX279133_SCH_AUTO_GATE_REG);
+
+	for (tcont = 0; tcont < ZX279133_USCH_TCONT_COUNT; tcont++) {
+		ret = zx279133_usch_ind_write_locked(eth, 0, tcont, 0x00U);
+		if (ret)
+			goto out_gate;
+		ret = zx279133_usch_ind_write_locked(eth, 5, tcont, 0x1fffffU);
+		if (ret)
+			goto out_gate;
+		ret = zx279133_usch_ind_write_locked(eth, 6, tcont, 0x3fffffU);
+		if (ret)
+			goto out_gate;
+		ret = zx279133_usch_ind_write_locked(eth, 7, tcont, 0x00U);
+		if (ret)
+			goto out_gate;
+
+		for (q = 0; q < 8; q++) {
+			u16 qidx = tcont * 8 + q;
+			u32 usch_q_weight = (tcont >= 1U) ? 0x1000U : 0x100U;
+
+			ret = zx279133_usch_ind_write_locked(eth, 1, qidx,
+							     usch_q_weight);
+			if (ret)
+				goto out_gate;
+			if (tcont < ZX279133_USCH_PQ_SHARP_TCONTS) {
+				ret = zx279133_usch_ind_write_locked(
+					eth, 2, qidx, 0x1fffffU);
+				if (ret)
+					goto out_gate;
+				ret = zx279133_usch_ind_write_locked(
+					eth, 3, qidx, 0x3fffffU);
+				if (ret)
+					goto out_gate;
+			}
+		}
+	}
+
+	for (i = 0; i < ZX279133_USCH_SECSCH_COUNT; i++) {
+		ret = zx279133_usch_ind_write_locked(eth, 8, i, 0x100U);
+		if (ret)
+			goto out_gate;
+		if (i < ZX279133_USCH_QUESCH_SHARP_COUNT) {
+			ret = zx279133_usch_ind_write_locked(eth, 9, i,
+							     0x1fffffU);
+			if (ret)
+				goto out_gate;
+			ret = zx279133_usch_ind_write_locked(eth, 10, i,
+							     0x3fffffU);
+			if (ret)
+				goto out_gate;
+		}
+	}
+
+out_gate:
+	if (gate & ZX279133_SCH_AUTO_GATE_BIT) {
+		u32 cur = readl(eth->base + ZX279133_SCH_AUTO_GATE_REG);
+
+		writel(cur | ZX279133_SCH_AUTO_GATE_BIT,
+		       eth->base + ZX279133_SCH_AUTO_GATE_REG);
+	}
+	mutex_unlock(&eth->np_ind_lock);
+	if (ret)
+		return dev_err_probe(eth->dev, ret,
+				     "USCH indirect RAM init timed out\n");
+
+	writel((eth->usch_saved[2] & ~ZX279133_USCH_SPEND_BYTE_MASK) | 20U,
+	       eth->base + ZX279133_USCH_SPEND_BYTE);
+	writel((eth->usch_saved[3] & ~ZX279133_USCH_FILL_TIME_MASK) | 0x400U,
+	       eth->base + ZX279133_USCH_FILL_TIME);
+	writel((eth->usch_saved[4] & ~ZX279133_USCH_SHARP_FILL_MASK) |
+	       0x1fffffU, eth->base + ZX279133_USCH_PON_SHARP_FILL);
+	writel((eth->usch_saved[5] & ~ZX279133_USCH_SHARP_MAX_MASK) |
+	       0x3fffffU, eth->base + ZX279133_USCH_PON_SHARP_MAX);
+	writel(250000000, eth->base + ZX279133_USCH_AGING_TIME);
+	writel((eth->usch_saved[0] &
+		~(ZX279133_USCH_PON_SHARP_EN | ZX279133_USCH_CFG_MASK)) |
+	       ZX279133_USCH_FLAT_CFG_MASK, eth->base + ZX279133_USCH_CFG);
+	return 0;
 }
 
 static void zx279133_usch_restore(struct zx279133_eth *eth)
 {
+	unsigned int i;
+
 	if (!eth->usch_prepared)
 		return;
 
-	writel(eth->usch_saved[0], eth->base + ZX279133_USCH_CFG);
-	writel(eth->usch_saved[1], eth->base + ZX279133_USCH_AGING_TIME);
-	writel(eth->usch_saved[2], eth->base + ZX279133_USCH_SPEND_BYTE);
+	for (i = 0; i < ZX279133_USCH_TCONT_COUNT; i++)
+		writel(eth->usch_mount_saved[i],
+		       eth->base + ZX279133_USCH_QUESCH_MOUNT(i));
+	for (i = 0; i < ARRAY_SIZE(zx279133_usch_offsets); i++)
+		writel(eth->usch_saved[i], eth->base + zx279133_usch_offsets[i]);
 	eth->usch_prepared = false;
 }
 
@@ -709,7 +1056,7 @@ static const u32 zx279133_uopc_offsets[] = {
 	ZX279133_UOPC_GAP_MODE,
 };
 
-static int zx279133_uopc_command(struct zx279133_eth *eth, bool set_mode)
+static int zx279133_uopc_set_tcont_mode(struct zx279133_eth *eth)
 {
 	u32 value;
 	int ret;
@@ -723,8 +1070,26 @@ static int zx279133_uopc_command(struct zx279133_eth *eth, bool set_mode)
 				     "UOPC tcont command remained busy: %#x\n",
 				     value);
 
-	if (set_mode)
-		value &= ~ZX279133_UOPC_TCONT_MODE_MASK;
+	/* OEM np.ko:uopc_set_tcont_mode(0) clears mode bits without pulsing BIT(3) */
+	writel(value & ~ZX279133_UOPC_TCONT_MODE_MASK,
+	       eth->base + ZX279133_UOPC_TCONT_CMD);
+	return 0;
+}
+
+static int zx279133_uopc_command(struct zx279133_eth *eth)
+{
+	u32 value;
+	int ret;
+
+	ret = readl_poll_timeout_atomic(eth->base + ZX279133_UOPC_TCONT_CMD,
+					value,
+					!(value & ZX279133_UOPC_TCONT_CMD_BIT),
+					1, 1000);
+	if (ret)
+		return dev_err_probe(eth->dev, ret,
+				     "UOPC tcont command remained busy: %#x\n",
+				     value);
+
 	writel(value | ZX279133_UOPC_TCONT_CMD_BIT,
 	       eth->base + ZX279133_UOPC_TCONT_CMD);
 
@@ -740,78 +1105,124 @@ static int zx279133_uopc_command(struct zx279133_eth *eth, bool set_mode)
 	return 0;
 }
 
+/*
+ * Apply exact F7005MV3 np.ko:tm_uopc_initial (0xdb06c..0xdb4b4) 160-cell SRAM
+ * allocation:
+ *  - EPON / 10G-EPON WAN (modes 0/1/4): 8 FIFOs x 20 cells = 160,
+ *    FIFO_SELECT0 = 0x0000a954.
+ *  - GPON / XG-PON / XGS-PON WAN (modes 6/7/8) or Ethernet UNI WAN:
+ *    17 FIFOs (8 + 8*10 + 8*9 = 160), FIFO_SELECT0 = 0xaaa95554.
+ *  - PRE_AFULL_GAP0/1 (0x30254/258): OEM checks g_pon_work_mode & 0x500
+ *    (10G US: 10G-EPON Sym mode 4 & XGS-PON mode 8) -> 0x00100010; all other
+ *    modes (including 10G-EPON Asym mode 1 & 1G-EPON mode 0) -> 0x00110011.
+ *  - UOPC_GAP_MODE (0x30064) is programmed BEFORE the single INIT_TCONT_REQ
+ *    pulse, followed by UOPC_INFO_AFULL_GAP (0x30250) = 10.
+ */
+int zx279133_uopc_apply_wan_mode(struct zx279133_eth *eth, bool pon_wan)
+{
+	u8 pon_mode = READ_ONCE(eth->pon_mode);
+	bool is_epon = pon_wan && eth->has_pon_port &&
+		       (pon_mode == 0 || pon_mode == 1 || pon_mode == 4);
+	bool is_10g_us = pon_wan && eth->has_pon_port &&
+			 (pon_mode == 4 || pon_mode == 8);
+	u32 pre_gap = is_10g_us ? 0x00100010U : 0x00110011U;
+	int ret;
+
+	if (!eth->uopc_prepared)
+		return 0;
+
+	if (eth->usch_prepared) {
+		u32 live_sharp;
+
+		(void)zx279133_native_usch_sync_tcont0(eth, is_epon);
+		mutex_lock(&eth->np_ind_lock);
+		live_sharp = readl(eth->base + ZX279133_USCH_CFG) &
+			     (ZX279133_USCH_TCONT_SHARP_EN |
+			      ZX279133_USCH_PQ_SHARP_EN);
+		if (!zx279133_qos_enabled()) {
+			if (!READ_ONCE(eth->epon_1g_cap_applied))
+				live_sharp &= ~ZX279133_USCH_TCONT_SHARP_EN;
+			if (!READ_ONCE(eth->epon_usch_quiesced))
+				live_sharp &= ~ZX279133_USCH_PQ_SHARP_EN;
+		}
+		if (is_epon && READ_ONCE(eth->epon_usch_quiesced))
+			live_sharp |= ZX279133_USCH_PQ_SHARP_EN;
+		writel((eth->usch_saved[0] &
+			~(ZX279133_USCH_PON_SHARP_EN | ZX279133_USCH_CFG_MASK)) |
+		       ZX279133_USCH_FLAT_CFG_MASK | live_sharp,
+		       eth->base + ZX279133_USCH_CFG);
+		mutex_unlock(&eth->np_ind_lock);
+	}
+
+	ret = zx279133_uopc_set_tcont_mode(eth);
+	if (ret)
+		return ret;
+
+	writel(pon_wan ? (eth->uopc_saved[14] | BIT(0)) :
+			 (eth->uopc_saved[14] & ~BIT(0)),
+	       eth->base + ZX279133_UOPC_GAP_MODE);
+
+	writel(0x06060606U, eth->base + ZX279133_UOPC_BURST_NUM);
+	writel(eth->uopc_saved[3] & ~ZX279133_UOPC_LOW8_MASK,
+	       eth->base + ZX279133_UOPC_FIFO_ENABLE1);
+
+	if (is_epon) {
+		writel(0x08141414U, eth->base + ZX279133_UOPC_FIFO_DEPTH);
+		writel(0x000000ffU, eth->base + ZX279133_UOPC_FIFO_ENABLE0);
+		writel((eth->uopc_saved[4] & 0xffff0000U) | 0x0000a954U,
+		       eth->base + ZX279133_UOPC_FIFO_SELECT0);
+		writel(eth->uopc_saved[5] & ~ZX279133_UOPC_LOW2_MASK,
+		       eth->base + ZX279133_UOPC_FIFO_SELECT1);
+		writel(0x3c281400U, eth->base + ZX279133_UOPC_FIFO_BASE0);
+		writel(0x8c786450U, eth->base + ZX279133_UOPC_FIFO_BASE1);
+		writel(0x00000000U, eth->base + ZX279133_UOPC_FIFO_BASE2);
+		writel(0x00000000U, eth->base + ZX279133_UOPC_FIFO_BASE3);
+		writel(eth->uopc_saved[10] & ~ZX279133_UOPC_LOW8_MASK,
+		       eth->base + ZX279133_UOPC_FIFO_BASE4);
+	} else {
+		writel(0x08090a08U, eth->base + ZX279133_UOPC_FIFO_DEPTH);
+		writel(0x0001ffffU, eth->base + ZX279133_UOPC_FIFO_ENABLE0);
+		writel(0xaaa95554U, eth->base + ZX279133_UOPC_FIFO_SELECT0);
+		writel((eth->uopc_saved[5] & ~ZX279133_UOPC_LOW2_MASK) | 2U,
+		       eth->base + ZX279133_UOPC_FIFO_SELECT1);
+		writel(0x1c120800U, eth->base + ZX279133_UOPC_FIFO_BASE0);
+		writel(0x443a3026U, eth->base + ZX279133_UOPC_FIFO_BASE1);
+		writel(0x6a61584eU, eth->base + ZX279133_UOPC_FIFO_BASE2);
+		writel(0x8e857c73U, eth->base + ZX279133_UOPC_FIFO_BASE3);
+		writel((eth->uopc_saved[10] & ~ZX279133_UOPC_LOW8_MASK) | 0x97U,
+		       eth->base + ZX279133_UOPC_FIFO_BASE4);
+	}
+
+	writel((eth->uopc_saved[12] & ~ZX279133_UOPC_PRE_GAP_MASK) |
+	       pre_gap, eth->base + ZX279133_UOPC_PRE_AFULL_GAP0);
+	writel((eth->uopc_saved[13] & ~ZX279133_UOPC_PRE_GAP_MASK) |
+	       pre_gap, eth->base + ZX279133_UOPC_PRE_AFULL_GAP1);
+
+	ret = zx279133_uopc_command(eth);
+	if (ret)
+		return ret;
+
+	writel((eth->uopc_saved[11] & ~ZX279133_UOPC_INFO_GAP_MASK) | 10U,
+	       eth->base + ZX279133_UOPC_INFO_AFULL_GAP);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(zx279133_uopc_apply_wan_mode);
+
+static_assert(ARRAY_SIZE(zx279133_uopc_offsets) ==
+	      ARRAY_SIZE(((struct zx279133_eth *)0)->uopc_saved));
+
 static int zx279133_uopc_prepare(struct zx279133_eth *eth)
 {
 	unsigned int i;
-	int ret;
 
 	for (i = 0; i < ARRAY_SIZE(zx279133_uopc_offsets); i++)
 		eth->uopc_saved[i] = readl(eth->base + zx279133_uopc_offsets[i]);
 	eth->uopc_prepared = true;
 
-	if (eth->multi_port_mode) {
-		ret = zx279133_uopc_command(eth, true);
-		if (ret)
-			return ret;
-
-		writel(0x06060606U, eth->base + ZX279133_UOPC_BURST_NUM);
-		writel(0x08090a08U, eth->base + ZX279133_UOPC_FIFO_DEPTH);
-		writel(0x0000ffffU, eth->base + ZX279133_UOPC_FIFO_ENABLE0);
-		writel(eth->uopc_saved[3] & ~ZX279133_UOPC_LOW8_MASK,
-		       eth->base + ZX279133_UOPC_FIFO_ENABLE1);
-		writel(0xffffffffU, eth->base + ZX279133_UOPC_FIFO_SELECT0);
-		writel(eth->uopc_saved[5] & ~ZX279133_UOPC_LOW2_MASK,
-		       eth->base + ZX279133_UOPC_FIFO_SELECT1);
-		writel(0x18100800U, eth->base + ZX279133_UOPC_FIFO_BASE0);
-		writel(0x38302820U, eth->base + ZX279133_UOPC_FIFO_BASE1);
-		writel(0x58504840U, eth->base + ZX279133_UOPC_FIFO_BASE2);
-		writel(0x78706860U, eth->base + ZX279133_UOPC_FIFO_BASE3);
-		writel(eth->uopc_saved[10] & ~ZX279133_UOPC_LOW8_MASK,
-		       eth->base + ZX279133_UOPC_FIFO_BASE4);
-		writel((eth->uopc_saved[12] & ~ZX279133_UOPC_PRE_GAP_MASK) |
-		       0x00110011U, eth->base + ZX279133_UOPC_PRE_AFULL_GAP0);
-		writel((eth->uopc_saved[13] & ~ZX279133_UOPC_PRE_GAP_MASK) |
-		       0x00110011U, eth->base + ZX279133_UOPC_PRE_AFULL_GAP1);
-
-		ret = zx279133_uopc_command(eth, false);
-		if (ret)
-			return ret;
-
-		writel((eth->uopc_saved[11] & ~ZX279133_UOPC_INFO_GAP_MASK) | 10U,
-		       eth->base + ZX279133_UOPC_INFO_AFULL_GAP);
-		writel(eth->uopc_saved[14] | BIT(0),
-		       eth->base + ZX279133_UOPC_GAP_MODE);
-		return 0;
-	}
-
-	ret = zx279133_uopc_command(eth, true);
-	if (ret)
-		return ret;
-
-	writel((eth->uopc_saved[0] & ZX279133_UOPC_HIGH8_MASK) | 0x00060606,
-	       eth->base + ZX279133_UOPC_BURST_NUM);
-	writel((eth->uopc_saved[1] & ZX279133_UOPC_HIGH8_MASK) | 0x00090a08,
-	       eth->base + ZX279133_UOPC_FIFO_DEPTH);
-	writel(0x0001ffff, eth->base + ZX279133_UOPC_FIFO_ENABLE0);
-	writel(eth->uopc_saved[3] & ~ZX279133_UOPC_LOW8_MASK,
-	       eth->base + ZX279133_UOPC_FIFO_ENABLE1);
-	writel(0xaaa95554, eth->base + ZX279133_UOPC_FIFO_SELECT0);
-	writel((eth->uopc_saved[5] & ~ZX279133_UOPC_LOW2_MASK) | 2,
-	       eth->base + ZX279133_UOPC_FIFO_SELECT1);
-	writel(0x1c120800, eth->base + ZX279133_UOPC_FIFO_BASE0);
-	writel(0x443a3026, eth->base + ZX279133_UOPC_FIFO_BASE1);
-	writel(0x6a61584e, eth->base + ZX279133_UOPC_FIFO_BASE2);
-	writel(0x8e857c73, eth->base + ZX279133_UOPC_FIFO_BASE3);
-	writel((eth->uopc_saved[10] & ~ZX279133_UOPC_LOW8_MASK) | 0x97,
-	       eth->base + ZX279133_UOPC_FIFO_BASE4);
-	writel((eth->uopc_saved[11] & ~ZX279133_UOPC_INFO_GAP_MASK) | 10,
-	       eth->base + ZX279133_UOPC_INFO_AFULL_GAP);
-	writel((eth->uopc_saved[12] & ~ZX279133_UOPC_PRE_GAP_MASK) |
-	       0x00110011, eth->base + ZX279133_UOPC_PRE_AFULL_GAP0);
-	writel((eth->uopc_saved[13] & ~ZX279133_UOPC_LOW12_MASK) | 17,
-	       eth->base + ZX279133_UOPC_PRE_AFULL_GAP1);
-
-	return zx279133_uopc_command(eth, false);
+	return zx279133_uopc_apply_wan_mode(
+		eth, eth->multi_port_mode &&
+		     zx279133_is_pon_hw_port(eth,
+					     zx279133_multi_active_wan_port(eth)));
 }
 
 static void zx279133_uopc_restore(struct zx279133_eth *eth)
@@ -958,10 +1369,14 @@ int zx279133_tm_prepare(struct zx279133_eth *eth)
 		goto err_qmg_restore;
 	zx279133_sopc_prepare(eth);
 	zx279133_red_prepare(eth);
-	zx279133_ssch_prepare(eth);
+	ret = zx279133_ssch_prepare(eth);
+	if (ret)
+		goto err_ssch_restore;
 	zx279133_wsch_prepare(eth);
 	zx279133_woe_sch_prepare(eth);
-	zx279133_usch_prepare(eth);
+	ret = zx279133_usch_prepare(eth);
+	if (ret)
+		goto err_usch_restore;
 	ret = zx279133_uopc_prepare(eth);
 	if (ret)
 		goto err_uopc_restore;
@@ -979,9 +1394,11 @@ err_se_hash_restore:
 err_se_frontend_restore:
 	zx279133_uopc_restore(eth);
 err_uopc_restore:
+err_usch_restore:
 	zx279133_usch_restore(eth);
 	zx279133_woe_sch_restore(eth);
 	zx279133_wsch_restore(eth);
+err_ssch_restore:
 	zx279133_ssch_restore(eth);
 	zx279133_red_restore(eth);
 	zx279133_sopc_restore(eth);

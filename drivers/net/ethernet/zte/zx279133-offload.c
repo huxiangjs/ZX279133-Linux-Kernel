@@ -85,6 +85,9 @@ MODULE_PARM_DESC(tun_4in6_offload, "Admit IPv4-in-IPv6 (DS-Lite/IPIP6/MAP-E) har
 static bool experimental_4in6_pppoe;
 module_param(experimental_4in6_pppoe, bool, 0644);
 MODULE_PARM_DESC(experimental_4in6_pppoe, "Allow stacked PPPoE + 4in6 hardware offload rules");
+static bool multi_port_queues;
+module_param(multi_port_queues, bool, 0644);
+MODULE_PARM_DESC(multi_port_queues, "Enable multi-queue SQM hashing on multi-port PON boards (disabled pre-32M; flat Q0)");
 
 static bool zx279133_tun_4in6_enabled(struct zte_nppt *np)
 {
@@ -95,6 +98,22 @@ static bool zx279133_tun_4in6_enabled(struct zte_nppt *np)
 		(info.capabilities & ZTE_NPPT_CAP_TUN_4IN6);
 }
 
+static bool zx279133_multi_port_enabled(struct zte_nppt *np)
+{
+	struct zte_nppt_info info;
+
+	zte_nppt_get_info(np, &info);
+	return !!(info.capabilities & ZTE_NPPT_CAP_MULTI_PORT);
+}
+
+static bool zx279133_ipv6_vlan_enabled(struct zte_nppt *np)
+{
+	struct zte_nppt_info info;
+
+	zte_nppt_get_info(np, &info);
+	return READ_ONCE(vlan_offload) &&
+		(info.capabilities & ZTE_NPPT_CAP_IPV6_VID_KEY);
+}
 /* CPU133 board calibration: 344064000 / 62500 * 8 = 44040.192.
  * Round the quantum up so CIR rounding never raises the requested wire rate.
  * Verified with 300/600/1200/1400-byte UDP and a separate CIR454 holdout.
@@ -203,6 +222,8 @@ struct zx279133_flow_spec {
 	u8 tun_4in6;
 	u8 nat_users;
 	bool ipv6;
+	bool multi_port;
+	bool wan_egress_ssch;
 };
 
 struct zx279133_stat_group;
@@ -629,8 +650,8 @@ static void zx279133_fast_reply_key_build(u8 *key,
 		zx279133_fast_key_build_v6(key, &reply, spec->ip_proto);
 	} else {
 		zx279133_fast_key_build(key, &reply.tuple, spec->ip_proto);
-		zx279133_fast_key_vid(key, vid);
 	}
+	zx279133_fast_key_vid(key, vid);
 }
 
 /* The two callbacks describe opposite wire domains, not necessarily the
@@ -691,10 +712,12 @@ static void zx279133_fast_response_build(u8 *fast,
 	if (has_stat)
 		fast[29] |= BIT(4);
 	fast[30] = BIT(5) | BIT(4) | BIT(3);
-	if (ingress == ZX279133_FLOW_PORT_LAN) {
+	if (spec->multi_port ? (spec->egress != ZX279133_FLOW_PORT_WAN ||
+				spec->wan_egress_ssch) :
+			       (ingress == ZX279133_FLOW_PORT_LAN)) {
 		/*
-		 * wan_mode (bit 1) sends upstream frames out the WAN UOPC path,
-		 * where PPPoE / 4in6 headers take parameters from WANID.
+		 * PPU single-bit conditional MOVI (0x4d25 / 0x2525) is Active-Low:
+		 * multi_port BIT(1): 0 = WAN/USCH (SPR[15]=0), 1 = LAN/SSCH; SR1010: 1 = LAN->WAN.
 		 */
 		fast[29] |= BIT(1);
 	}
@@ -732,7 +755,8 @@ static void zx279133_fast_response_build(u8 *fast,
 	 * two LAN ports either side may be translated, when one of them is a
 	 * second WAN.
 	 */
-	if (ingress == ZX279133_FLOW_PORT_LAN ||
+	if ((spec->multi_port ? (spec->egress == ZX279133_FLOW_PORT_WAN) :
+				(ingress == ZX279133_FLOW_PORT_LAN)) ||
 	    xlate->src_port != data->tuple.src_port) {
 		put_unaligned(ntohs(xlate->src_port), (u16 *)fast);
 		fast[30] |= BIT(1);
@@ -1063,7 +1087,9 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 	struct flow_action_entry *act;
 	struct net_device *idev;
 	struct net_device *odev = NULL;
+	bool v6_vlan_ok = zx279133_ipv6_vlan_enabled(offload->np);
 	bool vlan_inner_ipv4 = false;
+	bool vlan_inner_ipv6 = false;
 	bool nat66_rewrite = false;
 	u16 igemport;
 	int i, ret;
@@ -1096,13 +1122,18 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 		    (vlan.mask->vlan_eth_type &&
 		     (vlan.mask->vlan_eth_type != htons(0xffff) ||
 		      (vlan.key->vlan_eth_type != htons(ETH_P_IP) &&
+		       !(v6_vlan_ok && vlan.key->vlan_eth_type == htons(ETH_P_IPV6)) &&
 		       vlan.key->vlan_eth_type != htons(ETH_P_PPP_SES))))) {
 			NL_SET_ERR_MSG_MOD(f->common.extack,
-				"NPPT VLAN offload requires active VID keys, exact nonzero VID, IPv4 and no PCP/DEI match");
+				"NPPT VLAN offload requires active VID keys, exact nonzero VID and no PCP/DEI match");
 			return -EOPNOTSUPP;
 		}
 		vlan_inner_ipv4 = vlan.mask->vlan_eth_type == htons(0xffff) &&
 				  (vlan.key->vlan_eth_type == htons(ETH_P_IP) ||
+				   vlan.key->vlan_eth_type == htons(ETH_P_PPP_SES));
+		vlan_inner_ipv6 = v6_vlan_ok &&
+				  vlan.mask->vlan_eth_type == htons(0xffff) &&
+				  (vlan.key->vlan_eth_type == htons(ETH_P_IPV6) ||
 				   vlan.key->vlan_eth_type == htons(ETH_P_PPP_SES));
 	}
 	if (rule->match.dissector->used_keys & ~supported_keys) {
@@ -1133,6 +1164,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 		return -EOPNOTSUPP;
 	}
 
+	spec->multi_port = zx279133_multi_port_enabled(offload->np);
 	idev = bind_dev;
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
 		flow_rule_match_meta(rule, &meta);
@@ -1172,7 +1204,8 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 
 	flow_rule_match_basic(rule, &basic);
 	if ((basic.key->n_proto != htons(*ipv6 ? ETH_P_IPV6 : ETH_P_IP) &&
-	     !(data->vlan.tagged && vlan_inner_ipv4 && !*ipv6 &&
+	     !(data->vlan.tagged &&
+	       ((*ipv6 && vlan_inner_ipv6) || (!*ipv6 && vlan_inner_ipv4)) &&
 	       basic.key->n_proto == htons(ETH_P_8021Q))) ||
 	    basic.mask->n_proto != htons(0xffff) ||
 	    basic.mask->ip_proto != 0xff ||
@@ -1295,9 +1328,10 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 			data->vlan_tci = data->vlan.tci;
 			break;
 		case FLOW_ACTION_POLICE:
-			if (!READ_ONCE(experimental_police)) {
+			if ((spec->multi_port && !READ_ONCE(multi_port_queues)) ||
+			    !READ_ONCE(experimental_police)) {
 				NL_SET_ERR_MSG_MOD(f->common.extack,
-						   "NPPT police requires experimental_police and calibrated token units");
+						   "NPPT police is disabled on flat-Q0 PON boards or without experimental_police");
 				return -EOPNOTSUPP;
 			}
 			if (data->police_set || act->police.rate_pkt_ps ||
@@ -1327,7 +1361,9 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 						   "NPPT egress queue priority must be 0..7");
 				return -EOPNOTSUPP;
 			}
-			data->egress_queue = act->priority;
+			data->egress_queue =
+				(spec->multi_port && !READ_ONCE(multi_port_queues)) ?
+				0 : act->priority;
 			data->egress_queue_set = true;
 			break;
 		default:
@@ -1338,7 +1374,9 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 
 	/* TCP/UDP flowtable callbacks arrive as independent direction rules. */
 	if (!data->egress_queue_set) {
-		data->egress_queue = zx279133_sqm_queue(data, *ipv6, *ip_proto);
+		data->egress_queue =
+			(spec->multi_port && !READ_ONCE(multi_port_queues)) ?
+			0 : zx279133_sqm_queue(data, *ipv6, *ip_proto);
 		data->egress_queue_set = true;
 	}
 
@@ -1374,7 +1412,10 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 	}
 	if (*egress == ZX279133_FLOW_PORT_NONE || !*gemport ||
 	    (*ingress == ZX279133_FLOW_PORT_WAN &&
-	     *egress == ZX279133_FLOW_PORT_WAN)) {
+	     *egress == ZX279133_FLOW_PORT_WAN) ||
+	    (spec->multi_port && *ingress == ZX279133_FLOW_PORT_LAN &&
+	     *egress == ZX279133_FLOW_PORT_LAN && igemport == *gemport &&
+	     !data->vlan.tagged && !data->vlan_push)) {
 		NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported egress or WAN-to-WAN path");
 		return -EOPNOTSUPP;
 	}
@@ -1397,21 +1438,27 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 		return -EOPNOTSUPP;
 	}
 	if (data->vlan.tagged &&
-	    (*ipv6 || *ingress == *egress ||
+	    ((*ipv6 && !v6_vlan_ok) ||
+	     (*ingress == *egress &&
+	      !(spec->multi_port && *ingress == ZX279133_FLOW_PORT_LAN)) ||
 	     (*ingress == ZX279133_FLOW_PORT_WAN &&
 	      !zx279133_wan_vlan_enabled(offload->np)))) {
 		NL_SET_ERR_MSG_MOD(f->common.extack,
-			"NPPT VLAN ingress requires IPv4 LAN/WAN routing and the direction's VID key");
+			"NPPT VLAN ingress requires active VID keys and supported routing path");
 		return -EOPNOTSUPP;
 	}
 	if (data->vlan_push &&
 	    (*egress != ZX279133_FLOW_PORT_WAN ||
 	     *ingress != ZX279133_FLOW_PORT_LAN) &&
-	    !(zx279133_vlan_enabled(offload->np) && !*ipv6 &&
-	      *ingress == ZX279133_FLOW_PORT_WAN && *egress == ZX279133_FLOW_PORT_LAN &&
+	    !(zx279133_vlan_enabled(offload->np) &&
+	      (!*ipv6 || v6_vlan_ok) &&
+	      ((*ingress == ZX279133_FLOW_PORT_WAN &&
+		*egress == ZX279133_FLOW_PORT_LAN) ||
+	       (spec->multi_port && *ingress == ZX279133_FLOW_PORT_LAN &&
+		*egress == ZX279133_FLOW_PORT_LAN)) &&
 	      (data->vlan_tci & VLAN_VID_MASK))) {
 		NL_SET_ERR_MSG_MOD(f->common.extack,
-				   "NPPT VLAN push requires LAN/WAN routing");
+				   "NPPT VLAN push requires supported routing path");
 		return -EOPNOTSUPP;
 	}
 
@@ -1582,7 +1629,9 @@ static bool zx279133_flow_spec_equal(const struct zx279133_flow_spec *a,
 	       a->nat_users == b->nat_users &&
 	       a->ingress == b->ingress && a->egress == b->egress &&
 	       a->gemport == b->gemport && a->pppoe_sid == b->pppoe_sid &&
-	       a->ip_proto == b->ip_proto && a->ipv6 == b->ipv6;
+	       a->ip_proto == b->ip_proto && a->ipv6 == b->ipv6 &&
+	       a->multi_port == b->multi_port &&
+	       a->wan_egress_ssch == b->wan_egress_ssch;
 }
 
 /*
@@ -1730,7 +1779,8 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
 			    spec.egress == ZX279133_FLOW_PORT_LAN;
 	if (entry->upstream)
 		zx279133_fast_reply_key_build(entry->reply_key, &entry->spec,
-			zx279133_wan_vlan_enabled(offload->np) ?
+			(spec.ipv6 ? zx279133_ipv6_vlan_enabled(offload->np) :
+				     zx279133_wan_vlan_enabled(offload->np)) ?
 			zx279133_vlan_egress_vid(&spec.data) : 0);
 
 	mutex_lock(&offload->lock);
@@ -1855,6 +1905,8 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
 		if ((spec.data.vlan.tagged || spec.data.vlan_push ||
 		     peer->spec.data.vlan.tagged || peer->spec.data.vlan_push) &&
 		    !zx279133_flow_vlan_peer_matches(&spec.data, &peer->spec.data,
+					 spec.ipv6 ?
+					 zx279133_ipv6_vlan_enabled(offload->np) :
 					 zx279133_wan_vlan_enabled(offload->np))) {
 			NL_SET_ERR_MSG_MOD(f->common.extack,
 				"NPPT VLAN reverse action does not match upstream VID");
@@ -2022,7 +2074,8 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
 		xa_erase(&offload->flows, f->cookie);
 		goto out_clear_ikey;
 	}
-	if (spec.egress == ZX279133_FLOW_PORT_LAN) {
+	if (spec.egress == ZX279133_FLOW_PORT_LAN ||
+	    spec.wan_egress_ssch) {
 		entry->host = zte_nppt_host_get(offload->np,
 						spec.data.eth.h_dest,
 						spec.gemport);
@@ -2858,14 +2911,43 @@ static int zx279133_offload_setup_tc(void *priv, struct net_device *dev,
 	return zx279133_flow_setup_block(priv, dev, data, type == TC_SETUP_FT);
 }
 
+static void zx279133_offload_evict_ext_meters(void *priv)
+{
+	struct zx279133_flow_offload *offload = priv;
+	struct zx279133_flow_entry *entry;
+	unsigned long index;
+
+	mutex_lock(&offload->lock);
+	xa_for_each(&offload->flows, index, entry) {
+		if (entry->retired || entry->refused)
+			continue;
+		if (!entry->spec.data.police_set &&
+		    entry->spec.data.egress_queue == 0 &&
+		    !entry->spec.data.traffic_class_set)
+			continue;
+		if (zx279133_flow_entry_remove(offload, entry, index,
+					       NULL, true))
+			dev_warn(offload->dev,
+				 "quarantined SQM flow %lu after SQM disable\n",
+				 index);
+	}
+	mutex_unlock(&offload->lock);
+	schedule_work(&zx279133_ft_resync_work);
+}
+
 static void zx279133_offload_resync(void *priv)
 {
 	struct zx279133_flow_offload *offload = priv;
+	bool active = false;
 
 	mutex_lock(&offload->lock);
-	if (!offload->detached)
+	if (!offload->detached) {
 		zx279133_clients_sync(offload);
+		active = true;
+	}
 	mutex_unlock(&offload->lock);
+	if (active)
+		schedule_work(&zx279133_ft_resync_work);
 }
 
 static const struct zte_nppt_client_ops zx279133_offload_ops = {
@@ -2873,6 +2955,7 @@ static const struct zte_nppt_client_ops zx279133_offload_ops = {
 	.detach = zx279133_offload_detach,
 	.setup_tc = zx279133_offload_setup_tc,
 	.active = zx279133_offload_active,
+	.evict_ext_meters = zx279133_offload_evict_ext_meters,
 	.reset = zx279133_offload_reset,
 	.resync = zx279133_offload_resync,
 };

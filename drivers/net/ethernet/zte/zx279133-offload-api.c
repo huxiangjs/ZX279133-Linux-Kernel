@@ -2,9 +2,14 @@
 /* NPPT supplier, optional client registration and hardware access boundary. */
 #include <linux/iopoll.h>
 #include <linux/bitmap.h>
+#include <linux/etherdevice.h>
+#include <linux/hash.h>
+#include <linux/if_arp.h>
 #include <linux/if_vlan.h>
+#include <linux/inetdevice.h>
 #include <linux/overflow.h>
 #include <linux/if_bridge.h>
+#include <net/addrconf.h>
 #include <linux/debugfs.h>
 #include <linux/kref.h>
 #include <linux/ktime.h>
@@ -50,6 +55,7 @@ struct zte_nppt {
 	DECLARE_BITMAP(configured_vlans, VLAN_N_VID);
 	DECLARE_BITMAP(lan_vlans, VLAN_N_VID);
 	DECLARE_BITMAP(wan_vlans, VLAN_N_VID);
+	DECLARE_BITMAP(l2br_vlans, VLAN_N_VID);
 	u16 wan_vlan_refs[VLAN_N_VID];
 	struct zte_nppt_vlan_row *vlan_originals;
 	bool vlan_config_uncertain;
@@ -65,6 +71,7 @@ static LIST_HEAD(zte_nppt_devices);
 static LIST_HEAD(zte_nppt_quarantined);
 static const struct zte_nppt_client_ops *zte_nppt_client;
 static int zte_nppt_native_ready(struct zte_nppt *np);
+static void zx279133_l2br_sync_locked(struct zte_nppt *np, int reset_status);
 
 static void zte_nppt_release(struct kref *ref)
 {
@@ -149,7 +156,11 @@ void zte_nppt_get_info(struct zte_nppt *np, struct zte_nppt_info *info)
 				ZTE_NPPT_CAP_TUN_4IN6 |
 				(np->eth && READ_ONCE(np->eth->vid_key_active) ?
 				 ZTE_NPPT_CAP_LAN_VID_KEY |
-				 ZTE_NPPT_CAP_WAN_VID_KEY : 0),
+				 ZTE_NPPT_CAP_WAN_VID_KEY : 0) |
+				(np->eth && READ_ONCE(np->eth->ipv6_vid_key_active) ?
+				 ZTE_NPPT_CAP_IPV6_VID_KEY : 0) |
+				(np->eth && np->eth->multi_port_mode ?
+				 ZTE_NPPT_CAP_MULTI_PORT : 0),
 		.ppu_version_major = np->eth ? np->eth->ppu_version_major : 0,
 		.ppu_version_minor = np->eth ? np->eth->ppu_version_minor : 0,
 		.ppu_version_valid = np->eth && np->eth->ppu_mcode_prepared &&
@@ -311,6 +322,24 @@ int zx279133_flow_offload_reset(struct zx279133_eth *eth)
 	return ret;
 }
 
+void zx279133_flow_offload_sqm_sync(struct zx279133_eth *eth, bool enabled)
+{
+	struct zte_nppt *np = eth ? eth->flow_offload : NULL;
+
+	if (!np)
+		return;
+	down_read(&np->driver_lock);
+	if (np->ops) {
+		if (!enabled && np->ops->evict_ext_meters)
+			np->ops->evict_ext_meters(np->client);
+		else if (enabled && np->ops->resync)
+			np->ops->resync(np->client);
+	}
+	up_read(&np->driver_lock);
+	if (eth->multi_port_mode)
+		zx279133_wan_port_schedule_sync(eth);
+}
+
 int zx279133_nppt_topology_reset(struct zte_nppt *np)
 {
 	struct zx279133_eth *eth;
@@ -327,11 +356,15 @@ int zx279133_nppt_topology_reset(struct zte_nppt *np)
 	/* Topology events may recreate MAC policy Hosts only after invalidation,
 	 * reaping and resource drain completed. Never from hardware shutdown.
 	 */
-	if (!ret && eth->hardware_prepared) {
-		down_read(&np->driver_lock);
-		if (np->ops && np->ops->resync)
-			np->ops->resync(np->client);
-		up_read(&np->driver_lock);
+	if (eth->hardware_prepared) {
+		if (eth->multi_port_mode && (!ret || ret == -EBUSY))
+			zx279133_l2br_sync_locked(np, ret);
+		if (!ret) {
+			down_read(&np->driver_lock);
+			if (np->ops && np->ops->resync)
+				np->ops->resync(np->client);
+			up_read(&np->driver_lock);
+		}
 	}
 	mutex_unlock(&eth->datapath_lock);
 	mutex_unlock(&np->access);
@@ -386,6 +419,8 @@ EXPORT_SYMBOL_GPL(zx279133_flow_offload_flush);
 static int zx279133_flow_lan_vid(struct zx279133_eth *eth,
 				 struct net_device *dev, u16 *vid)
 {
+	if (eth->multi_port_mode)
+		return -EOPNOTSUPP;
 #if IS_REACHABLE(CONFIG_NET_DSA)
 	struct dsa_port *dp = dsa_port_from_netdev(dev);
 
@@ -401,6 +436,44 @@ static int zx279133_flow_lan_vid(struct zx279133_eth *eth,
 #endif
 }
 
+static int zx279133_multi_dev_hw_port(struct zx279133_eth *eth,
+				      struct net_device *dev, u8 *hw_port,
+				      struct net_device **base_dev)
+{
+	struct net_device *cur = dev;
+	struct net_device *pon;
+	unsigned int i;
+
+	unsigned int depth;
+
+	if (!eth || !dev)
+		return -ENODEV;
+	for (depth = 0; cur && is_vlan_dev(cur) && depth < 4; depth++)
+		cur = vlan_dev_real_dev(cur);
+	if (cur == eth->ndev) {
+		*hw_port = eth->primary_hw_port;
+		if (base_dev)
+			*base_dev = cur;
+		return 0;
+	}
+	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
+		if (eth->phys_ports[i].ndev == cur) {
+			*hw_port = eth->phys_ports[i].hw_port;
+			if (base_dev)
+				*base_dev = cur;
+			return 0;
+		}
+	}
+	pon = READ_ONCE(eth->pon_ndev);
+	if (pon && cur == pon) {
+		*hw_port = zx279133_tx_port;
+		if (base_dev)
+			*base_dev = cur;
+		return 0;
+	}
+	return -ENODEV;
+}
+
 bool zx279133_nppt_host_port_valid(struct zte_nppt *np, u16 port)
 {
 	if (np && np->eth && np->eth->multi_port_mode)
@@ -411,12 +484,16 @@ bool zx279133_nppt_host_port_valid(struct zte_nppt *np, u16 port)
 bool zx279133_nppt_dev_owned(struct zte_nppt *np, struct net_device *dev)
 {
 	struct zx279133_eth *eth = np ? np->eth : NULL;
-	unsigned int i;
+	unsigned int i, depth;
 
 	if (!eth || !dev)
 		return false;
-	if (is_vlan_dev(dev))
+	if (eth->multi_port_mode) {
+		for (depth = 0; dev && is_vlan_dev(dev) && depth < 4; depth++)
+			dev = vlan_dev_real_dev(dev);
+	} else if (is_vlan_dev(dev)) {
 		dev = vlan_dev_real_dev(dev);
+	}
 	if (dev == eth->ndev || dev == eth->lan_ndev ||
 	    dev == READ_ONCE(eth->pon_ndev))
 		return true;
@@ -444,22 +521,114 @@ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
 		return ZX279133_FLOW_PORT_NONE;
 	wan_vports = READ_ONCE(eth->lan_wan_vports);
 	if (eth->multi_port_mode) {
-		struct net_device *cur = is_vlan_dev(dev) ?
-					 vlan_dev_real_dev(dev) : dev;
-		struct net_device *pon = READ_ONCE(eth->pon_ndev);
-		unsigned int i;
+		struct net_device *base_dev = NULL;
+		unsigned long wan_mask = READ_ONCE(eth->multi_wan_ports);
+		enum zx279133_flow_port role;
+		u8 hw_port = 0;
 
-		if (cur == eth->ndev) {
-			*gemport = eth->primary_hw_port;
-			return ZX279133_FLOW_PORT_LAN;
-		}
-		for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
-			if (eth->phys_ports[i].ndev == cur) {
-				*gemport = eth->phys_ports[i].hw_port;
+		if (zx279133_multi_dev_hw_port(eth, dev, &hw_port, &base_dev))
+			return ZX279133_FLOW_PORT_NONE;
+		*gemport = hw_port;
+		if (eth->has_pon_port) {
+			int (*gem_hook)(u16 vlan_id, u8 pcp, u16 *gem_id,
+					u8 *tcont_idx);
+			u16 lookup_vid;
+			u16 pon_gem = 0;
+			u8 tcont_idx = 0;
+			int hook_ret;
+
+			if (hw_port != zx279133_tx_port)
 				return ZX279133_FLOW_PORT_LAN;
+			if (netif_is_bridge_port(dev) ||
+			    netif_is_bridge_port(base_dev)) {
+				*gemport = 0;
+				return ZX279133_FLOW_PORT_NONE;
+			}
+			lookup_vid = vlan_id ? vlan_id :
+				(is_vlan_dev(dev) ? vlan_dev_vlan_id(dev) : 0);
+			if (lookup_vid < 1 || lookup_vid >= VLAN_VID_MASK) {
+				*gemport = 0;
+				return ZX279133_FLOW_PORT_NONE;
+			}
+			if (vlan_id && !is_vlan_dev(dev)) {
+				struct net_device *vdev;
+				bool bridged;
+
+				rcu_read_lock();
+				vdev = __vlan_find_dev_deep_rcu(base_dev,
+								htons(ETH_P_8021Q),
+								vlan_id);
+				bridged = vdev && netif_is_bridge_port(vdev);
+				rcu_read_unlock();
+				if (bridged) {
+					*gemport = 0;
+					return ZX279133_FLOW_PORT_NONE;
+				}
+			}
+			gem_hook = READ_ONCE(zx279133_pon_flow_gem_hook);
+			hook_ret = gem_hook ?
+				   gem_hook(lookup_vid, pcp & 7U, &pon_gem,
+					    &tcont_idx) :
+				   -EAGAIN;
+			if (!gem_hook || hook_ret || !pon_gem) {
+				*gemport = 0;
+				return ZX279133_FLOW_PORT_NONE;
+			}
+			*gemport = pon_gem;
+			if (pon_tcont)
+				*pon_tcont = tcont_idx;
+			return ZX279133_FLOW_PORT_WAN;
+		}
+		if (netif_is_bridge_port(dev)) {
+			role = ZX279133_FLOW_PORT_LAN;
+			goto out_multi_role;
+		}
+		if (vlan_id && !is_vlan_dev(dev)) {
+			struct net_device *vdev;
+			bool bridged = false;
+
+			rcu_read_lock();
+			vdev = __vlan_find_dev_deep_rcu(base_dev,
+							htons(ETH_P_8021Q),
+							vlan_id);
+			if (vdev) {
+				bridged = netif_is_bridge_port(vdev);
+				rcu_read_unlock();
+				if (bridged) {
+					role = ZX279133_FLOW_PORT_LAN;
+					goto out_multi_role;
+				}
+				role = (wan_mask & BIT(hw_port)) ?
+					ZX279133_FLOW_PORT_WAN :
+					ZX279133_FLOW_PORT_LAN;
+				goto out_multi_role;
+			}
+			rcu_read_unlock();
+		}
+		if (netif_is_bridge_port(base_dev)) {
+			role = ZX279133_FLOW_PORT_LAN;
+			goto out_multi_role;
+		}
+		role = (wan_mask & BIT(hw_port)) ?
+			ZX279133_FLOW_PORT_WAN :
+			ZX279133_FLOW_PORT_LAN;
+out_multi_role:
+		{
+			u8 active_wan = READ_ONCE(eth->hardware_prepared) ?
+					READ_ONCE(eth->active_global_wan_port) :
+					zx279133_multi_active_wan_port(eth);
+
+			if (role == ZX279133_FLOW_PORT_WAN) {
+				if (active_wan == ZX279133_WAN_PORT_NONE ||
+				    hw_port != active_wan)
+					return ZX279133_FLOW_PORT_NONE;
+			} else if (hw_port == active_wan ||
+				   hw_port == zx279133_tx_port) {
+				return ZX279133_FLOW_PORT_NONE;
 			}
 		}
-		if (pon && cur == pon) {
+		if (role == ZX279133_FLOW_PORT_WAN &&
+		    hw_port == zx279133_tx_port) {
 			int (*gem_hook)(u16 vlan_id, u8 pcp, u16 *gem_id,
 					u8 *tcont_idx);
 			u16 lookup_vid = vlan_id ? vlan_id :
@@ -467,7 +636,6 @@ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
 			u16 pon_gem = 0;
 			u8 tcont_idx = 0;
 
-			*gemport = 0;
 			gem_hook = READ_ONCE(zx279133_pon_flow_gem_hook);
 			if (gem_hook) {
 				int hook_ret = gem_hook(lookup_vid, pcp & 7U,
@@ -479,11 +647,14 @@ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
 					*gemport = pon_gem;
 					if (pon_tcont)
 						*pon_tcont = tcont_idx;
+				} else {
+					*gemport = 0;
 				}
+			} else {
+				*gemport = 0;
 			}
-			return ZX279133_FLOW_PORT_WAN;
 		}
-		return ZX279133_FLOW_PORT_NONE;
+		return role;
 	}
 	if (dev == eth->ndev) {
 		*gemport = zx279133_tx_port;
@@ -771,6 +942,8 @@ int zte_nppt_native_qos_gates_set(struct zte_nppt *np, bool qosen,
 
 	if (ret)
 		return ret;
+	if (np->eth->multi_port_mode)
+		return -EOPNOTSUPP;
 	ret = zx279133_native_sdt128_io(np->eth, 1, 0, entry, false);
 	if (ret)
 		return ret;
@@ -835,6 +1008,8 @@ int zte_nppt_native_plcr_profile_set(struct zte_nppt *np,
 
 	if (ret)
 		return ret;
+	if (np->eth->multi_port_mode)
+		return -EOPNOTSUPP;
 	if (zx279133_meter_profile_busy(np->meters, id))
 		return -EBUSY;
 	return zx279133_native_plcr_profile_set(np->eth, id, profile);
@@ -859,6 +1034,8 @@ int zte_nppt_native_plcr_binding_set(struct zte_nppt *np,
 
 	if (ret)
 		return ret;
+	if (np->eth->multi_port_mode)
+		return -EOPNOTSUPP;
 	if (zx279133_meter_binding_busy(np->meters, id) ||
 	    (binding && zx279133_meter_profile_busy(np->meters, binding->profile)))
 		return -EBUSY;
@@ -930,6 +1107,8 @@ int zte_nppt_native_ssch_global_set(struct zte_nppt *np,
 
 	if (ret)
 		return ret;
+	if (np->eth->multi_port_mode)
+		return -EOPNOTSUPP;
 	if (zx279133_qos_conflicts(np->eth, -1))
 		return -EBUSY;
 	return zx279133_native_ssch_global_set(np->eth, config);
@@ -954,6 +1133,8 @@ int zte_nppt_native_ssch_mode_set(struct zte_nppt *np,
 
 	if (ret)
 		return ret;
+	if (np->eth->multi_port_mode)
+		return -EOPNOTSUPP;
 	if (zx279133_qos_conflicts(np->eth, port))
 		return -EBUSY;
 	return zx279133_native_ssch_mode_set(np->eth, port, queue, mode_bit);
@@ -978,6 +1159,8 @@ int zte_nppt_native_ssch_weight_set(struct zte_nppt *np,
 
 	if (ret)
 		return ret;
+	if (np->eth->multi_port_mode)
+		return -EOPNOTSUPP;
 	if (zx279133_qos_conflicts(np->eth, port))
 		return -EBUSY;
 	return zx279133_native_ssch_weight_set(np->eth, port, queue, weight);
@@ -1002,6 +1185,8 @@ int zte_nppt_native_ssch_queue_set(struct zte_nppt *np,
 
 	if (ret)
 		return ret;
+	if (np->eth->multi_port_mode)
+		return -EOPNOTSUPP;
 	if (zx279133_qos_conflicts(np->eth, port))
 		return -EBUSY;
 	return zx279133_native_ssch_queue_set(np->eth, port, queue, shaper);
@@ -1026,6 +1211,8 @@ int zte_nppt_native_ssch_port_set(struct zte_nppt *np,
 
 	if (ret)
 		return ret;
+	if (np->eth->multi_port_mode)
+		return -EOPNOTSUPP;
 	if (zx279133_qos_conflicts(np->eth, port))
 		return -EBUSY;
 	return zx279133_native_ssch_port_set(np->eth, port, shaper);
@@ -1109,6 +1296,8 @@ int zx279133_vlan_config_replay(struct zx279133_eth *eth)
 	return 0;
 }
 
+static struct zte_nppt_vlan *zte_nppt_vlan_find(struct zte_nppt *np, u16 vid);
+
 static int zx279133_vlan_config_apply(struct zte_nppt *np,
 				      const unsigned long *vids)
 {
@@ -1152,6 +1341,55 @@ static int zx279133_vlan_config_apply(struct zte_nppt *np,
 	changes = kvcalloc(count, sizeof(*changes), GFP_KERNEL);
 	if (!changes)
 		return -ENOMEM;
+	if (eth->multi_port_mode &&
+	    bitmap_subset(np->configured_vlans, vids, VLAN_N_VID)) {
+		for_each_set_bit(vid, changed, VLAN_N_VID) {
+			struct vlan_change *c = &changes[n++];
+			struct zte_nppt_vlan *leased = zte_nppt_vlan_find(np, vid);
+
+			c->vid = vid;
+			if (leased) {
+				if (leased->poisoned) {
+					ret = -EBUSY;
+					goto out;
+				}
+				c->before = leased->original;
+			} else {
+				ret = zx279133_native_vlan_get(eth, vid, &c->before);
+				if (ret)
+					goto out;
+				if (memchr_inv(&c->before, 0, sizeof(c->before)) &&
+				    memcmp(&c->before, &zx279133_vlan_board,
+					   sizeof(c->before))) {
+					ret = -EBUSY;
+					goto out;
+				}
+			}
+			c->after = zx279133_vlan_board;
+		}
+		for (attempted = 0; attempted < count;) {
+			struct vlan_change *c = &changes[attempted++];
+
+			ret = zx279133_vlan_write_checked(eth, c->vid, &c->after);
+			if (ret)
+				goto restore_no_resync;
+		}
+		for (n = 0; n < count; n++)
+			np->vlan_originals[changes[n].vid] = changes[n].before;
+		bitmap_copy(np->configured_vlans, vids, VLAN_N_VID);
+		goto out;
+restore_no_resync:
+		while (attempted) {
+			struct vlan_change *c = &changes[--attempted];
+
+			if (!zte_nppt_vlan_find(np, c->vid) &&
+			    zx279133_vlan_write_checked(eth, c->vid, &c->before))
+				np->vlan_config_uncertain = true;
+		}
+		if (np->vlan_config_uncertain)
+			ret = -EUCLEAN;
+		goto out;
+	}
 	/* Configuration changes retire flows through their existing owner.
 	 * The admission bitmap itself is independent of those flow leases.
 	 */
@@ -1229,6 +1467,7 @@ int zx279133_vlan_config_sync(struct zx279133_eth *eth,
 	mutex_lock(&np->access);
 	mutex_lock(&eth->datapath_lock);
 	bitmap_or(merged, vids, np->wan_vlans, VLAN_N_VID);
+	bitmap_or(merged, merged, np->l2br_vlans, VLAN_N_VID);
 	ret = zx279133_vlan_config_apply(np, merged);
 	if (!ret)
 		bitmap_copy(np->lan_vlans, vids, VLAN_N_VID);
@@ -1269,6 +1508,7 @@ int zx279133_wan_vlan_update(struct zx279133_eth *eth, __be16 proto,
 		bitmap_copy(wan, np->wan_vlans, VLAN_N_VID);
 		__set_bit(vid, wan);
 		bitmap_or(merged, wan, np->lan_vlans, VLAN_N_VID);
+		bitmap_or(merged, merged, np->l2br_vlans, VLAN_N_VID);
 		ret = zx279133_vlan_config_apply(np, merged);
 		if (!ret) {
 			bitmap_copy(np->wan_vlans, wan, VLAN_N_VID);
@@ -1284,6 +1524,7 @@ int zx279133_wan_vlan_update(struct zx279133_eth *eth, __be16 proto,
 		bitmap_copy(wan, np->wan_vlans, VLAN_N_VID);
 		__clear_bit(vid, wan);
 		bitmap_or(merged, wan, np->lan_vlans, VLAN_N_VID);
+		bitmap_or(merged, merged, np->l2br_vlans, VLAN_N_VID);
 		ret = zx279133_vlan_config_apply(np, merged);
 		if (!ret) {
 			bitmap_copy(np->wan_vlans, wan, VLAN_N_VID);
@@ -1296,6 +1537,1413 @@ out_unlock:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(zx279133_wan_vlan_update);
+
+static void zx279133_l2br_record_diag(
+	struct zx279133_l2br_diag diags[ZX279133_MAX_L2BR_DIAGS],
+	u8 *diag_cnt, int br_ifindex, u16 br_vid, bool vlan_filtered,
+	u8 reason, u16 detail_vid)
+{
+	struct zx279133_l2br_diag *d;
+
+	if (!diags || !diag_cnt || !reason ||
+	    *diag_cnt >= ZX279133_MAX_L2BR_DIAGS)
+		return;
+	d = &diags[(*diag_cnt)++];
+	d->br_ifindex = br_ifindex;
+	d->br_vid = br_vid;
+	d->detail_vid = detail_vid;
+	d->reason = reason;
+	d->vlan_filtered = vlan_filtered;
+}
+
+static bool zx279133_br_domain_terminates_l3_rcu(struct net_device *br_dev,
+						 u16 br_vid, bool vlan_filtered)
+{
+	struct net_device *upper;
+	struct bridge_vlan_info vinfo;
+	struct list_head *iter;
+
+	if (!br_dev)
+		return true;
+	if (!vlan_filtered)
+		return zx279133_dev_terminates_l3_rcu(br_dev);
+	if (br_vid < 1 || br_vid >= VLAN_VID_MASK)
+		return true;
+
+	upper = __vlan_find_dev_deep_rcu(br_dev, htons(ETH_P_8021Q), br_vid);
+	if (upper && zx279133_dev_terminates_l3_rcu(upper))
+		return true;
+	if (!br_vlan_get_info_rcu(br_dev, br_vid, &vinfo) &&
+	    (vinfo.flags & BRIDGE_VLAN_INFO_UNTAGGED)) {
+		if (zx279133_dev_has_routable_ip_rcu(br_dev) ||
+		    zx279133_dev_has_pppoe_upper_rcu(br_dev))
+			return true;
+		netdev_for_each_upper_dev_rcu(br_dev, upper, iter) {
+			if (netif_is_macvlan(upper) &&
+			    !netdev_master_upper_dev_get_rcu(upper))
+				return true;
+		}
+	}
+	return false;
+}
+
+static bool zx279133_l2br_domain_active(
+	const struct zx279133_l2br_slot slots[ZX279133_MAX_L2_PON_BRIDGES],
+	u8 cnt, int br_ifindex, u16 br_vid)
+{
+	unsigned int k;
+
+	for (k = 0; k < cnt; k++) {
+		if (slots[k].active &&
+		    slots[k].br_ifindex == br_ifindex &&
+		    slots[k].br_vid == br_vid)
+			return true;
+	}
+	return false;
+}
+
+static bool zx279133_l2br_slot_conflicts(
+	const struct zx279133_l2br_slot slots[ZX279133_MAX_L2_PON_BRIDGES],
+	u8 cnt, const struct zx279133_l2br_slot *cand)
+{
+	unsigned int k;
+
+	for (k = 0; k < cnt; k++) {
+		const struct zx279133_l2br_slot *s = &slots[k];
+
+		if (!s->active)
+			continue;
+		if (s->has_pon && cand->has_pon &&
+		    s->wire_vid == cand->wire_vid)
+			return true;
+		if (s->lan_untag_mask & cand->lan_untag_mask)
+			return true;
+		if ((s->lan_tag_mask & cand->lan_tag_mask) &&
+		    s->lan_vid == cand->lan_vid)
+			return true;
+	}
+	return false;
+}
+
+static void zx279133_l2br_discover_unfiltered(
+	struct zx279133_eth *eth, struct net_device *br,
+	struct net_device *pon_ndev, unsigned long wan_mask,
+	int (*info_hook)(u16, u8, bool, struct zte_pon_l2br_port_info *),
+	struct zx279133_l2br_slot slots[ZX279133_MAX_L2_PON_BRIDGES],
+	u8 *cnt, unsigned long *extra_vlans,
+	struct zx279133_l2br_diag diags[ZX279133_MAX_L2BR_DIAGS],
+	u8 *diag_cnt)
+{
+	struct zx279133_l2br_slot cand = {};
+	struct zte_pon_l2br_port_info uc_info = {};
+	struct net_device *sl;
+	unsigned int uc_pon_cnt = 0, mc_pon_cnt = 0;
+	bool saw_pon = false, have_lan_vid = false;
+	u16 detail_vid = 0;
+	u8 rej = ZX279133_L2BR_REJ_NONE;
+
+	cand.br_ifindex = br->ifindex;
+	for_each_netdev_rcu(&init_net, sl) {
+		struct net_device *base_dev = NULL, *real_dev;
+		u8 hw_port = 0;
+
+		if (netdev_master_upper_dev_get_rcu(sl) != br)
+			continue;
+		if (sl == pon_ndev) {
+			struct zte_pon_l2br_port_info pinfo = {};
+
+			saw_pon = true;
+			if (!netif_running(sl) ||
+			    !br_port_flag_is_set(sl, BR_LEARNING) ||
+			    br_port_flag_is_set(sl, BR_ISOLATED)) {
+				rej = ZX279133_L2BR_REJ_PON_PORT_INVALID;
+				break;
+			}
+			if (info_hook(0, 0, false, &pinfo) ||
+			    pinfo.mcast_only || pinfo.wire_vid < 1 ||
+			    pinfo.wire_vid >= VLAN_VID_MASK) {
+				rej = ZX279133_L2BR_REJ_PON_OMCI_UNMAPPED;
+				break;
+			}
+			if (++uc_pon_cnt > 1) {
+				rej = ZX279133_L2BR_REJ_MULTI_PON_PORTS;
+				break;
+			}
+			cand.pon_ifindex = sl->ifindex;
+			uc_info = pinfo;
+			continue;
+		}
+		if (is_vlan_dev(sl) && vlan_dev_real_dev(sl) == pon_ndev) {
+			struct zte_pon_l2br_port_info pinfo = {};
+			u16 v = vlan_dev_vlan_id(sl);
+			u8 pcp;
+			int hret;
+
+			saw_pon = true;
+			detail_vid = v;
+			if (vlan_dev_vlan_proto(sl) != htons(ETH_P_8021Q) ||
+			    v < 1 || v >= VLAN_VID_MASK || !netif_running(sl) ||
+			    br_port_flag_is_set(sl, BR_ISOLATED)) {
+				rej = ZX279133_L2BR_REJ_PON_PORT_INVALID;
+				break;
+			}
+			pcp = (vlan_dev_get_egress_qos_mask(sl, 0) &
+			       VLAN_PRIO_MASK) >> VLAN_PRIO_SHIFT;
+			hret = info_hook(v, pcp, pcp != 0, &pinfo);
+			if (!br_port_flag_is_set(sl, BR_LEARNING) ||
+			    (!hret && pinfo.mcast_only)) {
+				u16 mvid = (!hret && pinfo.wire_vid >= 1 &&
+					    pinfo.wire_vid < VLAN_VID_MASK) ?
+					   pinfo.wire_vid : v;
+
+				__set_bit(v, extra_vlans);
+				__set_bit(mvid, extra_vlans);
+				if (++mc_pon_cnt > 1) {
+					rej = ZX279133_L2BR_REJ_MULTI_PON_PORTS;
+					break;
+				}
+				cand.mcast_pon_ifindex = sl->ifindex;
+				cand.mcast_vid = mvid;
+				continue;
+			}
+			if (hret) {
+				rej = ZX279133_L2BR_REJ_PON_OMCI_UNMAPPED;
+				break;
+			}
+			if (++uc_pon_cnt > 1) {
+				rej = ZX279133_L2BR_REJ_MULTI_PON_PORTS;
+				break;
+			}
+			cand.pon_ifindex = sl->ifindex;
+			uc_info = pinfo;
+			continue;
+		}
+		if (br_port_flag_is_set(sl, BR_ISOLATED))
+			continue;
+		if (!is_vlan_dev(sl)) {
+			if (netif_running(sl) &&
+			    !zx279133_multi_dev_hw_port(eth, sl, &hw_port,
+							&base_dev) &&
+			    sl == base_dev &&
+			    !zx279133_is_pon_hw_port(eth, hw_port) &&
+			    hw_port >= 1 && hw_port <= 6 &&
+			    !(wan_mask & BIT(hw_port))) {
+				if (cand.lan_port_mask & BIT(hw_port)) {
+					rej = ZX279133_L2BR_REJ_LAN_VLAN_INVALID;
+					detail_vid = hw_port;
+					break;
+				}
+				cand.lan_untag_mask |= BIT(hw_port);
+				cand.lan_port_mask |= BIT(hw_port);
+			}
+			continue;
+		}
+		real_dev = vlan_dev_real_dev(sl);
+		if (real_dev && netif_running(sl) && netif_running(real_dev) &&
+		    !zx279133_multi_dev_hw_port(eth, real_dev, &hw_port,
+						&base_dev) &&
+		    real_dev == base_dev &&
+		    !zx279133_is_pon_hw_port(eth, hw_port) &&
+		    hw_port >= 1 && hw_port <= 6 &&
+		    !(wan_mask & BIT(hw_port))) {
+			u16 lv = vlan_dev_vlan_id(sl);
+			u8 lpcp = (vlan_dev_get_egress_qos_mask(sl, 0) &
+				   VLAN_PRIO_MASK) >> VLAN_PRIO_SHIFT;
+
+			if (vlan_dev_vlan_proto(sl) != htons(ETH_P_8021Q) ||
+			    lv < 1 || lv >= VLAN_VID_MASK ||
+			    (cand.lan_port_mask & BIT(hw_port)) ||
+			    (have_lan_vid && (cand.lan_vid != lv ||
+					      cand.lan_pcp != lpcp))) {
+				rej = ZX279133_L2BR_REJ_LAN_VLAN_INVALID;
+				detail_vid = lv;
+				break;
+			}
+			have_lan_vid = true;
+			cand.lan_vid = lv;
+			cand.lan_pcp = lpcp;
+			cand.lan_tci = ((u16)(lpcp & 7U) << 13) | (lv & 0x0fffU);
+			if (hw_port >= ARRAY_SIZE(cand.lan_subif_idx)) {
+				rej = ZX279133_L2BR_REJ_LAN_VLAN_INVALID;
+				detail_vid = hw_port;
+				break;
+			}
+			cand.lan_tag_mask |= BIT(hw_port);
+			cand.lan_port_mask |= BIT(hw_port);
+			cand.lan_subif_idx[hw_port] = sl->ifindex;
+		}
+	}
+
+	if (!saw_pon)
+		return;
+	if (!rej && uc_pon_cnt != 1)
+		rej = ZX279133_L2BR_REJ_PON_PORT_INVALID;
+	if (!rej && !cand.lan_port_mask)
+		rej = ZX279133_L2BR_REJ_NO_LAN_PORTS;
+	if (!rej && *cnt >= ZX279133_MAX_L2_PON_BRIDGES)
+		rej = ZX279133_L2BR_REJ_SLOTS_FULL;
+	if (rej) {
+		zx279133_l2br_record_diag(diags, diag_cnt, br->ifindex, 0,
+					  false, rej, detail_vid);
+		return;
+	}
+	cand.vid = uc_info.uni_vid ? uc_info.uni_vid : uc_info.wire_vid;
+	cand.uni_vid = uc_info.uni_vid;
+	cand.wire_vid = uc_info.wire_vid;
+	cand.pon_pcp = uc_info.pon_pcp & 7U;
+	cand.pon_tci = ((u16)cand.pon_pcp << 13) | (cand.wire_vid & 0x0fffU);
+	cand.gem_id = uc_info.gem_id;
+	cand.usch_qid = uc_info.usch_qid;
+	cand.tcont_idx = uc_info.tcont_idx;
+	cand.vlan_act = uc_info.vlan_act;
+	cand.has_pon = true;
+	cand.terminates_l3 = zx279133_br_domain_terminates_l3_rcu(br, 0, false);
+	cand.active = true;
+	if (zx279133_l2br_slot_conflicts(slots, *cnt, &cand)) {
+		zx279133_l2br_record_diag(diags, diag_cnt, br->ifindex, 0,
+					  false, ZX279133_L2BR_REJ_SLOT_CONFLICT,
+					  cand.wire_vid);
+		return;
+	}
+	slots[(*cnt)++] = cand;
+}
+
+static void zx279133_l2br_discover_vlan_filtered(
+	struct zx279133_eth *eth, struct net_device *br,
+	struct net_device *pon_ndev, unsigned long wan_mask,
+	int (*info_hook)(u16, u8, bool, struct zte_pon_l2br_port_info *),
+	struct zx279133_l2br_slot slots[ZX279133_MAX_L2_PON_BRIDGES],
+	u8 *cnt, unsigned long *extra_vlans, unsigned long *cand_bvids,
+	struct zx279133_l2br_diag diags[ZX279133_MAX_L2BR_DIAGS],
+	u8 *diag_cnt)
+{
+	struct net_device *sl;
+	u16 br_proto = 0, bvid;
+	unsigned int pass;
+
+	if (br_vlan_get_proto(br, &br_proto) || br_proto != ETH_P_8021Q) {
+		if (netdev_has_upper_dev_all_rcu(pon_ndev, br))
+			zx279133_l2br_record_diag(
+				diags, diag_cnt, br->ifindex, 0, true,
+				ZX279133_L2BR_REJ_PON_PORT_INVALID, br_proto);
+		return;
+	}
+	bitmap_zero(cand_bvids, VLAN_N_VID);
+
+	for_each_netdev_rcu(&init_net, sl) {
+		struct bridge_vlan_info vinfo;
+
+		if (netdev_master_upper_dev_get_rcu(sl) != br ||
+		    !netif_running(sl))
+			continue;
+		if (sl == pon_ndev ||
+		    (is_vlan_dev(sl) && vlan_dev_real_dev(sl) == pon_ndev &&
+		     vlan_dev_vlan_proto(sl) == htons(ETH_P_8021Q))) {
+			for (bvid = 1; bvid < VLAN_VID_MASK; bvid++) {
+				if (!br_vlan_get_info_rcu(sl, bvid, &vinfo))
+					__set_bit(bvid, cand_bvids);
+			}
+		}
+	}
+
+	/*
+	 * Two-pass scan: evaluate explicit tagged PON VLANs and pon.<vid>
+	 * subinterfaces first (pass 0), then untagged PON PVIDs such as Linux's
+	 * default_pvid=1 (pass 1) so default_pvid=1 cannot steal wire_vid from
+	 * an explicit tagged PON VLAN when OMCI has a PUSH_ANI rule.
+	 */
+	for (pass = 0; pass < 2U; pass++)
+	for_each_set_bit(bvid, cand_bvids, VLAN_VID_MASK) {
+		struct zx279133_l2br_slot cand = {};
+		struct zte_pon_l2br_port_info uc_info = {};
+		unsigned int uc_pon_cnt = 0, mc_pon_cnt = 0;
+		bool have_lan_vid = false;
+		bool pon_untag_pvid = false;
+		u16 detail_vid = bvid;
+		u8 rej = ZX279133_L2BR_REJ_NONE;
+
+		if (netdev_master_upper_dev_get_rcu(pon_ndev) == br) {
+			struct bridge_vlan_info pvinfo;
+
+			if (!br_vlan_get_info_rcu(pon_ndev, bvid, &pvinfo) &&
+			    (pvinfo.flags & (BRIDGE_VLAN_INFO_PVID |
+					     BRIDGE_VLAN_INFO_UNTAGGED)) ==
+				    (BRIDGE_VLAN_INFO_PVID |
+				     BRIDGE_VLAN_INFO_UNTAGGED))
+				pon_untag_pvid = true;
+		}
+		if ((pass == 0 && pon_untag_pvid) ||
+		    (pass == 1 && !pon_untag_pvid))
+			continue;
+
+		cand.br_ifindex = br->ifindex;
+		cand.br_vid = bvid;
+		cand.vlan_filtered = true;
+
+		for_each_netdev_rcu(&init_net, sl) {
+			struct bridge_vlan_info vinfo;
+			struct net_device *base_dev = NULL, *real_dev;
+			u16 flags;
+			u8 hw_port = 0;
+
+			if (netdev_master_upper_dev_get_rcu(sl) != br ||
+			    br_vlan_get_info_rcu(sl, bvid, &vinfo))
+				continue;
+			flags = vinfo.flags &
+				(BRIDGE_VLAN_INFO_PVID |
+				 BRIDGE_VLAN_INFO_UNTAGGED);
+			if (sl == pon_ndev) {
+				struct zte_pon_l2br_port_info pinfo = {};
+				int hret;
+
+				if (!netif_running(sl) ||
+				    br_port_flag_is_set(sl, BR_ISOLATED)) {
+					rej = ZX279133_L2BR_REJ_PON_PORT_INVALID;
+					break;
+				}
+				if (flags == (BRIDGE_VLAN_INFO_PVID |
+					      BRIDGE_VLAN_INFO_UNTAGGED)) {
+					if (!br_port_flag_is_set(sl, BR_LEARNING)) {
+						rej = ZX279133_L2BR_REJ_PON_PORT_INVALID;
+						break;
+					}
+					if (info_hook(0, 0, false, &pinfo) ||
+					    pinfo.mcast_only ||
+					    pinfo.wire_vid < 1 ||
+					    pinfo.wire_vid >= VLAN_VID_MASK) {
+						rej = ZX279133_L2BR_REJ_PON_OMCI_UNMAPPED;
+						break;
+					}
+					if (++uc_pon_cnt > 1) {
+						rej = ZX279133_L2BR_REJ_MULTI_PON_PORTS;
+						break;
+					}
+					cand.pon_ifindex = sl->ifindex;
+					uc_info = pinfo;
+					continue;
+				}
+				if (flags != 0) {
+					rej = ZX279133_L2BR_REJ_PON_PORT_INVALID;
+					break;
+				}
+				hret = info_hook(bvid, 0, false, &pinfo);
+				if (!br_port_flag_is_set(sl, BR_LEARNING) ||
+				    (!hret && pinfo.mcast_only)) {
+					u16 mvid = (!hret &&
+						    pinfo.wire_vid >= 1 &&
+						    pinfo.wire_vid < VLAN_VID_MASK) ?
+						   pinfo.wire_vid : bvid;
+
+					__set_bit(bvid, extra_vlans);
+					__set_bit(mvid, extra_vlans);
+					if (++mc_pon_cnt > 1) {
+						rej = ZX279133_L2BR_REJ_MULTI_PON_PORTS;
+						break;
+					}
+					cand.mcast_pon_ifindex = sl->ifindex;
+					cand.mcast_vid = mvid;
+					continue;
+				}
+				if (hret) {
+					rej = ZX279133_L2BR_REJ_PON_OMCI_UNMAPPED;
+					break;
+				}
+				if (++uc_pon_cnt > 1) {
+					rej = ZX279133_L2BR_REJ_MULTI_PON_PORTS;
+					break;
+				}
+				cand.pon_ifindex = sl->ifindex;
+				uc_info = pinfo;
+				continue;
+			}
+			if (is_vlan_dev(sl) &&
+			    vlan_dev_real_dev(sl) == pon_ndev) {
+				struct zte_pon_l2br_port_info pinfo = {};
+				u16 v = vlan_dev_vlan_id(sl);
+				u8 pcp;
+				int hret;
+
+				detail_vid = v;
+				if (!netif_running(sl) ||
+				    br_port_flag_is_set(sl, BR_ISOLATED) ||
+				    vlan_dev_vlan_proto(sl) != htons(ETH_P_8021Q) ||
+				    v < 1 || v >= VLAN_VID_MASK ||
+				    flags != (BRIDGE_VLAN_INFO_PVID |
+					      BRIDGE_VLAN_INFO_UNTAGGED)) {
+					rej = ZX279133_L2BR_REJ_PON_PORT_INVALID;
+					break;
+				}
+				pcp = (vlan_dev_get_egress_qos_mask(sl, 0) &
+				       VLAN_PRIO_MASK) >> VLAN_PRIO_SHIFT;
+				hret = info_hook(v, pcp, pcp != 0, &pinfo);
+				if (!br_port_flag_is_set(sl, BR_LEARNING) ||
+				    (!hret && pinfo.mcast_only)) {
+					u16 mvid = (!hret &&
+						    pinfo.wire_vid >= 1 &&
+						    pinfo.wire_vid < VLAN_VID_MASK) ?
+						   pinfo.wire_vid : v;
+
+					__set_bit(v, extra_vlans);
+					__set_bit(mvid, extra_vlans);
+					if (++mc_pon_cnt > 1) {
+						rej = ZX279133_L2BR_REJ_MULTI_PON_PORTS;
+						break;
+					}
+					cand.mcast_pon_ifindex = sl->ifindex;
+					cand.mcast_vid = mvid;
+					continue;
+				}
+				if (hret) {
+					rej = ZX279133_L2BR_REJ_PON_OMCI_UNMAPPED;
+					break;
+				}
+				if (++uc_pon_cnt > 1) {
+					rej = ZX279133_L2BR_REJ_MULTI_PON_PORTS;
+					break;
+				}
+				cand.pon_ifindex = sl->ifindex;
+				uc_info = pinfo;
+				continue;
+			}
+			if (br_port_flag_is_set(sl, BR_ISOLATED))
+				continue;
+			if (!is_vlan_dev(sl) && netif_running(sl) &&
+			    !zx279133_multi_dev_hw_port(eth, sl, &hw_port,
+							&base_dev) &&
+			    sl == base_dev &&
+			    !zx279133_is_pon_hw_port(eth, hw_port) &&
+			    hw_port >= 1 && hw_port <= 6 &&
+			    !(wan_mask & BIT(hw_port))) {
+				if (cand.lan_port_mask & BIT(hw_port)) {
+					rej = ZX279133_L2BR_REJ_LAN_VLAN_INVALID;
+					detail_vid = hw_port;
+					break;
+				}
+				if (flags == (BRIDGE_VLAN_INFO_PVID |
+					      BRIDGE_VLAN_INFO_UNTAGGED)) {
+					cand.lan_untag_mask |= BIT(hw_port);
+					cand.lan_port_mask |= BIT(hw_port);
+				} else if (!(flags & BRIDGE_VLAN_INFO_UNTAGGED)) {
+					if (have_lan_vid &&
+					    (cand.lan_vid != bvid || cand.lan_pcp != 0)) {
+						rej = ZX279133_L2BR_REJ_LAN_VLAN_INVALID;
+						detail_vid = bvid;
+						break;
+					}
+					have_lan_vid = true;
+					cand.lan_vid = bvid;
+					cand.lan_pcp = 0;
+					cand.lan_tci = bvid & 0x0fffU;
+					if (flags & BRIDGE_VLAN_INFO_PVID)
+						cand.lan_untag_mask |= BIT(hw_port);
+					cand.lan_tag_mask |= BIT(hw_port);
+					cand.lan_port_mask |= BIT(hw_port);
+				} else {
+					rej = ZX279133_L2BR_REJ_LAN_VLAN_INVALID;
+					detail_vid = hw_port;
+					break;
+				}
+				continue;
+			}
+			real_dev = is_vlan_dev(sl) ? vlan_dev_real_dev(sl) : NULL;
+			if (real_dev && netif_running(sl) && netif_running(real_dev) &&
+			    !zx279133_multi_dev_hw_port(eth, real_dev, &hw_port,
+							&base_dev) &&
+			    real_dev == base_dev &&
+			    !zx279133_is_pon_hw_port(eth, hw_port) &&
+			    hw_port >= 1 && hw_port <= 6 &&
+			    !(wan_mask & BIT(hw_port))) {
+				u16 lv = vlan_dev_vlan_id(sl);
+				u8 lpcp = (vlan_dev_get_egress_qos_mask(sl, 0) &
+					   VLAN_PRIO_MASK) >> VLAN_PRIO_SHIFT;
+
+				if (vlan_dev_vlan_proto(sl) != htons(ETH_P_8021Q) ||
+				    lv < 1 || lv >= VLAN_VID_MASK ||
+				    flags != (BRIDGE_VLAN_INFO_PVID |
+					      BRIDGE_VLAN_INFO_UNTAGGED) ||
+				    (cand.lan_port_mask & BIT(hw_port)) ||
+				    hw_port >= ARRAY_SIZE(cand.lan_subif_idx) ||
+				    (have_lan_vid && (cand.lan_vid != lv ||
+						      cand.lan_pcp != lpcp))) {
+					rej = ZX279133_L2BR_REJ_LAN_VLAN_INVALID;
+					detail_vid = lv;
+					break;
+				}
+				have_lan_vid = true;
+				cand.lan_vid = lv;
+				cand.lan_pcp = lpcp;
+				cand.lan_tci = ((u16)(lpcp & 7U) << 13) | (lv & 0x0fffU);
+				cand.lan_tag_mask |= BIT(hw_port);
+				cand.lan_port_mask |= BIT(hw_port);
+				cand.lan_subif_idx[hw_port] = sl->ifindex;
+			}
+		}
+
+		if (!rej && !uc_pon_cnt && mc_pon_cnt)
+			continue;
+		if (!rej && uc_pon_cnt != 1)
+			rej = ZX279133_L2BR_REJ_PON_PORT_INVALID;
+		if (!rej && !cand.lan_port_mask)
+			rej = ZX279133_L2BR_REJ_NO_LAN_PORTS;
+		if (!rej && *cnt >= ZX279133_MAX_L2_PON_BRIDGES)
+			rej = ZX279133_L2BR_REJ_SLOTS_FULL;
+		if (rej) {
+			zx279133_l2br_record_diag(diags, diag_cnt, br->ifindex,
+						  bvid, true, rej, detail_vid);
+			continue;
+		}
+		cand.vid = uc_info.uni_vid ? uc_info.uni_vid : uc_info.wire_vid;
+		cand.uni_vid = uc_info.uni_vid;
+		cand.wire_vid = uc_info.wire_vid;
+		cand.pon_pcp = uc_info.pon_pcp & 7U;
+		cand.pon_tci = ((u16)cand.pon_pcp << 13) |
+			       (cand.wire_vid & 0x0fffU);
+		cand.gem_id = uc_info.gem_id;
+		cand.usch_qid = uc_info.usch_qid;
+		cand.tcont_idx = uc_info.tcont_idx;
+		cand.vlan_act = uc_info.vlan_act;
+		cand.has_pon = true;
+		cand.terminates_l3 =
+			zx279133_br_domain_terminates_l3_rcu(br, bvid, true);
+		cand.active = true;
+		if (zx279133_l2br_slot_conflicts(slots, *cnt, &cand)) {
+			zx279133_l2br_record_diag(
+				diags, diag_cnt, br->ifindex, bvid, true,
+				ZX279133_L2BR_REJ_SLOT_CONFLICT, cand.wire_vid);
+			continue;
+		}
+		slots[(*cnt)++] = cand;
+	}
+}
+
+static void zx279133_l2br_discover_local_unfiltered(
+	struct zx279133_eth *eth, struct net_device *br,
+	struct net_device *pon_ndev, unsigned long wan_mask,
+	struct zx279133_l2br_slot slots[ZX279133_MAX_L2_PON_BRIDGES], u8 *cnt)
+{
+	struct zx279133_l2br_slot cand = {};
+	struct net_device *sl;
+	bool have_lan_vid = false;
+
+	if (*cnt >= ZX279133_MAX_L2_PON_BRIDGES ||
+	    zx279133_l2br_domain_active(slots, *cnt, br->ifindex, 0))
+		return;
+
+	cand.br_ifindex = br->ifindex;
+	for_each_netdev_rcu(&init_net, sl) {
+		struct net_device *base_dev = NULL, *real_dev;
+		u8 hw_port = 0;
+
+		if (netdev_master_upper_dev_get_rcu(sl) != br)
+			continue;
+		if (pon_ndev &&
+		    (sl == pon_ndev ||
+		     (is_vlan_dev(sl) && vlan_dev_real_dev(sl) == pon_ndev)))
+			continue;
+		if (br_port_flag_is_set(sl, BR_ISOLATED))
+			continue;
+		if (!is_vlan_dev(sl)) {
+			if (netif_running(sl) &&
+			    !zx279133_multi_dev_hw_port(eth, sl, &hw_port,
+							&base_dev) &&
+			    sl == base_dev &&
+			    !zx279133_is_pon_hw_port(eth, hw_port) &&
+			    hw_port >= 1 && hw_port <= 6 &&
+			    !(wan_mask & BIT(hw_port))) {
+				if (cand.lan_port_mask & BIT(hw_port))
+					return;
+				cand.lan_untag_mask |= BIT(hw_port);
+				cand.lan_port_mask |= BIT(hw_port);
+			}
+			continue;
+		}
+		real_dev = vlan_dev_real_dev(sl);
+		if (real_dev && netif_running(sl) && netif_running(real_dev) &&
+		    !zx279133_multi_dev_hw_port(eth, real_dev, &hw_port,
+						&base_dev) &&
+		    real_dev == base_dev &&
+		    !zx279133_is_pon_hw_port(eth, hw_port) &&
+		    hw_port >= 1 && hw_port <= 6 &&
+		    !(wan_mask & BIT(hw_port))) {
+			u16 lv = vlan_dev_vlan_id(sl);
+			u8 lpcp = (vlan_dev_get_egress_qos_mask(sl, 0) &
+				   VLAN_PRIO_MASK) >> VLAN_PRIO_SHIFT;
+
+			if (vlan_dev_vlan_proto(sl) != htons(ETH_P_8021Q) ||
+			    lv < 1 || lv >= VLAN_VID_MASK ||
+			    (cand.lan_port_mask & BIT(hw_port)) ||
+			    hw_port >= ARRAY_SIZE(cand.lan_subif_idx) ||
+			    (have_lan_vid && (cand.lan_vid != lv ||
+					      cand.lan_pcp != lpcp)))
+				return;
+			have_lan_vid = true;
+			cand.lan_vid = lv;
+			cand.lan_pcp = lpcp;
+			cand.lan_tci = ((u16)(lpcp & 7U) << 13) | (lv & 0x0fffU);
+			cand.lan_tag_mask |= BIT(hw_port);
+			cand.lan_port_mask |= BIT(hw_port);
+			cand.lan_subif_idx[hw_port] = sl->ifindex;
+		}
+	}
+
+	if (hweight32(cand.lan_port_mask) < 2U)
+		return;
+	cand.has_pon = false;
+	cand.terminates_l3 = zx279133_br_domain_terminates_l3_rcu(br, 0, false);
+	cand.active = true;
+	if (zx279133_l2br_slot_conflicts(slots, *cnt, &cand))
+		return;
+	slots[(*cnt)++] = cand;
+}
+
+static void zx279133_l2br_discover_local_vlan_filtered(
+	struct zx279133_eth *eth, struct net_device *br,
+	struct net_device *pon_ndev, unsigned long wan_mask,
+	struct zx279133_l2br_slot slots[ZX279133_MAX_L2_PON_BRIDGES],
+	u8 *cnt, unsigned long *cand_bvids)
+{
+	struct net_device *sl;
+	u16 br_proto = 0, bvid;
+
+	if (*cnt >= ZX279133_MAX_L2_PON_BRIDGES ||
+	    br_vlan_get_proto(br, &br_proto) || br_proto != ETH_P_8021Q)
+		return;
+	bitmap_zero(cand_bvids, VLAN_N_VID);
+
+	for_each_netdev_rcu(&init_net, sl) {
+		struct bridge_vlan_info vinfo;
+		struct net_device *base_dev = NULL, *chk_dev;
+		u8 hw_port = 0;
+
+		if (netdev_master_upper_dev_get_rcu(sl) != br ||
+		    !netif_running(sl) ||
+		    br_port_flag_is_set(sl, BR_ISOLATED))
+			continue;
+		if (pon_ndev &&
+		    (sl == pon_ndev ||
+		     (is_vlan_dev(sl) && vlan_dev_real_dev(sl) == pon_ndev)))
+			continue;
+		chk_dev = is_vlan_dev(sl) ? vlan_dev_real_dev(sl) : sl;
+		if (!chk_dev || !netif_running(chk_dev) ||
+		    zx279133_multi_dev_hw_port(eth, chk_dev, &hw_port,
+					       &base_dev) ||
+		    chk_dev != base_dev ||
+		    zx279133_is_pon_hw_port(eth, hw_port) ||
+		    hw_port < 1 || hw_port > 6 || (wan_mask & BIT(hw_port)))
+			continue;
+		for (bvid = 1; bvid < VLAN_VID_MASK; bvid++) {
+			if (!br_vlan_get_info_rcu(sl, bvid, &vinfo))
+				__set_bit(bvid, cand_bvids);
+		}
+	}
+
+	for_each_set_bit(bvid, cand_bvids, VLAN_VID_MASK) {
+		struct zx279133_l2br_slot cand = {};
+		bool have_lan_vid = false, invalid = false;
+
+		if (*cnt >= ZX279133_MAX_L2_PON_BRIDGES)
+			break;
+		if (zx279133_l2br_domain_active(slots, *cnt, br->ifindex, bvid))
+			continue;
+
+		cand.br_ifindex = br->ifindex;
+		cand.br_vid = bvid;
+		cand.vlan_filtered = true;
+
+		for_each_netdev_rcu(&init_net, sl) {
+			struct bridge_vlan_info vinfo;
+			struct net_device *base_dev = NULL, *real_dev;
+			u16 flags;
+			u8 hw_port = 0;
+
+			if (netdev_master_upper_dev_get_rcu(sl) != br ||
+			    br_vlan_get_info_rcu(sl, bvid, &vinfo))
+				continue;
+			if (pon_ndev &&
+			    (sl == pon_ndev ||
+			     (is_vlan_dev(sl) &&
+			      vlan_dev_real_dev(sl) == pon_ndev)))
+				continue;
+			if (br_port_flag_is_set(sl, BR_ISOLATED))
+				continue;
+
+			flags = vinfo.flags &
+				(BRIDGE_VLAN_INFO_PVID |
+				 BRIDGE_VLAN_INFO_UNTAGGED);
+			if (!is_vlan_dev(sl) && netif_running(sl) &&
+			    !zx279133_multi_dev_hw_port(eth, sl, &hw_port,
+							&base_dev) &&
+			    sl == base_dev &&
+			    !zx279133_is_pon_hw_port(eth, hw_port) &&
+			    hw_port >= 1 && hw_port <= 6 &&
+			    !(wan_mask & BIT(hw_port))) {
+				if (cand.lan_port_mask & BIT(hw_port)) {
+					invalid = true;
+					break;
+				}
+				if (flags == (BRIDGE_VLAN_INFO_PVID |
+					      BRIDGE_VLAN_INFO_UNTAGGED)) {
+					cand.lan_untag_mask |= BIT(hw_port);
+					cand.lan_port_mask |= BIT(hw_port);
+				} else if (!(flags & BRIDGE_VLAN_INFO_UNTAGGED)) {
+					if (have_lan_vid &&
+					    (cand.lan_vid != bvid ||
+					     cand.lan_pcp != 0)) {
+						invalid = true;
+						break;
+					}
+					have_lan_vid = true;
+					cand.lan_vid = bvid;
+					cand.lan_pcp = 0;
+					cand.lan_tci = bvid & 0x0fffU;
+					if (flags & BRIDGE_VLAN_INFO_PVID)
+						cand.lan_untag_mask |=
+							BIT(hw_port);
+					cand.lan_tag_mask |= BIT(hw_port);
+					cand.lan_port_mask |= BIT(hw_port);
+				} else {
+					invalid = true;
+					break;
+				}
+				continue;
+			}
+			real_dev = is_vlan_dev(sl) ? vlan_dev_real_dev(sl) : NULL;
+			if (real_dev && netif_running(sl) &&
+			    netif_running(real_dev) &&
+			    !zx279133_multi_dev_hw_port(eth, real_dev, &hw_port,
+							&base_dev) &&
+			    real_dev == base_dev &&
+			    !zx279133_is_pon_hw_port(eth, hw_port) &&
+			    hw_port >= 1 && hw_port <= 6 &&
+			    !(wan_mask & BIT(hw_port))) {
+				u16 lv = vlan_dev_vlan_id(sl);
+				u8 lpcp = (vlan_dev_get_egress_qos_mask(sl, 0) &
+					   VLAN_PRIO_MASK) >> VLAN_PRIO_SHIFT;
+
+				if (vlan_dev_vlan_proto(sl) != htons(ETH_P_8021Q) ||
+				    lv < 1 || lv >= VLAN_VID_MASK ||
+				    flags != (BRIDGE_VLAN_INFO_PVID |
+					      BRIDGE_VLAN_INFO_UNTAGGED) ||
+				    (cand.lan_port_mask & BIT(hw_port)) ||
+				    hw_port >= ARRAY_SIZE(cand.lan_subif_idx) ||
+				    (have_lan_vid && (cand.lan_vid != lv ||
+						      cand.lan_pcp != lpcp))) {
+					invalid = true;
+					break;
+				}
+				have_lan_vid = true;
+				cand.lan_vid = lv;
+				cand.lan_pcp = lpcp;
+				cand.lan_tci = ((u16)(lpcp & 7U) << 13) |
+					       (lv & 0x0fffU);
+				cand.lan_tag_mask |= BIT(hw_port);
+				cand.lan_port_mask |= BIT(hw_port);
+				cand.lan_subif_idx[hw_port] = sl->ifindex;
+			}
+		}
+
+		if (invalid || hweight32(cand.lan_port_mask) < 2U)
+			continue;
+		cand.has_pon = false;
+		cand.terminates_l3 =
+			zx279133_br_domain_terminates_l3_rcu(br, bvid, true);
+		cand.active = true;
+		if (zx279133_l2br_slot_conflicts(slots, *cnt, &cand))
+			continue;
+		slots[(*cnt)++] = cand;
+	}
+}
+
+static void zx279133_l2br_discover_slots(
+	struct zx279133_eth *eth,
+	struct zx279133_l2br_slot slots[ZX279133_MAX_L2_PON_BRIDGES],
+	u8 *active_cnt, unsigned long *extra_vlans, unsigned long *scratch_bvids,
+	struct zx279133_l2br_diag diags[ZX279133_MAX_L2BR_DIAGS],
+	u8 *diag_cnt)
+{
+	int (*info_hook)(u16, u8, bool, struct zte_pon_l2br_port_info *);
+	struct net_device *pon_ndev, *br;
+	unsigned long wan_mask;
+	u8 cnt = 0;
+
+	memset(slots, 0, sizeof(*slots) * ZX279133_MAX_L2_PON_BRIDGES);
+	memset(diags, 0, sizeof(*diags) * ZX279133_MAX_L2BR_DIAGS);
+	*active_cnt = 0;
+	*diag_cnt = 0;
+	if (!eth || !eth->multi_port_mode || !READ_ONCE(eth->vid_key_active))
+		return;
+
+	wan_mask = READ_ONCE(eth->multi_wan_ports);
+	pon_ndev = eth->has_pon_port ? READ_ONCE(eth->pon_ndev) : NULL;
+	info_hook = eth->has_pon_port ? READ_ONCE(zx279133_pon_l2br_info_hook) :
+					NULL;
+
+	rcu_read_lock();
+	/*
+	 * Pass A: prioritize PON optical L2 bridges (has_pon = true) so optical
+	 * WAN/IPTV/FTTH bridges always claim hardware slots 0..N-1 first.
+	 */
+	if (eth->has_pon_port) {
+		if (pon_ndev && netif_running(pon_ndev) && info_hook) {
+			for_each_netdev_rcu(&init_net, br) {
+				if (!netif_is_bridge_master(br) ||
+				    !netif_running(br))
+					continue;
+				if (br_vlan_enabled(br))
+					zx279133_l2br_discover_vlan_filtered(
+						eth, br, pon_ndev, wan_mask,
+						info_hook, slots, &cnt,
+						extra_vlans, scratch_bvids,
+						diags, diag_cnt);
+				else
+					zx279133_l2br_discover_unfiltered(
+						eth, br, pon_ndev, wan_mask,
+						info_hook, slots, &cnt,
+						extra_vlans, diags, diag_cnt);
+			}
+		} else if (pon_ndev) {
+			for_each_netdev_rcu(&init_net, br) {
+				if (netif_is_bridge_master(br) &&
+				    netif_running(br) &&
+				    netdev_has_upper_dev_all_rcu(pon_ndev, br)) {
+					zx279133_l2br_record_diag(
+						diags, diag_cnt, br->ifindex, 0,
+						br_vlan_enabled(br),
+						ZX279133_L2BR_REJ_PON_UNREADY,
+						0);
+				}
+			}
+		}
+	}
+
+	/*
+	 * Pass B: allocate remaining D-13 v2 slots to local wired LAN bridges
+	 * (has_pon = false, >= 2 wired LAN ports), including br-lan when PON is
+	 * unplugged/unregistered (Issue #59) or on pure Ethernet setups.
+	 */
+	for_each_netdev_rcu(&init_net, br) {
+		if (cnt >= ZX279133_MAX_L2_PON_BRIDGES)
+			break;
+		if (!netif_is_bridge_master(br) || !netif_running(br))
+			continue;
+		if (br_vlan_enabled(br))
+			zx279133_l2br_discover_local_vlan_filtered(
+				eth, br, pon_ndev, wan_mask, slots, &cnt,
+				scratch_bvids);
+		else
+			zx279133_l2br_discover_local_unfiltered(
+				eth, br, pon_ndev, wan_mask, slots, &cnt);
+	}
+	rcu_read_unlock();
+	*active_cnt = cnt;
+}
+
+void zx279133_nppt_l2br_obs_flush(struct zte_nppt *np)
+{
+	struct zx279133_eth *eth = np ? READ_ONCE(np->eth) : NULL;
+	unsigned int i;
+
+	if (!eth)
+		return;
+	for (i = 0; i < ZX279133_L2BR_OBS_CACHE_SZ; i++)
+		WRITE_ONCE(eth->l2br_obs_cache[i].stamp, 0UL);
+}
+
+static void zx279133_l2br_sync_locked(struct zte_nppt *np, int reset_status)
+{
+	struct zx279133_eth *eth = np->eth;
+	struct zx279133_l2br_slot next_slots[ZX279133_MAX_L2_PON_BRIDGES];
+	struct zx279133_l2br_diag next_diags[ZX279133_MAX_L2BR_DIAGS];
+	unsigned long *vbuf;
+	unsigned long *next_l2br, *merged, *scratch_bvids;
+	unsigned int k;
+	u8 next_cnt = 0, next_pon_cnt = 0, diag_cnt = 0, target;
+
+	if (!eth || !eth->multi_port_mode || !eth->hardware_prepared)
+		return;
+
+	vbuf = kcalloc(BITS_TO_LONGS(VLAN_N_VID) * 3U, sizeof(*vbuf),
+		       GFP_KERNEL);
+	if (!vbuf)
+		return;
+	next_l2br = vbuf;
+	merged = vbuf + BITS_TO_LONGS(VLAN_N_VID);
+	scratch_bvids = vbuf + BITS_TO_LONGS(VLAN_N_VID) * 2U;
+
+	zx279133_l2br_discover_slots(eth, next_slots, &next_cnt,
+				     next_l2br, scratch_bvids,
+				     next_diags, &diag_cnt);
+	for (k = 0; k < ZX279133_MAX_L2_PON_BRIDGES; k++) {
+		const struct zx279133_l2br_slot *s = &next_slots[k];
+
+		if (!s->active)
+			continue;
+		if (s->has_pon) {
+			next_pon_cnt++;
+			if (s->wire_vid >= 1 && s->wire_vid < VLAN_VID_MASK)
+				__set_bit(s->wire_vid, next_l2br);
+			if (s->uni_vid >= 1 && s->uni_vid < VLAN_VID_MASK)
+				__set_bit(s->uni_vid, next_l2br);
+			if (s->mcast_vid >= 1 && s->mcast_vid < VLAN_VID_MASK)
+				__set_bit(s->mcast_vid, next_l2br);
+		}
+		if (s->lan_vid >= 1 && s->lan_vid < VLAN_VID_MASK)
+			__set_bit(s->lan_vid, next_l2br);
+	}
+
+	if (!bitmap_equal(next_l2br, np->l2br_vlans, VLAN_N_VID)) {
+		bitmap_or(merged, np->lan_vlans, np->wan_vlans, VLAN_N_VID);
+		bitmap_or(merged, merged, next_l2br, VLAN_N_VID);
+		if (!zx279133_vlan_config_apply(np, merged)) {
+			bitmap_copy(np->l2br_vlans, next_l2br, VLAN_N_VID);
+		} else {
+			if (next_cnt)
+				zx279133_l2br_record_diag(
+					next_diags, &diag_cnt,
+					next_slots[0].br_ifindex,
+					next_slots[0].br_vid,
+					next_slots[0].vlan_filtered,
+					ZX279133_L2BR_REJ_HW_VLAN_APPLY, 0);
+			memset(next_slots, 0, sizeof(next_slots));
+			next_cnt = 0;
+			next_pon_cnt = 0;
+		}
+	}
+
+	memcpy(eth->l2br_diags, next_diags, sizeof(eth->l2br_diags));
+	WRITE_ONCE(eth->l2br_diag_count, diag_cnt);
+
+	if (memcmp(eth->l2br_slots, next_slots, sizeof(eth->l2br_slots)) ||
+	    READ_ONCE(eth->l2br_active_count) != next_cnt ||
+	    READ_ONCE(eth->l2br_pon_active_count) != next_pon_cnt) {
+		local_bh_disable();
+		raw_write_seqcount_begin(&eth->l2br_seq);
+		memcpy(eth->l2br_slots, next_slots, sizeof(eth->l2br_slots));
+		WRITE_ONCE(eth->l2br_active_count, next_cnt);
+		WRITE_ONCE(eth->l2br_pon_active_count, next_pon_cnt);
+		raw_write_seqcount_end(&eth->l2br_seq);
+		local_bh_enable();
+		zx279133_nppt_l2br_obs_flush(np);
+	}
+
+	target = zx279133_multi_active_wan_port(eth);
+	if (target != READ_ONCE(eth->active_global_wan_port)) {
+		bool can_switch = (reset_status == 0) ||
+				  (reset_status > 0 &&
+				   !zx279133_flow_offload_reset(eth));
+
+		if (can_switch) {
+			if (!zx279133_multi_sync_port_modes(eth, target))
+				zx279133_np_set_global_wan_port(eth, target);
+		}
+	} else {
+		(void)zx279133_multi_sync_port_modes(eth, target);
+	}
+	zx279133_program_spa_uc_macs(eth);
+	(void)zx279133_np_l2br_runtime_sync(eth);
+	zx279133_hosts_l2br_sync(np->hosts);
+	zx279133_tun_schedule_refresh(eth);
+	kfree(vbuf);
+}
+
+void zx279133_nppt_wan_port_sync(struct zx279133_eth *eth)
+{
+	struct zte_nppt *np;
+
+	if (!eth || !eth->flow_offload)
+		return;
+	np = eth->flow_offload;
+	mutex_lock(&np->access);
+	if (np->eth == eth) {
+		mutex_lock(&eth->datapath_lock);
+		if (eth->multi_port_mode && eth->hardware_prepared)
+			zx279133_l2br_sync_locked(np, 1);
+		mutex_unlock(&eth->datapath_lock);
+	}
+	mutex_unlock(&np->access);
+}
+
+void zx279133_nppt_l2br_fdb_sync(struct zte_nppt *np)
+{
+	struct zx279133_eth *eth;
+
+	if (!np)
+		return;
+	mutex_lock(&np->access);
+	eth = np->eth;
+	if (eth) {
+		mutex_lock(&eth->datapath_lock);
+		if (eth->multi_port_mode && eth->hardware_prepared)
+			zx279133_hosts_l2br_sync(np->hosts);
+		mutex_unlock(&eth->datapath_lock);
+	}
+	mutex_unlock(&np->access);
+}
+
+/*
+ * Lockless RCU bridge FDB lookup via ndo_fill_forward_path() (no ASSERT_RTNL).
+ * Also filters out local bridge and enslaved port MACs (BR_FDB_LOCAL entries
+ * have f->dst == NULL or f->dst->dev->dev_addr == addr) so router/port local
+ * addresses are never backfilled into hardware SDT 9 as external targets.
+ */
+static struct net_device *
+zx279133_br_fdb_find_port_rcu(struct net_device *br_dev,
+			      const u8 *addr, u16 vid)
+{
+	struct net_device_path_ctx ctx = {};
+	struct net_device_path path = {};
+	struct net_device *port_dev;
+
+	if (!br_dev || !netif_is_bridge_master(br_dev) ||
+	    !br_dev->netdev_ops || !br_dev->netdev_ops->ndo_fill_forward_path ||
+	    !is_valid_ether_addr(addr) ||
+	    ether_addr_equal(addr, br_dev->dev_addr))
+		return NULL;
+
+	ctx.dev = br_dev;
+	ether_addr_copy(ctx.daddr, addr);
+	if (vid && br_vlan_enabled(br_dev)) {
+		u16 br_proto = 0;
+
+		if (br_vlan_get_proto(br_dev, &br_proto))
+			return NULL;
+		ctx.num_vlans = 1;
+		ctx.vlan[0].id = vid;
+		ctx.vlan[0].proto = htons(br_proto);
+	}
+	if (br_dev->netdev_ops->ndo_fill_forward_path(&ctx, &path) < 0 ||
+	    !ctx.dev || ctx.dev == br_dev)
+		return NULL;
+	port_dev = dev_get_by_index_rcu(dev_net(br_dev), ctx.dev->ifindex);
+	if (!port_dev || port_dev == br_dev ||
+	    ether_addr_equal(addr, port_dev->dev_addr))
+		return NULL;
+	return port_dev;
+}
+
+bool zx279133_nppt_l2br_resolve_port(struct zte_nppt *np, int br_ifindex,
+				     u16 br_vid, int port_ifindex,
+				     bool allow_nolearn,
+				     u16 *npu_port, u8 *br_bit)
+{
+	struct zx279133_eth *eth = np ? np->eth : NULL;
+	struct zx279133_l2br_slot snap;
+	struct net_device *dev, *master, *pon_ndev, *base_dev = NULL;
+	unsigned int k, match_k = 0, seq;
+	bool found, ok = false;
+	u8 hw_port = 0;
+
+	if (!eth || !eth->multi_port_mode ||
+	    !READ_ONCE(eth->l2br_active_count) ||
+	    br_ifindex <= 0 || port_ifindex <= 0)
+		return false;
+
+	do {
+		found = false;
+		seq = read_seqcount_begin(&eth->l2br_seq);
+		for (k = 0; k < ZX279133_MAX_L2_PON_BRIDGES; k++) {
+			if (eth->l2br_slots[k].active &&
+			    eth->l2br_slots[k].br_ifindex == br_ifindex &&
+			    eth->l2br_slots[k].br_vid == br_vid) {
+				snap = eth->l2br_slots[k];
+				match_k = k;
+				found = true;
+				break;
+			}
+		}
+	} while (read_seqcount_retry(&eth->l2br_seq, seq));
+	if (!found)
+		return false;
+
+	rcu_read_lock();
+	dev = dev_get_by_index_rcu(&init_net, port_ifindex);
+	if (!dev || !netif_running(dev) || !netif_carrier_ok(dev) ||
+	    br_port_flag_is_set(dev, BR_ISOLATED) ||
+	    (!allow_nolearn && !br_port_flag_is_set(dev, BR_LEARNING)))
+		goto out_rcu;
+	master = netdev_master_upper_dev_get_rcu(dev);
+	if (!master || master->ifindex != br_ifindex || !netif_running(master))
+		goto out_rcu;
+
+	pon_ndev = READ_ONCE(eth->pon_ndev);
+	if (snap.has_pon && port_ifindex == snap.pon_ifindex && pon_ndev &&
+	    netif_running(pon_ndev) && netif_carrier_ok(pon_ndev)) {
+		*npu_port = 0U;
+		*br_bit = (u8)BIT(match_k);
+		ok = true;
+	} else if (!is_vlan_dev(dev) &&
+		   !zx279133_multi_dev_hw_port(eth, dev, &hw_port, &base_dev) &&
+		   dev == base_dev &&
+		   hw_port < ARRAY_SIZE(snap.lan_subif_idx) &&
+		   !snap.lan_subif_idx[hw_port] &&
+		   (snap.lan_port_mask & BIT(hw_port))) {
+		*npu_port = hw_port;
+		*br_bit = (u8)BIT(match_k);
+		ok = true;
+	} else if (is_vlan_dev(dev)) {
+		struct net_device *real_dev = vlan_dev_real_dev(dev);
+
+		if (real_dev && netif_running(real_dev) &&
+		    netif_carrier_ok(real_dev) &&
+		    !zx279133_multi_dev_hw_port(eth, real_dev, &hw_port,
+						&base_dev) &&
+		    real_dev == base_dev &&
+		    hw_port < ARRAY_SIZE(snap.lan_subif_idx) &&
+		    (snap.lan_tag_mask & BIT(hw_port)) &&
+		    snap.lan_subif_idx[hw_port] == port_ifindex) {
+			*npu_port = hw_port;
+			*br_bit = (u8)BIT(match_k);
+			ok = true;
+		}
+	}
+out_rcu:
+	rcu_read_unlock();
+	return ok;
+}
+
+/*
+ * Must be called under rcu_read_lock(). Returns true when (br_dev, br_vid)
+ * belongs to a pure L2 bridge domain (either hardware-offloaded via D-13 v2
+ * or software-bridged optical domain) with zero L3 host router termination on
+ * that bridge/VLAN, so FDB learn/ageing events on it never invalidate
+ * unrelated L3 flowtable entries.
+ */
+bool zx279133_nppt_fdb_is_pure_l2br(struct zte_nppt *np,
+				    struct net_device *br_dev,
+				    int br_ifindex, u16 br_vid)
+{
+	struct zx279133_eth *eth = np ? np->eth : NULL;
+	struct net_device *pon_ndev;
+	unsigned int k, seq;
+	bool vf, matched_slot = false, slot_l3 = true;
+
+	if (!eth || !eth->multi_port_mode || !br_dev || br_ifindex <= 0 ||
+	    !netif_is_bridge_master(br_dev))
+		return false;
+
+	vf = br_vlan_enabled(br_dev);
+	if (vf && (br_vid < 1 || br_vid >= VLAN_VID_MASK))
+		return false;
+
+	do {
+		matched_slot = false;
+		seq = read_seqcount_begin(&eth->l2br_seq);
+		for (k = 0; k < ZX279133_MAX_L2_PON_BRIDGES; k++) {
+			const struct zx279133_l2br_slot *s = &eth->l2br_slots[k];
+
+			if (s->active && s->br_ifindex == br_ifindex &&
+			    s->br_vid == (vf ? br_vid : 0U)) {
+				matched_slot = true;
+				slot_l3 = s->terminates_l3;
+				break;
+			}
+		}
+	} while (read_seqcount_retry(&eth->l2br_seq, seq));
+	if (matched_slot)
+		return !slot_l3 &&
+		       !zx279133_br_domain_terminates_l3_rcu(br_dev, br_vid, vf);
+
+	if (!eth->has_pon_port)
+		return false;
+	pon_ndev = READ_ONCE(eth->pon_ndev);
+	if (!pon_ndev || !netdev_has_upper_dev_all_rcu(pon_ndev, br_dev))
+		return false;
+	if (zx279133_br_domain_terminates_l3_rcu(br_dev, br_vid, vf))
+		return false;
+	if (!vf)
+		return true;
+
+	{
+		struct bridge_vlan_info vinfo;
+		struct net_device *sl;
+
+		if (netdev_master_upper_dev_get_rcu(pon_ndev) == br_dev &&
+		    !br_vlan_get_info_rcu(pon_ndev, br_vid, &vinfo))
+			return true;
+		for_each_netdev_rcu(&init_net, sl) {
+			if (!is_vlan_dev(sl) ||
+			    vlan_dev_real_dev(sl) != pon_ndev ||
+			    netdev_master_upper_dev_get_rcu(sl) != br_dev)
+				continue;
+			if (!br_vlan_get_info_rcu(sl, br_vid, &vinfo))
+				return true;
+		}
+	}
+	return false;
+}
+
+void zx279133_nppt_l2br_observe_skb(struct zx279133_eth *eth,
+				    struct net_device *dev,
+				    const struct sk_buff *skb)
+{
+	struct zte_nppt *np = eth ? READ_ONCE(eth->flow_offload) : NULL;
+	struct net_device *pon_ndev, *dev_base = NULL;
+	unsigned long now = jiffies ?: 1UL;
+	const struct ethhdr *eh;
+	const u8 *addrs[2];
+	unsigned int k, a, seq;
+	bool dev_is_pon = false, dev_is_lan = false;
+	u8 dev_hw_port = 0;
+
+	if (!eth || !np || !np->hosts || !dev || !skb || !eth->multi_port_mode ||
+	    !READ_ONCE(eth->l2br_active_count) ||
+	    skb->len < ETH_HLEN || skb_headlen(skb) < ETH_HLEN)
+		return;
+
+	eh = (const struct ethhdr *)skb->data;
+	addrs[0] = eh->h_source;
+	addrs[1] = eh->h_dest;
+
+	rcu_read_lock();
+	pon_ndev = eth->has_pon_port ? READ_ONCE(eth->pon_ndev) : NULL;
+	if (pon_ndev && dev == pon_ndev) {
+		dev_is_pon = true;
+	} else if (!zx279133_multi_dev_hw_port(eth, dev, &dev_hw_port,
+					       &dev_base) &&
+		   dev == dev_base && dev_hw_port >= 1 && dev_hw_port <= 6) {
+		dev_is_lan = true;
+	} else {
+		rcu_read_unlock();
+		return;
+	}
+
+	for (k = 0; k < ZX279133_MAX_L2_PON_BRIDGES; k++) {
+		struct zx279133_l2br_slot snap;
+		struct net_device *br_dev;
+		bool active;
+
+		do {
+			seq = read_seqcount_begin(&eth->l2br_seq);
+			active = eth->l2br_slots[k].active;
+			if (active)
+				snap = eth->l2br_slots[k];
+		} while (read_seqcount_retry(&eth->l2br_seq, seq));
+		if (!active || snap.br_ifindex <= 0)
+			continue;
+		if (dev_is_pon && !snap.has_pon)
+			continue;
+		if (!dev_is_pon &&
+		    (!dev_is_lan || !(snap.lan_port_mask & BIT(dev_hw_port))))
+			continue;
+
+		br_dev = dev_get_by_index_rcu(&init_net, snap.br_ifindex);
+		if (!br_dev || !netif_running(br_dev))
+			continue;
+
+		for (a = 0; a < ARRAY_SIZE(addrs); a++) {
+			struct zx279133_l2br_obs_ent *ent;
+			struct net_device *port_dev, *base_dev = NULL;
+			unsigned long st;
+			bool valid_port = false;
+			u8 hw_port = 0;
+			u64 k64;
+
+			if (!is_valid_ether_addr(addrs[a]))
+				continue;
+
+			k64 = ether_addr_to_u64(addrs[a]) |
+			      ((u64)(dev->ifindex & 0x3fffU) << 48) |
+			      ((u64)(k & 3U) << 62);
+			ent = &eth->l2br_obs_cache[hash_64(k64, 6)];
+			st = READ_ONCE(ent->stamp);
+			smp_rmb();
+			if (st && READ_ONCE(ent->key) == k64 &&
+			    READ_ONCE(ent->stamp) == st &&
+			    time_before(now, st + HZ))
+				continue;
+
+			port_dev = zx279133_br_fdb_find_port_rcu(br_dev,
+								 addrs[a],
+								 snap.br_vid);
+			if (!port_dev || !netif_running(port_dev) ||
+			    !netif_carrier_ok(port_dev) ||
+			    br_port_flag_is_set(port_dev, BR_ISOLATED) ||
+			    !br_port_flag_is_set(port_dev, BR_LEARNING))
+				continue;
+			if (snap.has_pon &&
+			    port_dev->ifindex == snap.pon_ifindex) {
+				valid_port = pon_ndev &&
+					     netif_running(pon_ndev) &&
+					     netif_carrier_ok(pon_ndev);
+			} else if (!is_vlan_dev(port_dev)) {
+				valid_port = !zx279133_multi_dev_hw_port(
+						     eth, port_dev, &hw_port,
+						     &base_dev) &&
+					     port_dev == base_dev &&
+					     hw_port < ARRAY_SIZE(snap.lan_subif_idx) &&
+					     !snap.lan_subif_idx[hw_port] &&
+					     (snap.lan_port_mask & BIT(hw_port));
+			} else {
+				struct net_device *real_dev =
+					vlan_dev_real_dev(port_dev);
+
+				valid_port = real_dev &&
+					     netif_running(real_dev) &&
+					     netif_carrier_ok(real_dev) &&
+					     !zx279133_multi_dev_hw_port(
+						     eth, real_dev, &hw_port,
+						     &base_dev) &&
+					     real_dev == base_dev &&
+					     hw_port < ARRAY_SIZE(snap.lan_subif_idx) &&
+					     (snap.lan_tag_mask & BIT(hw_port)) &&
+					     snap.lan_subif_idx[hw_port] ==
+						     port_dev->ifindex;
+			}
+			if (valid_port) {
+				zx279133_hosts_observe_l2br_mac(
+					np->hosts, snap.br_ifindex,
+					port_dev->ifindex, snap.br_vid,
+					(u8)BIT(k), addrs[a]);
+				if (READ_ONCE(ent->key) == k64) {
+					WRITE_ONCE(ent->stamp, now);
+				} else {
+					WRITE_ONCE(ent->stamp, 0UL);
+					smp_wmb();
+					WRITE_ONCE(ent->key, k64);
+					smp_wmb();
+					WRITE_ONCE(ent->stamp, now);
+				}
+			}
+		}
+	}
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL_GPL(zx279133_nppt_l2br_observe_skb);
+
+void zx279133_nppt_l2br_fdb_stats(struct zx279133_eth *eth,
+				  u16 *cache_used, u16 *hw_programmed,
+				  u16 slot_learned[ZX279133_MAX_L2_PON_BRIDGES],
+				  u16 slot_hw[ZX279133_MAX_L2_PON_BRIDGES])
+{
+	struct zte_nppt *np = eth ? eth->flow_offload : NULL;
+	int br_ifidx[ZX279133_MAX_L2_PON_BRIDGES] = {};
+	u16 br_vids[ZX279133_MAX_L2_PON_BRIDGES] = {};
+	bool active[ZX279133_MAX_L2_PON_BRIDGES] = {};
+	unsigned int k;
+
+	if (slot_learned)
+		memset(slot_learned, 0,
+		       sizeof(u16) * ZX279133_MAX_L2_PON_BRIDGES);
+	if (slot_hw)
+		memset(slot_hw, 0, sizeof(u16) * ZX279133_MAX_L2_PON_BRIDGES);
+	if (cache_used)
+		*cache_used = 0;
+	if (hw_programmed)
+		*hw_programmed = 0;
+	if (!eth || !np || !np->hosts)
+		return;
+
+	lockdep_assert_held(&eth->datapath_lock);
+	for (k = 0; k < ZX279133_MAX_L2_PON_BRIDGES; k++) {
+		active[k] = eth->l2br_slots[k].active;
+		br_ifidx[k] = eth->l2br_slots[k].br_ifindex;
+		br_vids[k] = eth->l2br_slots[k].br_vid;
+	}
+	zx279133_hosts_l2br_stats(np->hosts, br_ifidx, br_vids, active,
+				  cache_used, hw_programmed,
+				  slot_learned, slot_hw);
+}
+EXPORT_SYMBOL_GPL(zx279133_nppt_l2br_fdb_stats);
 
 /* SDT0 leases are supplier-owned. No FFE table or background worker. */
 static struct zte_nppt_vlan *zte_nppt_vlan_find(struct zte_nppt *np, u16 vid)
@@ -1607,6 +3255,26 @@ static ssize_t wan_ports_show(struct device *dev,
 
 	if (!eth)
 		return -ENODEV;
+	if (eth->multi_port_mode) {
+		unsigned long wan_mask = READ_ONCE(eth->multi_wan_ports);
+		struct net_device *pon = READ_ONCE(eth->pon_ndev);
+		unsigned int i;
+
+		if (eth->has_pon_port)
+			return sysfs_emit(buf, "%s\n", pon ? pon->name : "pon");
+
+		if (eth->ndev && (wan_mask & BIT(eth->primary_hw_port)))
+			n += sysfs_emit_at(buf, n, "%s ", eth->ndev->name);
+		for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
+			ndev = eth->phys_ports[i].ndev;
+			if (ndev && (wan_mask & BIT(eth->phys_ports[i].hw_port)))
+				n += sysfs_emit_at(buf, n, "%s ", ndev->name);
+		}
+		if (pon && (wan_mask & BIT(zx279133_tx_port)))
+			n += sysfs_emit_at(buf, n, "%s ", pon->name);
+		n += sysfs_emit_at(buf, n, "\n");
+		return n;
+	}
 	wan_vports = READ_ONCE(eth->lan_wan_vports);
 	rcu_read_lock();
 	for_each_netdev_rcu(&init_net, ndev)
@@ -1637,6 +3305,24 @@ static ssize_t wan_ports_store(struct device *dev,
 	ndev = dev_get_by_name(&init_net, name);
 	if (!ndev)
 		return -ENODEV;
+	if (eth->multi_port_mode) {
+		struct net_device *base_dev = NULL;
+		u8 hw_port = 0;
+
+		ret = zx279133_multi_dev_hw_port(eth, ndev, &hw_port, &base_dev);
+		if (!ret && eth->has_pon_port &&
+		    ((hw_port >= 1 && hw_port <= 5) || !wan)) {
+			dev_put(ndev);
+			return -EOPNOTSUPP;
+		}
+		if (!ret && wan && netif_is_bridge_port(ndev))
+			ret = -EBUSY;
+		dev_put(ndev);
+		if (ret)
+			return ret == -EBUSY ? ret : -EINVAL;
+		ret = zx279133_multi_port_wan_set(eth, hw_port, wan);
+		return ret ? ret : count;
+	}
 	ret = zx279133_flow_lan_vid(eth, ndev, &vid);
 	/* A bridged port is a LAN port. */
 	if (!ret && wan && netif_is_bridge_port(ndev))
@@ -1673,14 +3359,22 @@ static void zx279133_nppt_endpoint_cleanup(void *data)
 	list_del(&np->list);
 	mutex_lock(&np->access);
 	mutex_lock(&eth->datapath_lock);
+	local_bh_disable();
+	raw_write_seqcount_begin(&eth->l2br_seq);
+	memset(eth->l2br_slots, 0, sizeof(eth->l2br_slots));
+	WRITE_ONCE(eth->l2br_active_count, 0);
+	WRITE_ONCE(eth->l2br_pon_active_count, 0);
+	raw_write_seqcount_end(&eth->l2br_seq);
+	local_bh_enable();
 	ret = zte_nppt_detach(np);
 	np->eth = NULL;
-	eth->flow_offload = NULL;
+	WRITE_ONCE(eth->flow_offload, NULL);
 	mutex_unlock(&eth->datapath_lock);
 	mutex_unlock(&np->access);
 	if (ret)
 		list_add_tail(&np->list, &zte_nppt_quarantined);
 	mutex_unlock(&zte_nppt_devices_lock);
+	synchronize_rcu();
 	if (!ret)
 		zte_nppt_put(np);
 }
@@ -1756,6 +3450,8 @@ int zte_nppt_meter_get(struct zte_nppt *np,
 
 	if (ret)
 		return ret;
+	if (np->eth->multi_port_mode)
+		return -EOPNOTSUPP;
 	if (!meter)
 		return -EINVAL;
 	return zx279133_meter_get(&np->meters, np->eth, profile, scope, action_index, meter);
@@ -1841,6 +3537,10 @@ int zte_nppt_meter_mac_get(struct zte_nppt *np,
 			   const struct zte_nppt_plcr_profile *profile,
 			   u8 slot, bool download, struct zte_nppt_meter **out)
 {
+	if (!np || !np->eth)
+		return -ENODEV;
+	if (np->eth->multi_port_mode)
+		return -EOPNOTSUPP;
 	return zx279133_meter_mac_get(&np->meters, np->eth, profile,
 				      slot, download, out);
 }
@@ -1860,7 +3560,13 @@ EXPORT_SYMBOL_GPL(zte_nppt_mac_global_get);
 int zte_nppt_mac_global_set(struct zte_nppt *np, bool enabled)
 {
 	u32 w[4], actual[4];
-	int ret = zx279133_native_sdt128_io(np->eth, 1, 0, w, false);
+	int ret;
+
+	if (!np || !np->eth)
+		return -ENODEV;
+	if (np->eth->multi_port_mode)
+		return -EOPNOTSUPP;
+	ret = zx279133_native_sdt128_io(np->eth, 1, 0, w, false);
 
 	if (ret)
 		return ret;
@@ -1890,9 +3596,35 @@ struct zte_nppt_host *zte_nppt_host_lookup_get(struct zte_nppt *np, const u8 *ma
 	 */
 	rcu_read_lock();
 	for_each_netdev_rcu(dev_net(np->eth->ndev), bridge) {
+		u16 pvid = 0;
+
 		if (!netif_is_bridge_master(bridge))
 			continue;
-		port = br_fdb_find_port(bridge, mac, 0);
+		port = zx279133_br_fdb_find_port_rcu(bridge, mac, 0);
+		if (!port && br_vlan_enabled(bridge)) {
+			struct net_device *upper;
+			struct list_head *iter;
+
+			if (!br_vlan_get_pvid_rcu(bridge, &pvid) && pvid)
+				port = zx279133_br_fdb_find_port_rcu(bridge,
+								     mac, pvid);
+			if (!port) {
+				netdev_for_each_upper_dev_rcu(bridge, upper, iter) {
+					u16 uvid;
+
+					if (!is_vlan_dev(upper) ||
+					    !netif_running(upper))
+						continue;
+					uvid = vlan_dev_vlan_id(upper);
+					if (!uvid || uvid == pvid)
+						continue;
+					port = zx279133_br_fdb_find_port_rcu(
+						bridge, mac, uvid);
+					if (port)
+						break;
+				}
+			}
+		}
 		if (!port || !netif_running(port) || !netif_carrier_ok(port))
 			continue;
 		if (zte_nppt_dev_port(np, port, &candidate) != ZX279133_FLOW_PORT_LAN ||

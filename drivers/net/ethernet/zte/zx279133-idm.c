@@ -4,12 +4,17 @@
 #include <linux/bpf_trace.h>
 #include <linux/etherdevice.h>
 #include <linux/filter.h>
+#include <linux/hash.h>
 #include <linux/if_arp.h>
+#include <linux/if_bridge.h>
+#include <linux/icmp.h>
+#include <linux/icmpv6.h>
 #include <linux/if_vlan.h>
 #include <linux/io.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/interrupt.h>
+#include <linux/jiffies.h>
 #include <linux/prefetch.h>
 #include <linux/slab.h>
 #include <linux/tcp.h>
@@ -17,6 +22,9 @@
 #include <linux/unaligned.h>
 
 #include <net/ip.h>
+#include <net/ip_fib.h>
+#include <net/ip6_route.h>
+#include <net/route.h>
 #include <net/page_pool/helpers.h>
 #include <net/xdp.h>
 #include <net/xdp_sock_drv.h>
@@ -491,8 +499,531 @@ static bool zx279133_idm_rx_l4_valid(struct sk_buff *skb)
 	return false;
 }
 
+static bool zx279133_idm_rx_esp_valid(const struct sk_buff *skb)
+{
+	__be16 proto = ((const struct ethhdr *)skb->data)->h_proto;
+	unsigned int offset = ETH_HLEN;
+	unsigned int payload_len;
+	u8 ip_proto;
+
+	if (eth_type_vlan(proto)) {
+		const struct vlan_ethhdr *vhdr = (const void *)skb->data;
+
+		if (skb->len < sizeof(*vhdr))
+			return false;
+		proto = vhdr->h_vlan_encapsulated_proto;
+		offset += VLAN_HLEN;
+	}
+	if (proto == htons(ETH_P_IP)) {
+		const struct iphdr *iph = (const void *)(skb->data + offset);
+
+		if (skb->len < offset + sizeof(*iph) || iph->version != 4 ||
+		    iph->ihl != 5 || (iph->frag_off & htons(IP_MF | IP_OFFSET)) ||
+		    ntohs(iph->tot_len) < sizeof(*iph) ||
+		    ntohs(iph->tot_len) > skb->len - offset)
+			return false;
+		payload_len = ntohs(iph->tot_len) - sizeof(*iph);
+		ip_proto = iph->protocol;
+	} else if (proto == htons(ETH_P_IPV6)) {
+		const struct ipv6hdr *ip6h = (const void *)(skb->data + offset);
+
+		if (skb->len < offset + sizeof(*ip6h) || ip6h->version != 6)
+			return false;
+		payload_len = ntohs(ip6h->payload_len);
+		ip_proto = ip6h->nexthdr;
+		if (payload_len > skb->len - offset - sizeof(*ip6h))
+			return false;
+	} else {
+		return false;
+	}
+
+	return ip_proto == IPPROTO_ESP && payload_len >= 8;
+}
+
+static inline bool zx279133_idm_tun_dev_ok(const struct net_device *dev)
+{
+	return dev && netif_running(dev) && dev->type == ARPHRD_NONE &&
+	       (READ_ONCE(dev->xdp_features) & NETDEV_XDP_ACT_NDO_XMIT) &&
+	       dev->netdev_ops && dev->netdev_ops->ndo_xdp_xmit;
+}
+
+static inline struct net_device *
+zx279133_idm_tun_match_dev(const struct zx279133_tun_ctx *ctx,
+			   const struct net_device *dev)
+{
+	u8 i;
+
+	if (!dev)
+		return NULL;
+	for (i = 0; i < ctx->dev_count; i++) {
+		if (ctx->devs[i] == dev)
+			return ctx->devs[i];
+	}
+	return NULL;
+}
+
+static inline bool
+zx279133_idm_tun_is_local_v4(const struct zx279133_tun_ctx *ctx, __be32 addr_be)
+{
+	u8 i;
+
+	for (i = 0; i < ctx->local_v4_cnt; i++) {
+		if (ctx->local_v4[i] == addr_be)
+			return true;
+	}
+	return false;
+}
+
+static inline bool
+zx279133_idm_tun_bypass_ip4(const struct zx279133_tun_ctx *ctx,
+			    __be32 saddr_be, __be32 daddr_be)
+{
+	u8 i;
+
+	for (i = 0; i < ctx->bypass_ip_cnt; i++) {
+		const struct zx279133_tun_ip4_cidr *ic = &ctx->bypass_ips[i];
+
+		if ((saddr_be & ic->mask_be) == ic->net_be ||
+		    (daddr_be & ic->mask_be) == ic->net_be)
+			return true;
+	}
+	return false;
+}
+
+static inline bool
+zx279133_idm_tun_bypass_port(const struct zx279133_tun_ctx *ctx,
+			     u8 proto, u16 sport, u16 dport)
+{
+	u8 pbit = proto == IPPROTO_TCP ? ZX279133_TUN_PROTO_TCP :
+		  proto == IPPROTO_UDP ? ZX279133_TUN_PROTO_UDP : 0;
+	u8 i;
+
+	if (!pbit)
+		return false;
+	for (i = 0; i < ctx->bypass_port_cnt; i++) {
+		const struct zx279133_tun_port_range *pr = &ctx->bypass_ports[i];
+
+		if (!(pr->proto_mask & pbit))
+			continue;
+		if ((sport >= pr->start && sport <= pr->end) ||
+		    (dport >= pr->start && dport <= pr->end))
+			return true;
+	}
+	return false;
+}
+
+static struct net_device *
+zx279133_idm_tun_lookup_v4(const struct zx279133_tun_ctx *ctx,
+			   __be32 saddr_be, __be32 daddr_be)
+{
+	struct flowi4 fl4 = {
+		.saddr = saddr_be,
+		.daddr = daddr_be,
+	};
+	struct fib_result res;
+
+	if (fib_lookup(&init_net, &fl4, &res, FIB_LOOKUP_NOREF))
+		return NULL;
+	if (res.type != RTN_UNICAST || !FIB_RES_NHC(res))
+		return NULL;
+	return zx279133_idm_tun_match_dev(ctx, FIB_RES_DEV(res));
+}
+
+static struct net_device *
+zx279133_idm_tun_lookup_v6(const struct zx279133_tun_ctx *ctx,
+			   const u8 *saddr_raw, const u8 *daddr_raw)
+{
+#if IS_ENABLED(CONFIG_IPV6)
+	struct flowi6 fl6 = {};
+	struct dst_entry *dst;
+	struct net_device *out_dev = NULL;
+
+	memcpy(fl6.saddr.s6_addr, saddr_raw, 16);
+	memcpy(fl6.daddr.s6_addr, daddr_raw, 16);
+	dst = ip6_route_output_flags(&init_net, NULL, &fl6, 0);
+	if (dst) {
+		if (!dst->error && !(dst_rt6_info(dst)->rt6i_flags & RTF_LOCAL))
+			out_dev = zx279133_idm_tun_match_dev(ctx, dst->dev);
+		dst_release(dst);
+	}
+	return out_dev;
+#else
+	return NULL;
+#endif
+}
+
+static void zx279133_idm_tun_flush(struct zx279133_eth *eth,
+				   unsigned int group,
+				   struct zx279133_rx_stats *stats)
+{
+	struct xdp_frame **batch = eth->tun_xdp_batch[group];
+	struct net_device *tun_dev = eth->tun_xdp_dev[group];
+	unsigned int cnt = eth->tun_xdp_cnt[group];
+	struct xdp_frame_bulk bq;
+	unsigned int i;
+	int sent = 0;
+
+	if (!cnt)
+		return;
+	eth->tun_xdp_cnt[group] = 0;
+	eth->tun_xdp_dev[group] = NULL;
+
+	if (likely(zx279133_idm_tun_dev_ok(tun_dev)))
+		sent = tun_dev->netdev_ops->ndo_xdp_xmit(tun_dev, cnt, batch,
+							 XDP_XMIT_FLUSH);
+	if (unlikely(sent < 0))
+		sent = 0;
+	if (unlikely((unsigned int)sent < cnt)) {
+		xdp_frame_bulk_init(&bq);
+		for (i = (unsigned int)sent; i < cnt; i++)
+			xdp_return_frame_bulk(batch[i], &bq);
+		xdp_flush_frame_bulk(&bq);
+		u64_stats_add(&stats->rx_tun_ring_drops, cnt - (unsigned int)sent);
+	}
+}
+
+static bool zx279133_idm_rx_try_tun(struct zx279133_eth *eth,
+				    const struct zx279133_tun_ctx *ctx,
+				    bool secondary, unsigned int queue,
+				    struct page *page, void *data, u16 len,
+				    u32 word1, const struct zx279133_idm_desc *desc,
+				    struct zx279133_rx_stats *stats)
+{
+	u32 meta3 = le32_to_cpu(READ_ONCE(desc->metadata[3]));
+	u32 hint_mask = ZX279133_PPU_META3_TUN_HINT |
+			(ctx->route_fib ? (ZX279133_PPU_META3_HASH_VALID |
+					   ZX279133_PPU_META3_L3_UNFRAG) : 0U);
+	struct net_device *rx_ndev = NULL;
+	struct net_device *target_dev = NULL;
+	const u8 *l3_tail;
+	u8 *hard_start, *l3_ptr;
+	struct xdp_frame *xdpf;
+	struct xdp_buff xdp;
+	unsigned int l3_offset, avail_len, ip_len, payload_len;
+	int headroom;
+	u16 meta0_hi;
+	bool is_v6, csum_valid = false, route_hit = false;
+	bool has_tun_hint = !!(meta3 & ZX279133_PPU_META3_TUN_HINT);
+
+	if (likely(!(meta3 & hint_mask)) || unlikely(!ctx->dev_count))
+		return false;
+
+	if (eth->multi_port_mode) {
+		u8 source_port = (word1 >> 16) & 0x3f;
+		u16 eth_proto;
+
+		if ((source_port == 0) || source_port >= 32 ||
+		    !(ctx->lan_port_mask & BIT(source_port)) ||
+		    zx279133_is_pon_hw_port(eth, source_port) ||
+		    (READ_ONCE(eth->multi_wan_ports) & BIT(source_port)))
+			return false;
+		if (source_port == eth->primary_hw_port)
+			rx_ndev = eth->ndev;
+		else if (source_port == 4)
+			rx_ndev = eth->phys_ports[0].ndev;
+		else if (source_port == 3)
+			rx_ndev = eth->phys_ports[1].ndev;
+		else if (source_port == 2)
+			rx_ndev = eth->phys_ports[2].ndev;
+		else if (source_port == 1)
+			rx_ndev = eth->phys_ports[3].ndev;
+		if (!rx_ndev || rx_ndev == READ_ONCE(eth->pon_ndev) ||
+		    !netif_running(rx_ndev) || len < ETH_HLEN + 28)
+			return false;
+		eth_proto = get_unaligned_be16((const u8 *)data + 12);
+		if (eth_proto == ETH_P_IP)
+			is_v6 = false;
+		else if (eth_proto == ETH_P_IPV6)
+			is_v6 = true;
+		else
+			return false;
+		meta0_hi = get_unaligned_be16((const u8 *)data + ETH_HLEN);
+		l3_offset = ETH_HLEN;
+	} else {
+		u16 vport = zx279133_idm_rx_lan_vport(word1);
+
+		if (queue >= ZX279133_LAN_RX_QUEUE_COUNT || !vport ||
+		    !(ctx->dsa_vport_mask &
+		      BIT(vport - ZX279133_LAN_TRANSPORT_VID_MIN)) ||
+		    test_bit(vport - ZX279133_LAN_TRANSPORT_VID_MIN,
+			     &eth->lan_wan_vports) ||
+		    !READ_ONCE(eth->lan_dsa_active) || !eth->lan_ndev ||
+		    !netif_running(eth->lan_ndev) || len < 10 + 28)
+			return false;
+		rx_ndev = eth->lan_ndev;
+		meta0_hi = (u16)(le32_to_cpu(READ_ONCE(desc->metadata[0])) >> 16);
+		if ((meta0_hi & 0xf000U) == 0x4000U)
+			is_v6 = false;
+		else if ((meta0_hi & 0xf000U) == 0x6000U)
+			is_v6 = true;
+		else
+			return false;
+		l3_offset = 10;
+	}
+
+	if (unlikely(is_multicast_ether_addr(data) || !is_valid_ether_addr(data)))
+		return false;
+	if (unlikely(ctx->has_lan_gw_mac &&
+		     !ether_addr_equal(data, ctx->lan_gw_mac) &&
+		     !ether_addr_equal(data, rx_ndev->dev_addr)))
+		goto out_maybe_fallback;
+
+	avail_len = len - l3_offset;
+	l3_tail = (const u8 *)data + l3_offset + 2;
+
+	if (!is_v6) {
+		__be32 saddr_be, daddr_be;
+		u16 frag, sport, dport;
+		u8 ttl, proto;
+
+		if (unlikely(avail_len < sizeof(struct iphdr) + 8 ||
+			     (meta0_hi >> 8) != 0x45U))
+			goto out_maybe_fallback;
+		ip_len = get_unaligned_be16(l3_tail);
+		if (unlikely(ip_len < sizeof(struct iphdr) + 8 ||
+			     ip_len > avail_len))
+			goto out_maybe_fallback;
+		frag = get_unaligned_be16(l3_tail + 4);
+		ttl = l3_tail[6];
+		proto = l3_tail[7];
+		if (unlikely((frag & (IP_MF | IP_OFFSET)) || ttl <= 1 ||
+			     (proto != IPPROTO_TCP && proto != IPPROTO_UDP &&
+			      !(ctx->route_fib && proto == IPPROTO_ICMP))))
+			goto out_maybe_fallback;
+		saddr_be = get_unaligned((const __be32 *)(l3_tail + 10));
+		daddr_be = get_unaligned((const __be32 *)(l3_tail + 14));
+		if (unlikely((ctx->lan_mask_be &&
+			      (daddr_be & ctx->lan_mask_be) == ctx->lan_net_be) ||
+			     ipv4_is_multicast(daddr_be) ||
+			     ipv4_is_lbcast(daddr_be) ||
+			     ipv4_is_loopback(daddr_be) ||
+			     ipv4_is_linklocal_169(daddr_be) ||
+			     zx279133_idm_tun_is_local_v4(ctx, daddr_be)))
+			goto out_maybe_fallback;
+		if (unlikely(ctx->bypass_ip_cnt &&
+			     zx279133_idm_tun_bypass_ip4(ctx, saddr_be,
+							 daddr_be))) {
+			u64_stats_inc(&stats->rx_tun_bypass_hits);
+			return false;
+		}
+		payload_len = ip_len - sizeof(struct iphdr);
+		if (proto == IPPROTO_TCP) {
+			u8 doff;
+
+			if (unlikely(payload_len < sizeof(struct tcphdr)))
+				goto out_maybe_fallback;
+			doff = l3_tail[18 + 12] >> 4;
+			if (unlikely(doff < 5 ||
+				     (unsigned int)doff * 4 > payload_len))
+				goto out_maybe_fallback;
+			sport = get_unaligned_be16(l3_tail + 18);
+			dport = get_unaligned_be16(l3_tail + 20);
+			if (unlikely(ctx->bypass_port_cnt &&
+				     zx279133_idm_tun_bypass_port(ctx, proto,
+								  sport,
+								  dport))) {
+				u64_stats_inc(&stats->rx_tun_bypass_hits);
+				return false;
+			}
+			csum_valid = !!(meta3 & ZX279133_PPU_META3_HASH_VALID);
+		} else if (proto == IPPROTO_UDP) {
+			u16 uh_len = get_unaligned_be16(l3_tail + 18 + 4);
+			u16 uh_check = get_unaligned_be16(l3_tail + 18 + 6);
+
+			if (unlikely(payload_len < sizeof(struct udphdr) ||
+				     uh_len != payload_len))
+				goto out_maybe_fallback;
+			sport = get_unaligned_be16(l3_tail + 18);
+			dport = get_unaligned_be16(l3_tail + 20);
+			if (unlikely(ctx->bypass_port_cnt &&
+				     zx279133_idm_tun_bypass_port(ctx, proto,
+								  sport,
+								  dport))) {
+				u64_stats_inc(&stats->rx_tun_bypass_hits);
+				return false;
+			}
+			csum_valid = (meta3 & ZX279133_PPU_META3_HASH_VALID) &&
+				     uh_check != 0;
+		} else {
+			if (unlikely(payload_len < sizeof(struct icmphdr)))
+				goto out_maybe_fallback;
+			csum_valid = false;
+		}
+		if (ctx->fakeip_idx >= 0 && ctx->fakeip4_mask_be &&
+		    (daddr_be & ctx->fakeip4_mask_be) == ctx->fakeip4_net_be) {
+			target_dev = ctx->devs[ctx->fakeip_idx];
+		} else if (ctx->route_fib) {
+			target_dev = zx279133_idm_tun_lookup_v4(ctx, saddr_be,
+								daddr_be);
+			if (target_dev)
+				route_hit = true;
+		}
+		if (!target_dev)
+			goto out_maybe_fallback;
+	} else {
+		__be64 daddr_hi_be;
+		u16 daddr_hi16, sport, dport;
+		u8 nexthdr, hop_limit;
+
+		if (unlikely(avail_len < sizeof(struct ipv6hdr) + 8 ||
+			     ((meta0_hi >> 12) & 0xfU) != 6U))
+			goto out_maybe_fallback;
+		payload_len = get_unaligned_be16(l3_tail + 2);
+		ip_len = sizeof(struct ipv6hdr) + payload_len;
+		if (unlikely(payload_len < 8 || ip_len > avail_len))
+			goto out_maybe_fallback;
+		nexthdr = l3_tail[4];
+		hop_limit = l3_tail[5];
+		if (unlikely(hop_limit <= 1 ||
+			     (nexthdr != IPPROTO_TCP && nexthdr != IPPROTO_UDP &&
+			      !(ctx->route_fib && nexthdr == IPPROTO_ICMPV6))))
+			goto out_maybe_fallback;
+		daddr_hi_be = get_unaligned((const __be64 *)(l3_tail + 22));
+		daddr_hi16 = get_unaligned_be16(l3_tail + 22);
+		if (unlikely((daddr_hi16 & 0xff00U) == 0xff00U ||
+			     (daddr_hi16 & 0xffc0U) == 0xfe80U ||
+			     daddr_hi_be == 0))
+			goto out_maybe_fallback;
+		if (nexthdr == IPPROTO_TCP) {
+			u8 doff;
+
+			if (unlikely(payload_len < sizeof(struct tcphdr)))
+				goto out_maybe_fallback;
+			doff = l3_tail[38 + 12] >> 4;
+			if (unlikely(doff < 5 ||
+				     (unsigned int)doff * 4 > payload_len))
+				goto out_maybe_fallback;
+			sport = get_unaligned_be16(l3_tail + 38);
+			dport = get_unaligned_be16(l3_tail + 40);
+			if (unlikely(ctx->bypass_port_cnt &&
+				     zx279133_idm_tun_bypass_port(ctx, nexthdr,
+								  sport,
+								  dport))) {
+				u64_stats_inc(&stats->rx_tun_bypass_hits);
+				return false;
+			}
+			csum_valid = !!(meta3 & ZX279133_PPU_META3_HASH_VALID);
+		} else if (nexthdr == IPPROTO_UDP) {
+			u16 uh_len = get_unaligned_be16(l3_tail + 38 + 4);
+			u16 uh_check = get_unaligned_be16(l3_tail + 38 + 6);
+
+			if (unlikely(payload_len < sizeof(struct udphdr) ||
+				     uh_len != payload_len || !uh_check))
+				goto out_maybe_fallback;
+			sport = get_unaligned_be16(l3_tail + 38);
+			dport = get_unaligned_be16(l3_tail + 40);
+			if (unlikely(ctx->bypass_port_cnt &&
+				     zx279133_idm_tun_bypass_port(ctx, nexthdr,
+								  sport,
+								  dport))) {
+				u64_stats_inc(&stats->rx_tun_bypass_hits);
+				return false;
+			}
+			csum_valid = !!(meta3 & ZX279133_PPU_META3_HASH_VALID);
+		} else {
+			if (unlikely(payload_len < sizeof(struct icmp6hdr)))
+				goto out_maybe_fallback;
+			csum_valid = false;
+		}
+		if (ctx->fakeip_idx >= 0 && ctx->fakeip6_mask_hi_be &&
+		    (daddr_hi_be & ctx->fakeip6_mask_hi_be) ==
+		    ctx->fakeip6_net_hi_be) {
+			target_dev = ctx->devs[ctx->fakeip_idx];
+		} else if (ctx->route_fib) {
+			target_dev = zx279133_idm_tun_lookup_v6(ctx, l3_tail + 6,
+								l3_tail + 22);
+			if (target_dev)
+				route_hit = true;
+		}
+		if (!target_dev)
+			goto out_maybe_fallback;
+	}
+
+	if (unlikely(!zx279133_idm_tun_dev_ok(target_dev) ||
+		     ip_len > READ_ONCE(target_dev->mtu)))
+		goto fallback;
+
+	hard_start = page_address(page);
+	l3_ptr = (u8 *)data + l3_offset;
+	headroom = l3_ptr - hard_start;
+	if (unlikely(headroom < (int)(sizeof(struct xdp_frame) + sizeof(u32)) ||
+		     l3_ptr + ip_len >
+		     hard_start + ZX279133_RX_PAGE_SIZE -
+		     SKB_DATA_ALIGN(sizeof(struct skb_shared_info))))
+		goto fallback;
+
+	/* Safe point of no return: commit 2B L3 header (10B DSA) and decrement TTL. */
+	if (l3_offset != ETH_HLEN)
+		put_unaligned_be16(meta0_hi, l3_ptr);
+	if (!is_v6) {
+		u32 check = get_unaligned_be16(l3_ptr + 10);
+
+		check += 0x0100U;
+		if (unlikely(check >= 0xffffU))
+			check -= 0xffffU;
+		l3_ptr[8]--;
+		put_unaligned_be16((u16)check, l3_ptr + 10);
+	} else {
+		l3_ptr[7]--;
+	}
+
+	xdp_init_buff(&xdp, ZX279133_RX_PAGE_SIZE,
+		      &eth->xdp_rxq[(queue & 7) >> 2]);
+	xdp_prepare_buff(&xdp, hard_start, headroom, ip_len, true);
+	if (csum_valid && (rx_ndev->features & NETIF_F_RXCSUM)) {
+		xdp.data_meta = xdp.data - sizeof(u32);
+		put_unaligned(TUN_XDP_META_CSUM_VALID_MAGIC,
+			      (u32 *)xdp.data_meta);
+		u64_stats_inc(&stats->rx_tun_csum_valid);
+	}
+	xdpf = xdp_convert_buff_to_frame(&xdp);
+	if (unlikely(!xdpf)) {
+		zx279133_rx_recycle_page(page);
+		zx279133_stats_rx_dropped(eth, rx_ndev);
+		return true;
+	}
+
+	dev_sw_netstats_rx_add(rx_ndev, len);
+	if (ctx->lan_br_dev) {
+		const u8 *smac = (const u8 *)data + ETH_ALEN;
+		u64 sta_key = ether_addr_to_u64(smac) |
+			      ((u64)((word1 >> 16) & 0x3fU) << 48);
+		unsigned int cslot = hash_64(sta_key, 4);
+		unsigned long now = jiffies;
+
+		if (eth->tun_sta_cache[secondary][cslot].key != sta_key ||
+		    time_after_eq(now,
+				  eth->tun_sta_cache[secondary][cslot].stamp + HZ)) {
+			eth->tun_sta_cache[secondary][cslot].key = sta_key;
+			eth->tun_sta_cache[secondary][cslot].stamp = now;
+			br_fdb_refresh_offload_rcu(ctx->lan_br_dev, smac,
+						   ctx->lan_vid);
+		}
+	}
+	u64_stats_inc(&stats->rx_tun_xmit_packets);
+	u64_stats_add(&stats->rx_tun_xmit_bytes, ip_len);
+	if (route_hit)
+		u64_stats_inc(&stats->rx_tun_route_hits);
+	if (eth->tun_xdp_cnt[secondary] &&
+	    eth->tun_xdp_dev[secondary] != target_dev)
+		zx279133_idm_tun_flush(eth, secondary, stats);
+	eth->tun_xdp_dev[secondary] = target_dev;
+	eth->tun_xdp_batch[secondary][eth->tun_xdp_cnt[secondary]++] = xdpf;
+	if (eth->tun_xdp_cnt[secondary] == ZX279133_TUN_BATCH_MAX)
+		zx279133_idm_tun_flush(eth, secondary, stats);
+	return true;
+
+out_maybe_fallback:
+	if (!has_tun_hint)
+		return false;
+fallback:
+	u64_stats_inc(&stats->rx_tun_fallbacks);
+	return false;
+}
+
 static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
 					 struct napi_struct *napi,
+					 const struct zx279133_tun_ctx *tun_ctx,
 					 unsigned int queue, u16 count,
 					 bool *xdp_tx, bool *xdp_redirect)
 {
@@ -569,6 +1100,31 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
 			goto reuse_buffer;
 		}
 		if (word1 & BIT(15)) {
+			void (*omci_rx)(const u8 *data, unsigned int len,
+					u32 word1) =
+				READ_ONCE(zx279133_pon_rx_omci_hook);
+
+			if (omci_rx && len >= 14 &&
+			    len <= ZX279133_IDM_RX_FRAME_LIMIT) {
+				if (buffer.xsk) {
+					xsk_buff_set_size(buffer.xdp, len);
+					xsk_buff_dma_sync_for_cpu(buffer.xdp);
+					omci_rx(buffer.xdp->data, len, word1);
+					zx279133_idm_rx_sync_xsk_for_device(
+						eth, buffer.xdp);
+				} else {
+					page_pool_dma_sync_for_cpu(
+						zx279133_rx_page_pool(page),
+						page, 0, len);
+					data = page_address(page) +
+					       ZX279133_IDM_RX_PAYLOAD_OFFSET;
+					omci_rx(data, len, word1);
+					zx279133_idm_rx_sync_for_device(eth,
+									page,
+									len);
+				}
+				goto reuse_buffer;
+			}
 			u64_stats_inc(&stats->rx_descriptor_flag_drops);
 			zx279133_stats_rx_dropped(eth, ndev);
 			goto reuse_buffer;
@@ -582,8 +1138,9 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
 		 * A LAN port switched to WAN-type hands its frames for the CPU
 		 * to the WAN queues, whole, with its transport VID in word 1.
 		 */
-		lan_source = queue < ZX279133_LAN_RX_QUEUE_COUNT ||
-			     zx279133_idm_rx_lan_vport(word1);
+		lan_source = !eth->multi_port_mode &&
+			     (queue < ZX279133_LAN_RX_QUEUE_COUNT ||
+			      zx279133_idm_rx_lan_vport(word1));
 
 		if (buffer.xsk) {
 			struct xdp_buff *replacement_xsk;
@@ -758,6 +1315,12 @@ xsk_recycle:
 		}
 
 		if (replacement) {
+			if (!xdp_ran && tun_ctx &&
+			    zx279133_idm_rx_try_tun(eth, tun_ctx, secondary,
+						    queue, page, data, len,
+						    word1, desc, stats))
+				goto release_desc;
+
 			skb = napi_build_skb(page_address(page),
 					     ZX279133_RX_PAGE_SIZE);
 			if (!skb) {
@@ -852,15 +1415,29 @@ deliver_skb:
 			/* The terminal PPU program marks only parsed transport tuples.
 			 * XDP may have changed that tuple before XDP_PASS delivery.
 			 */
-			if (!xdp_ran && eth->rx_hash_active &&
-			    (rx_ndev->features & NETIF_F_RXHASH) &&
-			    (le32_to_cpu(READ_ONCE(desc->metadata[3])) & BIT(31)) &&
-			    zx279133_idm_rx_l4_valid(skb)) {
-				skb_set_hash(skb, le32_to_cpu(READ_ONCE(desc->metadata[2])),
-					     PKT_HASH_TYPE_L4);
-				u64_stats_inc(&stats->rx_hw_hash_packets);
+			if (!xdp_ran && eth->rx_hash_active) {
+				u32 meta3 = le32_to_cpu(READ_ONCE(desc->metadata[3]));
+				bool l4_valid = zx279133_idm_rx_l4_valid(skb);
+				bool esp_valid = !l4_valid &&
+						 READ_ONCE(eth->rx_hash_esp_active) &&
+						 zx279133_idm_rx_esp_valid(skb);
+
+				if ((meta3 & ZX279133_PPU_META3_HASH_VALID) &&
+				    (l4_valid || esp_valid)) {
+					if (rx_ndev->features & NETIF_F_RXHASH) {
+						skb_set_hash(skb,
+							     le32_to_cpu(READ_ONCE(desc->metadata[2])),
+							     PKT_HASH_TYPE_L4);
+						u64_stats_inc(&stats->rx_hw_hash_packets);
+						if (esp_valid)
+							atomic64_inc(&eth->rx_esp_hash_packets);
+					}
+				}
 			}
 			skb_record_rx_queue(skb, eth->xsk_pool ? 0 : (queue & 7) >> 2);
+			if (unlikely(READ_ONCE(eth->l2br_active_count) > 0))
+				zx279133_nppt_l2br_observe_skb(eth, rx_ndev,
+							       skb);
 			skb->protocol = eth_type_trans(skb, rx_ndev);
 			napi_gro_receive(napi, skb);
 			dev_sw_netstats_rx_add(rx_ndev, len);
@@ -1045,25 +1622,35 @@ static int zx279133_idm_rx_poll_group(struct zx279133_eth *eth,
 		u64_stats_inc(&stats->overlaps);
 	/* A common hardware supply can deliver a page from the other pool. */
 	xdp_set_return_frame_no_direct();
-	for (scanned = 0;
-	     scanned < ARRAY_SIZE(zx279133_idm_rx_poll_order) && work < budget;
-	     scanned++) {
-		u8 queue = zx279133_idm_rx_poll_order[cursor];
-		u32 packed;
-		u16 count;
+	rcu_read_lock();
+	{
+		const struct zx279133_tun_ctx *tun_ctx =
+			eth->is_zx279132 ? NULL : rcu_dereference(eth->tun_ctx);
 
-		cursor = (cursor + 1) &
-			 (ARRAY_SIZE(zx279133_idm_rx_poll_order) - 1);
-		if (!(mask & BIT(queue)))
-			continue;
-		packed = zx279133_idm_rx_count(eth, queue & 7);
-		count = queue < 8 ? packed & 0xffff : packed >> 16;
-		count = min_t(u16, count, budget - work);
-		if (count)
-			work += zx279133_idm_rx_process_queue(eth, napi, queue,
-							      count, &xdp_tx,
-							      &xdp_redirect);
+		for (scanned = 0;
+		     scanned < ARRAY_SIZE(zx279133_idm_rx_poll_order) &&
+		     work < budget;
+		     scanned++) {
+			u8 queue = zx279133_idm_rx_poll_order[cursor];
+			u32 packed;
+			u16 count;
+
+			cursor = (cursor + 1) &
+				 (ARRAY_SIZE(zx279133_idm_rx_poll_order) - 1);
+			if (!(mask & BIT(queue)))
+				continue;
+			packed = zx279133_idm_rx_count(eth, queue & 7);
+			count = queue < 8 ? packed & 0xffff : packed >> 16;
+			count = min_t(u16, count, budget - work);
+			if (count)
+				work += zx279133_idm_rx_process_queue(
+					eth, napi, tun_ctx, queue, count,
+					&xdp_tx, &xdp_redirect);
+		}
+		if (eth->tun_xdp_cnt[group])
+			zx279133_idm_tun_flush(eth, group, stats);
 	}
+	rcu_read_unlock();
 	eth->rx_poll_cursor[group] = cursor;
 	if (xdp_tx)
 		zx279133_xdp_flush(eth);
@@ -1425,56 +2012,63 @@ static const u32 zx279133_idm_cfg_offsets[] = {
  *    and the CPU133-only 0x5c0 = 7.
  */
 
+static bool zx279132_idm_skip_reg(u32 off)
+{
+	return off == 0x05c0 || off == 0x006c ||
+	       off == 0x0408 || off == 0x040c;
+}
+
 static void zx279133_idm_tx_configure(struct zx279133_eth *eth)
 {
 	void __iomem *idm = eth->base + ZX279133_IDM_BASE;
 	u32 value;
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(zx279133_idm_cfg_offsets); i++)
+	for (i = 0; i < ARRAY_SIZE(zx279133_idm_cfg_offsets); i++) {
+		if (eth->is_zx279132 &&
+		    zx279132_idm_skip_reg(zx279133_idm_cfg_offsets[i])) {
+			eth->idm_cfg_saved[i] = 0;
+			continue;
+		}
 		eth->idm_cfg_saved[i] = readl(idm + zx279133_idm_cfg_offsets[i]);
+	}
 
+	/*
+	 * Match vendor plat_132.ko:idm_init() cold-boot register ordering:
+	 * program the base control/watermark registers first, then configure
+	 * the buffer-pool depth/enable registers (0x010c/0x0110/0x040c) BEFORE
+	 * writing the free-ring base addresses (0x0104..0x0408), and finally
+	 * program descriptor mode, RX ring depth/base, and interrupt masks.
+	 * On cold NAND boot (when U-Boot skips tftpboot/eth_init), writing
+	 * 0x0104 while 0x010c is still reset-zero leaves the normal BP ring
+	 * unlatched and causes IDM to fetch garbage DMA addresses on RX.
+	 */
 	value = eth->idm_cfg_saved[0];
 	value |= 0x000f0000;
 	value = (value & 0xf00fffff) | 0x00f00000;
 	value |= 0x00003000;
-	value = (value & 0x8fffffff) | (ZX279133_IDM_RX_CFG_DEPTH << 28);
-	if (zx279133_idm_cfg_bit24)
-		value |= BIT(24);
 	writel(value, idm + 0x0000);
 
-	writel(lower_32_bits(eth->rx_descs_dma), idm + 0x0008);
-	writel(ZX279133_IDM_TX_CFG_DEPTH << 16, idm + 0x000c);
-	writel(128, idm + 0x0010);
-	for (i = 0x14; i <= 0x34; i += 4)
-		writel(0x00800080, idm + i);
-	writel(50000, idm + 0x0038);
 	writel(0x06060606, idm + 0x0054);
 	writel(0x00060606, idm + 0x0058);
 	writel(0x07070707, idm + 0x005c);
 	writel(0x07070707, idm + 0x0060);
-	writel(ZX279133_IDM_RX_QUEUE_DESC_DEPTH - 1, idm + 0x0070);
-	writel(0x00000210, idm + 0x0074);
+	if (!eth->is_zx279132)
+		writel(7, idm + 0x05c0);
 	writel(20, idm + 0x0090);
 	writel(1, idm + 0x0094);
-	writel(ZX279133_IDM_DESC_MODE, idm + 0x00c0);
-	writel(0, idm + 0x0124);
 	writel(0x00000f49, idm + 0x03fc);
-	writel(7, idm + 0x05c0);
+	writel(0x00000210, idm + 0x0074);
+	for (i = 0x14; i <= 0x34; i += 4)
+		writel(0x00800080, idm + i);
+	writel(50000, idm + 0x0038);
+	writel(128, idm + 0x0010);
 
-	/*
-	 * Remaining vendor idm_init()/idm_cfg_int() register image: the
-	 * interrupt mask/info words, the normal buffer length, the buffer
-	 * pool configuration, and the normal/jumbo/extra free-ring bases. The
-	 * active normal ring is DMA coherent; unused rings retain vendor offsets.
-	 */
-	writel(0x07ffffff, idm + 0x0040);
-	writel(ZX279133_IDM_DIRECT_RX_MASK, idm + 0x0044);
-	writel(0x00ff0000, idm + 0x0048);
-	/* No vendor buffer-release callback is used by the page_pool path. */
-	writel(0, idm + 0x004c);
-	writel(ZX279133_IDM_LOCAL_MASK, idm + 0x0050);
-	writel(0x000007c1, idm + 0x006c);
+	writel(0, idm + 0x0124);
+	writel(0x00003d00, idm + 0x010c);
+	writel(0x00003d00, idm + 0x0110);
+	if (!eth->is_zx279132)
+		writel(0x00003d00, idm + 0x040c);
 
 	writel(lower_32_bits(eth->rx_normal_bp_dma), idm + 0x0104);
 	writel(lower_32_bits(eth->idm_base + ZX279133_IDM_FREE_RING1),
@@ -1483,11 +2077,31 @@ static void zx279133_idm_tx_configure(struct zx279133_eth *eth)
 	       idm + 0x0118);
 	writel(lower_32_bits(eth->idm_base + ZX279133_IDM_FREE_RING3),
 	       idm + 0x011c);
-	writel(lower_32_bits(eth->idm_base + ZX279133_IDM_FREE_RING4),
-	       idm + 0x0408);
-	writel(0x00003d00, idm + 0x010c);
-	writel(0x00003d00, idm + 0x0110);
-	writel(0x00003d00, idm + 0x040c);
+	if (!eth->is_zx279132)
+		writel(lower_32_bits(eth->idm_base + ZX279133_IDM_FREE_RING4),
+		       idm + 0x0408);
+
+	writel(ZX279133_IDM_DESC_MODE, idm + 0x00c0);
+	value = (value & 0x8fffffff) | (ZX279133_IDM_RX_CFG_DEPTH << 28);
+	if (zx279133_idm_cfg_bit24)
+		value |= BIT(24);
+	writel(value, idm + 0x0000);
+	writel(ZX279133_IDM_RX_QUEUE_DESC_DEPTH - 1, idm + 0x0070);
+	writel(lower_32_bits(eth->rx_descs_dma), idm + 0x0008);
+	writel(ZX279133_IDM_TX_CFG_DEPTH << 16, idm + 0x000c);
+
+	/*
+	 * Remaining vendor idm_init()/idm_cfg_int() register image: the
+	 * interrupt mask/info words and normal buffer length.
+	 */
+	writel(eth->is_zx279132 ? 0x01ffffffU : 0x07ffffffU, idm + 0x0040);
+	writel(ZX279133_IDM_DIRECT_RX_MASK, idm + 0x0044);
+	writel(0x00ff0000, idm + 0x0048);
+	/* No vendor buffer-release callback is used by the page_pool path. */
+	writel(0, idm + 0x004c);
+	writel(ZX279133_IDM_LOCAL_MASK, idm + 0x0050);
+	if (!eth->is_zx279132)
+		writel(0x000007c1, idm + 0x006c);
 }
 
 static void zx279133_idm_tx_deconfigure(struct zx279133_eth *eth)
@@ -1495,8 +2109,12 @@ static void zx279133_idm_tx_deconfigure(struct zx279133_eth *eth)
 	void __iomem *idm = eth->base + ZX279133_IDM_BASE;
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(zx279133_idm_cfg_offsets); i++)
+	for (i = 0; i < ARRAY_SIZE(zx279133_idm_cfg_offsets); i++) {
+		if (eth->is_zx279132 &&
+		    zx279132_idm_skip_reg(zx279133_idm_cfg_offsets[i]))
+			continue;
 		writel(eth->idm_cfg_saved[i], idm + zx279133_idm_cfg_offsets[i]);
+	}
 }
 
 int zx279133_idm_tx_prepare(struct zx279133_eth *eth)
@@ -1740,3 +2358,78 @@ int zx279133_idm_omci_xmit_ppu(struct zx279133_eth *eth, const void *data,
 	return 0;
 }
 EXPORT_SYMBOL_GPL(zx279133_idm_omci_xmit_ppu);
+
+/*
+ * Transmit an EPON / 10G-EPON Slow-Protocol OAM (0x8809) frame on IDM Ring 0
+ * matching OEM plat_132.ko:cpu_net_tx() + idm_omci_tx():
+ *  - Zero-pad Ethernet frame to >= 64 bytes, plus 4-byte FCS slot (wire_len)
+ *  - metadata[0] = IDM_TX_CONTROL | BIT(0) (PKT_TYPE 1 -> PC 1 -> PC 3934)
+ *  - metadata[4] = (((llid & 7) << 4) | 8) << 16 | (llid & 0xff)
+ *    (dedicated OAM queue Q8, no BIT(27), bypasses Q0..Q7 data shaper)
+ */
+int zx279133_idm_epon_oam_xmit(struct zx279133_eth *eth, const void *data,
+			       size_t len, u16 llid)
+{
+	void __iomem *idm;
+	struct zx279133_idm_desc *desc;
+	dma_addr_t slot_dma;
+	size_t padded_len, wire_len;
+	u8 *slot_buf;
+	u16 done, slot_idx;
+
+	if (!eth || !data || len < ETH_HLEN || len > 1518)
+		return -EINVAL;
+
+	padded_len = max_t(size_t, len, 64);
+	wire_len = padded_len + 4;
+	if (wire_len > ZX279133_OMCI_TX_BUF_SIZE)
+		return -EMSGSIZE;
+
+	idm = eth->base + ZX279133_IDM_BASE;
+	spin_lock_bh(&eth->tx_lock);
+	if (!eth->tx_prepared || READ_ONCE(eth->tx_stopping) ||
+	    !eth->omci_tx_buf) {
+		eth->omci_tx_drops++;
+		spin_unlock_bh(&eth->tx_lock);
+		return -ENETDOWN;
+	}
+
+	done = readl(idm + zx279133_idm_tx_done_reg(0)) & 0xffff;
+	eth->omci_tx_done = done;
+	if ((u16)(eth->omci_tx_sub - done) >= ZX279133_OMCI_TX_SLOTS) {
+		eth->omci_tx_drops++;
+		spin_unlock_bh(&eth->tx_lock);
+		return -EBUSY;
+	}
+
+	slot_idx = eth->omci_tx_prod & (ZX279133_OMCI_TX_SLOTS - 1);
+	slot_buf = eth->omci_tx_buf +
+		   (size_t)slot_idx * ZX279133_OMCI_TX_BUF_SIZE;
+	slot_dma = eth->omci_tx_dma +
+		   (dma_addr_t)slot_idx * ZX279133_OMCI_TX_BUF_SIZE;
+
+	memcpy(slot_buf, data, len);
+	if (wire_len > len)
+		memset(slot_buf + len, 0, wire_len - len);
+
+	desc = &eth->tx_descs[eth->omci_tx_prod];
+	memset(desc, 0, sizeof(*desc));
+	desc->address = cpu_to_le32(lower_32_bits(slot_dma));
+	desc->length_flags = cpu_to_le32(((u32)wire_len << 1) |
+					 ((u32)zx279133_tx_selector << 24));
+	desc->metadata[0] = cpu_to_le32(ZX279133_IDM_TX_CONTROL | BIT(0));
+	desc->metadata[4] = cpu_to_le32(((((u32)(llid & 7U) << 4) | 8U) << 16) |
+					(llid & 0xffU));
+
+	eth->omci_tx_prod = (eth->omci_tx_prod + 1) &
+			    (ZX279133_IDM_TX_DEPTH - 1);
+	eth->omci_tx_sub++;
+	eth->omci_tx_packets++;
+
+	wmb();
+	writel(1U << ZX279133_IDM_TX_DOORBELL_COUNT_SHIFT,
+	       idm + zx279133_idm_tx_doorbell_reg(0));
+	spin_unlock_bh(&eth->tx_lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(zx279133_idm_epon_oam_xmit);

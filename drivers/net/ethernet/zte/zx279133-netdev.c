@@ -11,6 +11,7 @@
 #include <linux/io.h>
 #include <linux/ip.h>
 #include <linux/netdevice.h>
+#include <linux/of_mdio.h>
 #include <linux/phy.h>
 #include <linux/phylink.h>
 #include <linux/pm_runtime.h>
@@ -39,8 +40,16 @@ int (*zx279133_pon_flow_gem_hook)(u16 vlan_id, u8 pcp, u16 *gem_id,
 				  u8 *tcont_idx);
 EXPORT_SYMBOL_GPL(zx279133_pon_flow_gem_hook);
 
+int (*zx279133_pon_l2br_info_hook)(u16 subif_vid, u8 subif_pcp,
+				   bool has_pcp_map,
+				   struct zte_pon_l2br_port_info *out);
+EXPORT_SYMBOL_GPL(zx279133_pon_l2br_info_hook);
+
 void (*zx279133_pon_rx_fixup_hook)(struct sk_buff *skb);
 EXPORT_SYMBOL_GPL(zx279133_pon_rx_fixup_hook);
+
+void (*zx279133_pon_rx_omci_hook)(const u8 *data, unsigned int len, u32 word1);
+EXPORT_SYMBOL_GPL(zx279133_pon_rx_omci_hook);
 
 static int zx279133_shared_idm_prepare(struct zx279133_eth *eth)
 {
@@ -64,17 +73,6 @@ static int zx279133_shared_idm_prepare(struct zx279133_eth *eth)
 	WRITE_ONCE(eth->napi_enabled, true);
 
 	return 0;
-}
-
-static void zx279133_shared_idm_abort(struct zx279133_eth *eth)
-{
-	napi_disable(&eth->lan_napi);
-	napi_disable(&eth->napi);
-	WRITE_ONCE(eth->napi_enabled, false);
-	page_pool_disable_direct_recycling(eth->rx_page_pool);
-	page_pool_disable_direct_recycling(eth->lan_rx_page_pool);
-	zx279133_idm_rx_release(eth);
-	zx279133_idm_tx_release(eth, true);
 }
 
 static void zx279133_shared_rx_start(struct zx279133_eth *eth)
@@ -198,9 +196,10 @@ static void zx279133_shared_idm_release(struct zx279133_eth *eth,
 		 * released only after the remaining NPPT pipeline is shut down.
 		 */
 		zx279133_idm_tx_deactivate(eth);
-		zx279133_qos_stop(eth);
-		if (!eth->multi_port_mode)
+		if (!eth->multi_port_mode) {
+			zx279133_qos_stop(eth);
 			zx279133_hardware_unprepare(eth);
+		}
 	}
 	zx279133_idm_tx_release(eth, tx_quiesced);
 	if (tx_quiesced && !eth->multi_port_mode)
@@ -244,15 +243,34 @@ static int zx279133_open(struct net_device *ndev)
 		eth->xpcs_runtime_held = true;
 	}
 
-	if (!eth->tx_prepared || !eth->rx_prepared) {
-		ret = zx279133_shared_idm_prepare(eth);
-		if (ret)
-			goto err_hardware_unprepare;
-	}
+	{
+		struct device_node *phy_np;
+		struct phy_device *phydev;
 
+		phy_np = of_parse_phandle(ndev->dev.parent->of_node,
+					  "phy-handle", 0);
+		if (phy_np) {
+			phydev = of_phy_find_device(phy_np);
+			of_node_put(phy_np);
+			if (phydev) {
+				phy_interface_copy(
+					phydev->host_interfaces,
+					eth->phylink_config.supported_interfaces);
+				phy_device_free(phydev);
+			}
+		}
+	}
 	ret = phylink_of_phy_connect(eth->phylink, ndev->dev.parent->of_node, 0);
 	if (ret)
-		goto err_idm_abort;
+		goto err_hardware_unprepare;
+
+	if (!eth->tx_prepared || !eth->rx_prepared) {
+		ret = zx279133_shared_idm_prepare(eth);
+		if (ret) {
+			phylink_disconnect_phy(eth->phylink);
+			goto err_hardware_unprepare;
+		}
+	}
 
 	phylink_start(eth->phylink);
 	if (!READ_ONCE(eth->rx_running))
@@ -262,10 +280,6 @@ static int zx279133_open(struct net_device *ndev)
 	mutex_unlock(&eth->datapath_lock);
 
 	return 0;
-
-err_idm_abort:
-	if (first_user)
-		zx279133_shared_idm_abort(eth);
 err_hardware_unprepare:
 	if (first_user && !eth->multi_port_mode) {
 		zx279133_hardware_unprepare(eth);
@@ -329,6 +343,7 @@ static int zx279133_stop(struct net_device *ndev)
 	mutex_lock(&eth->datapath_lock);
 	phylink_stop(eth->phylink);
 	phylink_disconnect_phy(eth->phylink);
+	WRITE_ONCE(eth->primary_link_up, false);
 	eth->datapath_users &= ~ZX279133_DATAPATH_USER_WAN;
 
 	if (!eth->multi_port_mode) {
@@ -350,6 +365,8 @@ static int zx279133_stop(struct net_device *ndev)
 		}
 	}
 	mutex_unlock(&eth->datapath_lock);
+	if (eth->multi_port_mode)
+		zx279133_wan_port_schedule_sync(eth);
 
 	return 0;
 }
@@ -411,6 +428,8 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
 
 	if (skb_linearize(skb))
 		goto drop;
+	if (unlikely(READ_ONCE(eth->l2br_active_count) > 0))
+		zx279133_nppt_l2br_observe_skb(eth, ndev, skb);
 	if (skb->ip_summed == CHECKSUM_PARTIAL) {
 		hw_csum = !is_pon_tx && zx279133_tx_hw_csum &&
 			skb->len >= ETH_ZLEN &&
@@ -454,11 +473,13 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
 		if (tx_ctrl_fn) {
 			pon_ctrl = tx_ctrl_fn(skb);
 		} else {
+			u8 qid = zx279133_skb_sqm_qid(skb, 0, false);
+
 			pon_ctrl = READ_ONCE(zx279133_tx_pon_control);
 			if ((pon_ctrl & 0xfe000000U) == 0x08000000U ||
 			    (pon_ctrl & 0xfff80000U) == 0x1e080000U)
 				pon_ctrl = (pon_ctrl & ~0x00070000U) |
-					   ((skb->priority & 7U) << 16);
+					   ((u32)qid << 16);
 		}
 	}
 
@@ -503,11 +524,65 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
 	}
 	if (is_pon_tx) {
 		desc->metadata[4] = cpu_to_le32(pon_ctrl);
-	} else if (tx_port == 6) {
+	} else if (tx_port == 6 && !eth->multi_port_mode) {
+		u32 ctrl = READ_ONCE(zx279133_tx_pon_control);
+		u8 qid = zx279133_skb_sqm_qid(skb, 0, false);
+
+		if (qid &&
+		    ((ctrl & 0xfe000000U) == 0x08000000U ||
+		     (ctrl & 0xfff80000U) == 0x1e080000U))
+			ctrl = (ctrl & ~0x00070000U) | ((u32)qid << 16);
 		desc->metadata[1] = cpu_to_le32(0x00000701);
-		desc->metadata[4] = cpu_to_le32(READ_ONCE(zx279133_tx_pon_control));
+		desc->metadata[4] = cpu_to_le32(ctrl);
 	} else {
-		desc->metadata[4] = cpu_to_le32(0x08000000);
+		u8 qid = zx279133_skb_sqm_qid(skb, 0, false);
+
+		if (qid &&
+		    (READ_ONCE(skb->priority) & ZX279133_SQM_SKB_PRIO_MASK) !=
+		    ZX279133_SQM_SKB_PRIO_MAGIC &&
+		    READ_ONCE(eth->l2br_active_count) > 0 &&
+		    tx_port >= 1 && tx_port <= 6) {
+			u16 tx_vid = 0;
+			unsigned int k;
+
+			if (skb_vlan_tag_present(skb)) {
+				tx_vid = skb_vlan_tag_get_id(skb);
+			} else if (skb->len >= VLAN_ETH_HLEN) {
+				const struct vlan_ethhdr *vh =
+					(const struct vlan_ethhdr *)skb->data;
+
+				if (eth_type_vlan(vh->h_vlan_proto))
+					tx_vid = ntohs(vh->h_vlan_TCI) &
+						 VLAN_VID_MASK;
+			}
+			{
+				unsigned int seq;
+				bool match_l2;
+
+				do {
+					match_l2 = false;
+					seq = read_seqcount_begin(&eth->l2br_seq);
+					for (k = 0; k < ZX279133_MAX_L2_PON_BRIDGES; k++) {
+						const struct zx279133_l2br_slot *s =
+							&eth->l2br_slots[k];
+
+						if (!s->active ||
+						    (!s->has_pon && s->terminates_l3))
+							continue;
+						if ((!tx_vid &&
+						     (s->lan_untag_mask & BIT(tx_port))) ||
+						    (tx_vid && tx_vid == s->lan_vid &&
+						     (s->lan_tag_mask & BIT(tx_port)))) {
+							match_l2 = true;
+							break;
+						}
+					}
+				} while (read_seqcount_retry(&eth->l2br_seq, seq));
+				if (match_l2)
+					qid = 0U;
+			}
+		}
+		desc->metadata[4] = cpu_to_le32(0x08000000U | ((u32)qid << 16));
 	}
 	slot->skb = skb;
 	slot->ndev = ndev;
@@ -609,8 +684,10 @@ int zx279133_xdp_enqueue(struct zx279133_eth *eth, struct xdp_frame *xdpf)
 					 (zx279133_tx_selector & 0xff) << 24 |
 					 (zx279133_tx_word4_bit23 ? BIT(23) : 0));
 	desc->metadata[0] = cpu_to_le32(ZX279133_IDM_TX_CONTROL |
-					       (zx279133_tx_port & 0xff) << 16);
-	desc->metadata[4] = cpu_to_le32(zx279133_tx_pon_control);
+		((eth->multi_port_mode ? eth->primary_hw_port :
+		  zx279133_tx_port) & 0xff) << 16);
+	desc->metadata[4] = cpu_to_le32(eth->multi_port_mode ?
+		0x08000000U : READ_ONCE(zx279133_tx_pon_control));
 	slot->xdpf = xdpf;
 	slot->ndev = eth->ndev;
 	slot->dma = dma;
@@ -674,8 +751,10 @@ int zx279133_xsk_rx_enqueue(struct zx279133_eth *eth, struct xdp_buff *xdp)
 					 (zx279133_tx_selector & 0xff) << 24 |
 					 (zx279133_tx_word4_bit23 ? BIT(23) : 0));
 	desc->metadata[0] = cpu_to_le32(ZX279133_IDM_TX_CONTROL |
-					       (zx279133_tx_port & 0xff) << 16);
-	desc->metadata[4] = cpu_to_le32(zx279133_tx_pon_control);
+		((eth->multi_port_mode ? eth->primary_hw_port :
+		  zx279133_tx_port) & 0xff) << 16);
+	desc->metadata[4] = cpu_to_le32(eth->multi_port_mode ?
+		0x08000000U : READ_ONCE(zx279133_tx_pon_control));
 	slot->xsk_rx = xdp;
 	slot->ndev = eth->ndev;
 	slot->dma = dma;
@@ -745,8 +824,11 @@ void zx279133_xsk_tx(struct zx279133_eth *eth)
 				    (zx279133_tx_word4_bit23 ? BIT(23) : 0));
 		desc->metadata[0] =
 			cpu_to_le32(ZX279133_IDM_TX_CONTROL |
-				    (zx279133_tx_port & 0xff) << 16);
-		desc->metadata[4] = cpu_to_le32(zx279133_tx_pon_control);
+				    ((eth->multi_port_mode ?
+				      eth->primary_hw_port :
+				      zx279133_tx_port) & 0xff) << 16);
+		desc->metadata[4] = cpu_to_le32(eth->multi_port_mode ?
+			0x08000000U : READ_ONCE(zx279133_tx_pon_control));
 		slot->ndev = eth->ndev;
 		slot->dma = dma;
 		slot->len = xdp_desc.len;
@@ -1093,16 +1175,51 @@ static const u32 zx279133_xmac_stat_regs[ZX279133_XMAC_STATS] = {
 	[ZX279133_XMAC_TX_OCTETS] = ZX279133_XMAC_STAT_TX_OCTETS,
 };
 
+static const u32 zx279133_smac_stat_regs[ZX279133_XMAC_STATS] = {
+	[ZX279133_XMAC_RX_FRAMES] = ZX279133_SMAC_STAT_RX_FRAMES,
+	[ZX279133_XMAC_RX_OCTETS] = ZX279133_SMAC_STAT_RX_OCTETS,
+	[ZX279133_XMAC_TX_FRAMES] = ZX279133_SMAC_STAT_TX_FRAMES,
+	[ZX279133_XMAC_TX_OCTETS] = ZX279133_SMAC_STAT_TX_OCTETS,
+};
+
+static bool zx279133_mac_stat_slot_active(const struct zx279133_eth *eth,
+					  unsigned int slot)
+{
+	int p;
+
+	if (slot == 4U + eth->primary_xmac_index)
+		return true;
+	if (!eth->multi_port_mode)
+		return slot == 4U && eth->lan_ndev;
+	for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
+		if (READ_ONCE(eth->phys_ports[p].ndev) &&
+		    eth->phys_ports[p].mac_index == slot)
+			return true;
+	}
+	return false;
+}
+
+static u32 zx279133_mac_stat_read(struct zx279133_eth *eth, unsigned int slot,
+				  unsigned int i)
+{
+	if (slot < 4U)
+		return readl(eth->base + ZX279133_SMAC_BASE(slot) +
+			     zx279133_smac_stat_regs[i]);
+	if (slot == 4U)
+		return readl(eth->base + ZX279133_XMAC0_BASE +
+			     zx279133_xmac_stat_regs[i]);
+	return readl(eth->base + ZX279133_XMAC1_BASE +
+		     zx279133_xmac_stat_regs[i]);
+}
+
 static u32 zx279133_xmac_stat_read(struct zx279133_eth *eth, unsigned int i)
 {
-	u32 base = eth->primary_xmac_index == 0 ? ZX279133_XMAC0_BASE : ZX279133_XMAC1_BASE;
-	return readl(eth->base + base +
-		     zx279133_xmac_stat_regs[i]);
+	return zx279133_mac_stat_read(eth, 4U + eth->primary_xmac_index, i);
 }
 
 static void zx279133_xmac_stats_update(struct zx279133_eth *eth)
 {
-	unsigned int i;
+	unsigned int slot, i;
 	u32 now;
 
 	lockdep_assert_held(&eth->xmac_stats_lock);
@@ -1114,6 +1231,57 @@ static void zx279133_xmac_stats_update(struct zx279133_eth *eth)
 		eth->xmac_stats[i] += (u32)(now - eth->xmac_stats_last[i]);
 		eth->xmac_stats_last[i] = now;
 	}
+
+	for (slot = 0; slot < ZX279133_QOS_SSCH_PORTS; slot++) {
+		if (!zx279133_mac_stat_slot_active(eth, slot))
+			continue;
+		for (i = 0; i < ZX279133_XMAC_STATS; i++) {
+			now = zx279133_mac_stat_read(eth, slot, i);
+			eth->mac_stats[slot][i] +=
+				(u32)(now - eth->mac_stats_last[slot][i]);
+			eth->mac_stats_last[slot][i] = now;
+		}
+	}
+}
+
+void zx279133_smac_stats_pre_reset(struct zx279133_eth *eth,
+				   unsigned int smac_idx)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	if (smac_idx >= 4U)
+		return;
+	spin_lock_irqsave(&eth->xmac_stats_lock, flags);
+	if (eth->xmac_stats_live &&
+	    zx279133_mac_stat_slot_active(eth, smac_idx)) {
+		for (i = 0; i < ZX279133_XMAC_STATS; i++) {
+			u32 now = zx279133_mac_stat_read(eth, smac_idx, i);
+
+			eth->mac_stats[smac_idx][i] +=
+				(u32)(now - eth->mac_stats_last[smac_idx][i]);
+			eth->mac_stats_last[smac_idx][i] = 0;
+		}
+	}
+	spin_unlock_irqrestore(&eth->xmac_stats_lock, flags);
+}
+
+void zx279133_smac_stats_post_reset(struct zx279133_eth *eth,
+				    unsigned int smac_idx)
+{
+	unsigned long flags;
+	unsigned int i;
+
+	if (smac_idx >= 4U)
+		return;
+	spin_lock_irqsave(&eth->xmac_stats_lock, flags);
+	if (eth->xmac_stats_live &&
+	    zx279133_mac_stat_slot_active(eth, smac_idx)) {
+		for (i = 0; i < ZX279133_XMAC_STATS; i++)
+			eth->mac_stats_last[smac_idx][i] =
+				zx279133_mac_stat_read(eth, smac_idx, i);
+	}
+	spin_unlock_irqrestore(&eth->xmac_stats_lock, flags);
 }
 
 /*
@@ -1123,12 +1291,19 @@ static void zx279133_xmac_stats_update(struct zx279133_eth *eth)
 void zx279133_xmac_stats_start(struct zx279133_eth *eth)
 {
 	unsigned long flags;
-	unsigned int i;
+	unsigned int slot, i;
 
 	spin_lock_irqsave(&eth->xmac_stats_lock, flags);
 	zx279133_xmac_stats_update(eth);
 	for (i = 0; i < ZX279133_XMAC_STATS; i++)
 		eth->xmac_stats_last[i] = zx279133_xmac_stat_read(eth, i);
+	for (slot = 0; slot < ZX279133_QOS_SSCH_PORTS; slot++) {
+		if (!zx279133_mac_stat_slot_active(eth, slot))
+			continue;
+		for (i = 0; i < ZX279133_XMAC_STATS; i++)
+			eth->mac_stats_last[slot][i] =
+				zx279133_mac_stat_read(eth, slot, i);
+	}
 	eth->xmac_stats_live = true;
 	spin_unlock_irqrestore(&eth->xmac_stats_lock, flags);
 
@@ -1739,15 +1914,22 @@ static int zx279133_get_rxfh_fields_common(struct zx279133_eth *eth,
 			fields->data = RXH_IP_SRC | RXH_IP_DST | RXH_L3_PROTO |
 				       RXH_L4_B_0_1 | RXH_L4_B_2_3;
 		return 0;
+	case ESP_V6_FLOW:
+		if (!READ_ONCE(eth->rx_hash_ipv6_active))
+			return 0;
+		fallthrough;
+	case ESP_V4_FLOW:
+		if (READ_ONCE(eth->rx_hash_esp_active))
+			fields->data = RXH_IP_SRC | RXH_IP_DST | RXH_L3_PROTO |
+				       RXH_L4_B_0_1 | RXH_L4_B_2_3;
+		return 0;
 	case SCTP_V4_FLOW:
 	case AH_ESP_V4_FLOW:
 	case AH_V4_FLOW:
-	case ESP_V4_FLOW:
 	case IPV4_FLOW:
 	case SCTP_V6_FLOW:
 	case AH_ESP_V6_FLOW:
 	case AH_V6_FLOW:
-	case ESP_V6_FLOW:
 	case IPV6_FLOW:
 	case ETHER_FLOW:
 		return 0;
@@ -2035,14 +2217,44 @@ zx279133_lan_netdev_tx_timeout(struct zx279133_lan_service *service,
 	zx279133_tx_timeout_common(eth, ndev, txqueue);
 }
 
+static int zx279133_netdev_mac_slot(const struct zx279133_eth *eth,
+				    const struct net_device *ndev)
+{
+	int p;
+
+	if (!ndev)
+		return -1;
+	if (!eth->multi_port_mode && ndev == eth->lan_ndev)
+		return 4;
+	for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
+		if (READ_ONCE(eth->phys_ports[p].ndev) == ndev &&
+		    eth->phys_ports[p].mac_index < ZX279133_QOS_SSCH_PORTS)
+			return eth->phys_ports[p].mac_index;
+	}
+	return -1;
+}
+
 static void
 zx279133_lan_netdev_get_stats64(struct zx279133_lan_service *service,
 				struct net_device *ndev,
 			       struct rtnl_link_stats64 *stats)
 {
 	struct zx279133_eth *eth = zx279133_lan_service_to_eth(service);
+	int slot;
 
 	zx279133_fill_stats64(ndev, zx279133_netdev_stats(eth, ndev), stats);
+	slot = zx279133_netdev_mac_slot(eth, ndev);
+	if (slot >= 0) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&eth->xmac_stats_lock, flags);
+		zx279133_xmac_stats_update(eth);
+		stats->rx_packets = eth->mac_stats[slot][ZX279133_XMAC_RX_FRAMES];
+		stats->rx_bytes = eth->mac_stats[slot][ZX279133_XMAC_RX_OCTETS];
+		stats->tx_packets = eth->mac_stats[slot][ZX279133_XMAC_TX_FRAMES];
+		stats->tx_bytes = eth->mac_stats[slot][ZX279133_XMAC_TX_OCTETS];
+		spin_unlock_irqrestore(&eth->xmac_stats_lock, flags);
+	}
 }
 
 static struct zx279133_eth *
@@ -2284,7 +2496,7 @@ static void zx279133_sg351_ge_unregister(struct zx279133_lan_service *service,
 
 	mutex_lock(&eth->datapath_lock);
 	ndev = READ_ONCE(eth->phys_ports[port_idx].ndev);
-	if (ndev)
+	if (ndev && !eth->multi_port_mode)
 		zx279133_qos_forget_dev(eth, ndev);
 	WRITE_ONCE(eth->phys_ports[port_idx].ndev, NULL);
 	eth->phys_ports[port_idx].link_up = false;
@@ -2320,11 +2532,35 @@ static int zx279133_sg351_ge_open(struct zx279133_lan_service *service,
 		if (ret)
 			goto out_unlock;
 		did_hw = true;
-	} else if (port_idx == 3 && eth->phys_ports[3].ndev) {
-		ret = zx279133_direct_port_bringup(eth,
-						   eth->phys_ports[3].hw_port);
-		if (ret)
-			goto out_unlock;
+	} else if (READ_ONCE(eth->phys_ports[port_idx].ndev)) {
+		u8 hw_port = eth->phys_ports[port_idx].hw_port;
+		u8 mac_idx = eth->phys_ports[port_idx].mac_index;
+
+		mutex_lock(&eth->xmac_lock);
+		if (eth->phys_ports[port_idx].link_up)
+			zx279133_smac_link_up(eth, mac_idx,
+					      eth->phys_ports[port_idx].speed,
+					      eth->phys_ports[port_idx].duplex);
+		else
+			zx279133_smac_init(eth, mac_idx);
+		mutex_unlock(&eth->xmac_lock);
+
+		if (!(eth->brought_up_port_mask & BIT(hw_port))) {
+			u8 target;
+
+			ret = zx279133_direct_port_bringup(eth, hw_port);
+			if (ret)
+				goto out_unlock;
+			target = zx279133_multi_active_wan_port(eth);
+			ret = zx279133_multi_sync_port_modes(eth, target);
+			if (!ret &&
+			    target != READ_ONCE(eth->active_global_wan_port))
+				ret = zx279133_np_set_global_wan_port(eth,
+								      target);
+			if (ret)
+				goto out_unlock;
+		}
+		zx279133_program_spa_uc_macs(eth);
 	}
 
 	if (!eth->xpcs_runtime_held) {
@@ -2394,6 +2630,7 @@ static void zx279133_sg351_ge_link_up(struct zx279133_lan_service *service,
 	if (eth->hardware_prepared)
 		zx279133_smac_link_up(eth, mac_idx, speed, duplex);
 	mutex_unlock(&eth->xmac_lock);
+	zx279133_wan_port_schedule_sync(eth);
 }
 
 static void zx279133_sg351_ge_link_down(struct zx279133_lan_service *service,
@@ -2411,6 +2648,7 @@ static void zx279133_sg351_ge_link_down(struct zx279133_lan_service *service,
 	if (eth->hardware_prepared)
 		zx279133_smac_link_down(eth, mac_idx);
 	mutex_unlock(&eth->xmac_lock);
+	zx279133_wan_port_schedule_sync(eth);
 }
 
 static netdev_tx_t zx279133_sg351_ge_xmit(struct zx279133_lan_service *service,
@@ -2434,12 +2672,21 @@ static void zx279133_sg351_ge_rx_mode(struct zx279133_lan_service *service)
 	schedule_work(&eth->rx_mode_work);
 }
 
+static int zx279133_sg351_ge_vlan_update(struct zx279133_lan_service *service,
+					 __be16 proto, u16 vid, bool add)
+{
+	return zx279133_wan_vlan_update(zx279133_lan_service_to_eth(service),
+					proto, vid, add);
+}
+
 /* The SG351 PON child shares the IDM rings with the four Ethernet ports. */
 int zx279133_pon_prepare(struct zx279133_eth *eth, bool datapath)
 {
 	int ret;
 
 	lockdep_assert_held(&eth->datapath_lock);
+	if (!eth->has_pon_port)
+		return -ENODEV;
 	if (!eth->hardware_prepared) {
 		ret = zx279133_hardware_prepare(eth);
 		if (ret)
@@ -2449,9 +2696,17 @@ int zx279133_pon_prepare(struct zx279133_eth *eth, bool datapath)
 		return 0;
 
 	if (eth->multi_port_mode) {
-		ret = zx279133_direct_port_bringup(eth, 6);
-		if (ret)
-			return ret;
+		if (!(eth->brought_up_port_mask & BIT(0))) {
+			ret = zx279133_direct_port_bringup(eth, 0);
+			if (ret)
+				return ret;
+		}
+		if (eth->primary_hw_port != 6 &&
+		    !(eth->brought_up_port_mask & BIT(6))) {
+			ret = zx279133_direct_port_bringup(eth, 6);
+			if (ret)
+				return ret;
+		}
 	}
 
 	if (!eth->xpcs_runtime_held) {
@@ -2526,4 +2781,5 @@ const struct zx279133_lan_service_ops zx279133_lan_service_ops = {
 	.sg351_ge_xmit = zx279133_sg351_ge_xmit,
 	.sg351_get_nppt_base = zx279133_sg351_get_nppt_base,
 	.sg351_ge_rx_mode = zx279133_sg351_ge_rx_mode,
+	.sg351_ge_vlan_update = zx279133_sg351_ge_vlan_update,
 };

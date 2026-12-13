@@ -30,6 +30,24 @@ int zx279133_host_put(struct zx279133_host_manager *manager,
 		      struct zte_nppt_host *host);
 void zx279133_hosts_show(struct zx279133_host_manager *manager, struct seq_file *s);
 int zx279133_nppt_topology_reset(struct zte_nppt *np);
+void zx279133_hosts_l2br_sync(struct zx279133_host_manager *manager);
+void zx279133_nppt_l2br_fdb_sync(struct zte_nppt *np);
+void zx279133_nppt_l2br_obs_flush(struct zte_nppt *np);
+bool zx279133_nppt_l2br_resolve_port(struct zte_nppt *np, int br_ifindex,
+				     u16 br_vid, int port_ifindex,
+				     bool allow_nolearn,
+				     u16 *npu_port, u8 *br_bit);
+bool zx279133_nppt_fdb_is_pure_l2br(struct zte_nppt *np,
+				    struct net_device *br_dev,
+				    int br_ifindex, u16 br_vid);
+void zx279133_hosts_observe_l2br_mac(struct zx279133_host_manager *manager,
+				     int br_ifindex, int port_ifindex,
+				     u16 vid, u8 br_bit, const u8 *mac);
+void zx279133_hosts_l2br_stats(struct zx279133_host_manager *manager,
+			       const int br_ifidx[4], const u16 br_vids[4],
+			       const bool active[4], u16 *cache_used,
+			       u16 *hw_programmed, u16 slot_learned[4],
+			       u16 slot_hw[4]);
 bool zx279133_nppt_host_port_valid(struct zte_nppt *np, u16 port);
 bool zx279133_nppt_dev_owned(struct zte_nppt *np, struct net_device *dev);
 

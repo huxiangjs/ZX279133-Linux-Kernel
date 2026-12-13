@@ -42,14 +42,19 @@ struct seq_file;
 #define ZTE_NPPT_CAP_WAN_VID_KEY	BIT_ULL(8)
 /* Per-WANID SDT 0x14/0x15 <= /64 prefix rewrite + fast[4..7] adjustment. */
 #define ZTE_NPPT_CAP_NAT66_PREFIX	BIT_ULL(9)
+#define ZTE_NPPT_CAP_MULTI_PORT		BIT_ULL(10)
 /* mcode_intel.bin SDT 0x02/0x14/0x15/0x19 IPv4-in-IPv6 (4in6) encap/decap. */
 #define ZTE_NPPT_CAP_TUN_4IN6		BIT_ULL(11)
+#define ZTE_NPPT_CAP_IPV6_VID_KEY	BIT_ULL(12)
 
 enum zx279133_flow_port {
 	ZX279133_FLOW_PORT_NONE,
 	ZX279133_FLOW_PORT_LAN,
 	ZX279133_FLOW_PORT_WAN,
 };
+
+/* Sentinel in *pon_tcont marking an Ethernet WAN driven via SSCH (1..6) */
+#define ZX279133_PON_TCONT_SSCH_WAN	0xffU
 
 struct zx279133_wanid_profile {
 	u8 mac[ETH_ALEN];
@@ -107,6 +112,7 @@ struct zte_nppt_client_ops {
 	int (*reset)(void *priv);
 	/* Existing topology worker, after successful invalidation/drain. */
 	void (*resync)(void *client);
+	void (*evict_ext_meters)(void *client);
 };
 
 int zte_nppt_register_client(const struct zte_nppt_client_ops *ops);

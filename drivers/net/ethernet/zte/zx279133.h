@@ -9,15 +9,54 @@
 #include <linux/interrupt.h>
 #include <linux/mdio.h>
 #include <linux/netdevice.h>
+#include <linux/notifier.h>
 #include <linux/phylink.h>
 #include <linux/ptp_clock_kernel.h>
+#include <linux/seqlock.h>
 #include <linux/workqueue.h>
+#include <uapi/linux/if_tun.h>
 
 #include <net/xdp.h>
 
 #include "zx279133-stats.h"
 #include "zx279133-lan.h"
 #include "zx279133-qos.h"
+#include "zx279133-seddr.h"
+
+/* Rear PPU Instruction SRAM Partitioning (mcode_intel.bin 12,288 / 16,384 slots):
+ *   - PC 10800..11799 (1,000 slots): NPU-SQM v5 (D-07 PLCR-4K + D-11 L3/L4/L7 DPI)
+ *   - PC 11800..12199 (  400 slots): Proxy / Tunnel software acceleration (D-04 + D-10)
+ *   - PC 12200..12207 (    8 slots): Guard band before OEM tail (12208 / 16304)
+ */
+#define ZX279133_PPU_SQM_PROG_START	10800U
+#define ZX279133_PPU_SQM_PROG_END	11800U
+#define ZX279133_PPU_SQM_D07_PC		10800U
+#define ZX279133_PPU_SQM_D11_PC		10808U
+#define ZX279133_PPU_TUN_PROG_START	11800U
+#define ZX279133_PPU_TUN_PROG_END	12200U
+
+#define ZX279133_PPU_L2BR_D13_PC		6896U
+#define ZX279133_PPU_L2BR_D13_WORDS		128U
+#define ZX279133_PPU_L2BR_D13_EXT_PC		7032U
+#define ZX279133_PPU_L2BR_D13_EXT_WORDS		144U
+#define ZX279133_MAX_L2_PON_BRIDGES		4U
+#define ZX279133_PPU_TUN_D04_PC		11800U
+#define ZX279133_PPU_TUN_D04_WORDS	56U
+#define ZX279133_PPU_ESP_D10_PC		11856U
+#define ZX279133_PPU_ESP_D10_WORDS	48U
+#define ZX279133_PPU_META3_HASH_VALID	BIT(31)
+#define ZX279133_PPU_META3_TUN_HINT	BIT(30)
+#define ZX279133_PPU_META3_L3_UNFRAG	BIT(29)
+#define ZX279133_PPU_META3_SQM_HINT	BIT(28)
+#define ZX279133_PPU_META3_SQM_MASK	0x1fffU
+#define ZX279133_TUN_BATCH_MAX		64U
+#define ZX279133_MAX_TUN_DEVS		8U
+#define ZX279133_TUN_MAX_BYPASS_PORTS	16U
+#define ZX279133_TUN_MAX_BYPASS_IPS	16U
+#define ZX279133_TUN_MAX_LOCAL_IPS	16U
+#define ZX279133_TUN_PROTO_TCP		BIT(0)
+#define ZX279133_TUN_PROTO_UDP		BIT(1)
+#define ZX279133_TUN_PROTO_BOTH		(ZX279133_TUN_PROTO_TCP | ZX279133_TUN_PROTO_UDP)
 
 #define ZX279133_NUM_CLOCKS	6
 #define ZX279133_NUM_IRQS	5
@@ -52,9 +91,25 @@
 extern u32 zx279133_tx_pon_control;
 extern u16 zx279133_omcc_gem_id;
 extern u32 (*zx279133_pon_tx_ctrl_hook)(const struct sk_buff *skb);
+struct zte_pon_l2br_port_info {
+	u16 uni_vid;
+	u16 wire_vid;
+	u16 gem_id;
+	u16 usch_qid;
+	u8 tcont_idx;
+	u8 pon_pcp;
+	u8 vlan_act;
+	bool mcast_only;
+};
+
 extern int (*zx279133_pon_flow_gem_hook)(u16 vlan_id, u8 pcp, u16 *gem_id,
 					 u8 *tcont_idx);
+extern int (*zx279133_pon_l2br_info_hook)(u16 subif_vid, u8 subif_pcp,
+					  bool has_pcp_map,
+					  struct zte_pon_l2br_port_info *out);
 extern void (*zx279133_pon_rx_fixup_hook)(struct sk_buff *skb);
+extern void (*zx279133_pon_rx_omci_hook)(const u8 *data, unsigned int len,
+					 u32 word1);
 #define zx279133_tx_word4_bit23		0
 #define zx279133_tx_hw_csum		1
 #define zx279133_idm_cfg_bit24		0
@@ -150,6 +205,23 @@ extern void (*zx279133_pon_rx_fixup_hook)(struct sk_buff *skb);
 #define ZX279133_QMG_VR_GAP		0x24068
 #define ZX279133_QMG_WOE_RED_WATERMARK	0x20088
 #define ZX279133_QMG_RAM_MASK		GENMASK(4, 0)
+#define ZX279132_QMG_RAM_MASK		GENMASK(3, 0)
+
+/*
+ * SE SMMU0 internal SRAM partition layout:
+ *  - ZX279133 (5-bank QMG = 0x1f): QMG owns [4096, 12288), ERAM starts at
+ *    12288..45055, stat_base = 36864, PLCR mode-3 base = 40960 (0xa000).
+ *  - ZX279132 (4-bank QMG = 0x0f): QMG owns [12288, 20480), ERAM starts at
+ *    4096..12287 and continues at 20480..36863, stat_base = 36864,
+ *    PLCR mode-3 base = 45056 (0xb000).
+ */
+#define ZX279133_SMMU0_ERAM_START_BLOCK	12288U
+#define ZX279132_SMMU0_ERAM_START_BLOCK	4096U
+#define ZX279132_SMMU0_QMG_SKIP_START	12288U
+#define ZX279132_SMMU0_QMG_SKIP_END	20480U
+#define ZX279132_SMMU0_PRE_QMG_SHIFT	8192U
+#define ZX279132_SMMU0_POST_QMG_SHIFT	3310U
+#define ZX279133_WAN_PORT_NONE		0xffU
 #define ZX279133_QMG_LOW16_MASK		GENMASK(15, 0)
 #define ZX279133_QMG_HIGH16_MASK		GENMASK(31, 16)
 #define ZX279133_QMG_ENABLE_BIT		BIT(31)
@@ -165,8 +237,10 @@ extern void (*zx279133_pon_rx_fixup_hook)(struct sk_buff *skb);
 
 #define ZX279133_RED_CFG			0x20004
 #define ZX279133_RED_IN_SHARE_MAX	0x20040
+#define ZX279132_RED_ALL_SHARE_MAX	0x20050
 #define ZX279133_RED_UP_IN_SHARE_MAX	0x20060
 #define ZX279133_RED_DOWN_IN_SHARE_MAX	0x20064
+#define ZX279132_RED_CW_IN_SHARE_MAX	0x20068
 #define ZX279133_RED_ALL_OUT_SHARE_MAX	0x2006c
 #define ZX279133_RED_DOWN_OUT_MAX	0x20070
 #define ZX279133_RED_UP_OUT_MAX		0x20074
@@ -177,6 +251,8 @@ extern void (*zx279133_pon_rx_fixup_hook)(struct sk_buff *skb);
 #define ZX279133_RED_WOE_IN_SHARE_MAX	0x20348
 #define ZX279133_RED_WOE_OUT_SHARE_MAX	0x2034c
 #define ZX279133_RED_CFG_MASK		GENMASK(7, 0)
+#define ZX279132_RED_CFG_MASK		GENMASK(4, 0)
+#define ZX279132_RED_CFG_VALUE		0x16U
 #define ZX279133_RED_SHARE14_MASK	GENMASK(13, 0)
 #define ZX279133_RED_SHARE15_MASK	GENMASK(14, 0)
 #define ZX279133_RED_LOW16_MASK		GENMASK(15, 0)
@@ -217,9 +293,22 @@ extern void (*zx279133_pon_rx_fixup_hook)(struct sk_buff *skb);
 
 #define ZX279133_SSCH_CFG		0x2c000
 #define ZX279133_SSCH_AGING_TIME		0x2c004
+#define ZX279133_SSCH_IND_CMD		0x2c014
+#define ZX279133_SSCH_IND_DONE		0x2c018
+#define ZX279133_SSCH_IND_DATA		0x2c01c
 #define ZX279133_SSCH_SPEND_BYTE		0x2c024
 #define ZX279133_SSCH_FILL_TIME		0x2c028
+#define ZX279133_SSCH_MODE0		0x2c02c
+#define ZX279133_SSCH_MODE1		0x2c030
+#define ZX279133_SSCH_QUEUE_ENABLE0	0x2c060
+#define ZX279133_SSCH_QUEUE_ENABLE1	0x2c064
 #define ZX279133_SSCH_CFG_MASK		(BIT(13) | BIT(12) | BIT(1) | BIT(0))
+#define ZX279133_SSCH_FLAT_CFG_MASK	GENMASK(13, 0)
+#define ZX279133_SSCH_IND_CMD_MASK	0xffc0007fU
+#define ZX279133_SSCH_IND_DONE_BIT	BIT(0)
+/* Ports 0..7 are UNI/loopback channels; Port 8 (Q64..71 = RED 384..391) is CPU RX. */
+#define ZX279133_SSCH_PORT_COUNT		9
+#define ZX279133_SSCH_QUEUE_COUNT	72
 #define ZX279133_SSCH_SPEND_BYTE_MASK	(GENMASK(15, 8) | GENMASK(5, 0))
 #define ZX279133_SSCH_FILL_TIME_MASK	GENMASK(17, 0)
 
@@ -243,11 +332,41 @@ extern void (*zx279133_pon_rx_fixup_hook)(struct sk_buff *skb);
 
 #define ZX279133_USCH_CFG		0x28000
 #define ZX279133_USCH_AGING_TIME		0x28004
+#define ZX279133_USCH_SW_AGE_CFG	0x28008
+#define ZX279133_USCH_IND_CMD		0x28014
+#define ZX279133_USCH_IND_DONE		0x28018
+#define ZX279133_USCH_IND_DATA		0x2801c
 #define ZX279133_USCH_SPEND_BYTE	0x28024
+#define ZX279133_USCH_FILL_TIME		0x28028
+#define ZX279133_USCH_PON_SHARP_FILL	0x28034
+#define ZX279133_USCH_PON_SHARP_MAX	0x28038
+#define ZX279133_USCH_QUESCH_MOUNT(t)	(0x28340 + 4 * (t))
+#define ZX279133_USCH_PQ_SHARP_EN	BIT(0)
+#define ZX279133_USCH_DWRR_EN		BIT(1)
+#define ZX279133_USCH_QUEUE_AGE_EN	BIT(2)
+#define ZX279133_USCH_QUEUE_AGE_MODE	BIT(3)
+#define ZX279133_USCH_TCONT_SHARP_EN	BIT(4)
+#define ZX279133_USCH_QUESCH_SHARP_EN	BIT(5)
+#define ZX279133_USCH_SECSCH_DWRR_EN	BIT(6)
+#define ZX279133_USCH_PON_SHARP_EN	BIT(7)
 #define ZX279133_USCH_CFG_MASK		GENMASK(6, 0)
-#define ZX279133_USCH_SG351_CFG_MASK	(BIT(6) | BIT(5) | BIT(4) | \
-					 BIT(2) | BIT(1) | BIT(0))
+#define ZX279133_USCH_FLAT_CFG_MASK	(ZX279133_USCH_SECSCH_DWRR_EN | \
+					 ZX279133_USCH_QUEUE_AGE_MODE | \
+					 ZX279133_USCH_QUEUE_AGE_EN | \
+					 ZX279133_USCH_DWRR_EN)
+#define ZX279133_USCH_SW_AGE_MASK	GENMASK(9, 0)
+#define ZX279133_USCH_IND_CMD_MASK	0xffc001ffU
+#define ZX279133_USCH_IND_DONE_BIT	BIT(0)
 #define ZX279133_USCH_SPEND_BYTE_MASK	GENMASK(5, 0)
+#define ZX279133_USCH_FILL_TIME_MASK	GENMASK(17, 0)
+#define ZX279133_USCH_SHARP_FILL_MASK	GENMASK(20, 0)
+#define ZX279133_USCH_SHARP_MAX_MASK	GENMASK(21, 0)
+#define ZX279133_USCH_TCONT_COUNT	40
+#define ZX279133_USCH_PQ_SHARP_TCONTS	16
+#define ZX279133_USCH_SECSCH_COUNT	160
+#define ZX279133_USCH_QUESCH_SHARP_COUNT 36
+#define ZX279133_SCH_AUTO_GATE_REG	0x00b8
+#define ZX279133_SCH_AUTO_GATE_BIT	BIT(6)
 
 #define ZX279133_UOPC_TCONT_CMD		0x30000
 #define ZX279133_UOPC_BURST_NUM		0x3004c
@@ -406,6 +525,9 @@ extern void (*zx279133_pon_rx_fixup_hook)(struct sk_buff *skb);
 #define ZX279133_SPA_IND_READ		BIT(27)
 #define ZX279133_MCODE_MAGIC		0xffffaaaa
 #define ZX279133_MCODE_INST_NUM	12288
+#define ZX279132_PPU_OEM_TAIL_START	16304U
+#define ZX279132_PPU_SE_TRAMP_PC	6864U
+#define ZX279132_PPU_SE_TRAMP_MAX	8U
 #define ZX279133_MCODE_TAG_PKT_TYPE	0xbdbdbdbd
 #define ZX279133_MCODE_TAG_DUP		0xcccccccc
 #define ZX279133_MCODE_TAG_SKIP		0xdddddddd
@@ -536,6 +658,12 @@ static inline u32 zx279133_idm_tx_done_reg(unsigned int queue)
 #define ZX279133_XMAC_STAT_TX_GOOD	0x20b0
 #define ZX279133_XMAC_STAT_RX_FRAMES	0x2400
 #define ZX279133_XMAC_STAT_RX_OCTETS	0x2420
+
+/* DW GMAC MMC 32-bit counters at SMAC0..3 (0x40000 * (i + 1) + 0x07xx). */
+#define ZX279133_SMAC_STAT_TX_OCTETS	0x0714
+#define ZX279133_SMAC_STAT_TX_FRAMES	0x0718
+#define ZX279133_SMAC_STAT_RX_FRAMES	0x0780
+#define ZX279133_SMAC_STAT_RX_OCTETS	0x0784
 /* PTP/TOD registers are word-addressed as 0x704c..0x706a by np.ko. */
 #define ZX279133_PTP_AGC_CFG		0x2c0000
 #define ZX279133_PTP_AGC_WORK_CLOCKS	GENMASK(1, 0)
@@ -652,6 +780,71 @@ struct zx279133_rx_stats {
 	u64_stats_t cpu_polls[2];
 	u64_stats_t overlaps;
 	u64_stats_t foreign_pages;
+	u64_stats_t rx_tun_xmit_packets;
+	u64_stats_t rx_tun_xmit_bytes;
+	u64_stats_t rx_tun_csum_valid;
+	u64_stats_t rx_tun_ring_drops;
+	u64_stats_t rx_tun_fallbacks;
+	u64_stats_t rx_tun_route_hits;
+	u64_stats_t rx_tun_bypass_hits;
+};
+
+struct zx279133_tun_port_range {
+	u16 start;
+	u16 end;
+	u8 proto_mask;
+};
+
+struct zx279133_tun_ip4_cidr {
+	__be32 net_be;
+	__be32 mask_be;
+	u8 plen;
+};
+
+struct zx279133_tun_ctx {
+	u32 ctx_id;
+	struct net_device *tun_dev, *lan_br_dev;
+	struct net_device *devs[ZX279133_MAX_TUN_DEVS];
+	u8 dev_count;
+	s8 fakeip_idx;
+	bool route_fib;
+	u8 dsa_vport_mask;
+	u64 lan_port_mask;
+	__be32 lan_net_be;
+	__be32 lan_mask_be;
+	__be32 fakeip4_net_be;
+	__be32 fakeip4_mask_be;
+	__be64 fakeip6_net_hi_be;
+	__be64 fakeip6_mask_hi_be;
+	u8 lan_gw_mac[ETH_ALEN];
+	u8 v4_plen, v6_plen;
+	u16 lan_vid;
+	bool has_lan_gw_mac;
+	u8 bypass_port_cnt;
+	u8 bypass_ip_cnt;
+	u8 local_v4_cnt;
+	struct zx279133_tun_port_range bypass_ports[ZX279133_TUN_MAX_BYPASS_PORTS];
+	struct zx279133_tun_ip4_cidr bypass_ips[ZX279133_TUN_MAX_BYPASS_IPS];
+	__be32 local_v4[ZX279133_TUN_MAX_LOCAL_IPS];
+	struct rcu_head rcu;
+} ____cacheline_aligned;
+
+struct zx279133_tun_cfg {
+	char tun_name[IFNAMSIZ];
+	char lan_name[IFNAMSIZ];
+	__be32 fakeip4_net_be;
+	__be32 fakeip4_mask_be;
+	__be64 fakeip6_net_hi_be;
+	__be64 fakeip6_mask_hi_be;
+	u8 v4_plen;
+	u8 v6_plen;
+	bool enabled;
+	bool auto_discover;
+	bool route_fib;
+	u8 bypass_port_cnt;
+	u8 bypass_ip_cnt;
+	struct zx279133_tun_port_range bypass_ports[ZX279133_TUN_MAX_BYPASS_PORTS];
+	struct zx279133_tun_ip4_cidr bypass_ips[ZX279133_TUN_MAX_BYPASS_IPS];
 };
 
 /*
@@ -677,6 +870,65 @@ struct zx279133_wanid_slot {
 	bool snat6_saved;
 	bool dnat6_saved;
 	bool hl_saved;
+};
+
+#define ZX279133_L2BR_MAX_HW_PORT	7
+#define ZX279133_MAX_L2BR_DIAGS		8
+
+enum zx279133_l2br_reject_reason {
+	ZX279133_L2BR_REJ_NONE = 0,
+	ZX279133_L2BR_REJ_PON_UNREADY,
+	ZX279133_L2BR_REJ_PON_PORT_INVALID,
+	ZX279133_L2BR_REJ_PON_OMCI_UNMAPPED,
+	ZX279133_L2BR_REJ_MULTI_PON_PORTS,
+	ZX279133_L2BR_REJ_NO_LAN_PORTS,
+	ZX279133_L2BR_REJ_LAN_VLAN_INVALID,
+	ZX279133_L2BR_REJ_SLOT_CONFLICT,
+	ZX279133_L2BR_REJ_SLOTS_FULL,
+	ZX279133_L2BR_REJ_HW_VLAN_APPLY,
+};
+
+struct zx279133_l2br_diag {
+	int br_ifindex;
+	u16 br_vid;
+	u16 detail_vid;
+	u8 reason;
+	bool vlan_filtered;
+};
+
+struct zx279133_l2br_slot {
+	int br_ifindex;
+	int pon_ifindex;
+	int mcast_pon_ifindex;
+	int lan_subif_idx[ZX279133_L2BR_MAX_HW_PORT];
+	u32 lan_port_mask;
+	u32 lan_untag_mask;
+	u32 lan_tag_mask;
+	u16 br_vid;
+	u16 vid;
+	u16 uni_vid;
+	u16 wire_vid;
+	u16 mcast_vid;
+	u16 lan_vid;
+	u16 pon_tci;
+	u16 lan_tci;
+	u16 gem_id;
+	u16 usch_qid;
+	u8 tcont_idx;
+	u8 pon_pcp;
+	u8 lan_pcp;
+	u8 vlan_act;
+	bool vlan_filtered;
+	bool has_pon;
+	bool terminates_l3;
+	bool active;
+};
+
+#define ZX279133_L2BR_OBS_CACHE_SZ		64U
+
+struct zx279133_l2br_obs_ent {
+	u64 key;
+	unsigned long stamp;
 };
 
 struct zx279133_phys_port {
@@ -707,8 +959,32 @@ struct zx279133_eth {
 	 * from ZX279133_LAN_TRANSPORT_VID_MIN; written under datapath_lock.
 	 */
 	unsigned long lan_wan_vports;
+	/*
+	 * Direct SG351 hardware ports marked WAN via sysfs, indexed by HW port;
+	 * written under datapath_lock.
+	 */
+	unsigned long multi_wan_ports;
+	u8 active_global_wan_port;
+	u8 programmed_port_wan_mask;
+	u8 brought_up_port_mask;
+	u8 pon_mode;
+	u8 l2br_active_count;
+	u8 l2br_pon_active_count;
+	u8 l2br_diag_count;
+	bool ppu_l2br_ext_active;
+	seqcount_t l2br_seq;
+	u64 ppu_l2br_d13_prog[ZX279133_PPU_L2BR_D13_WORDS +
+			      ZX279133_PPU_L2BR_D13_EXT_WORDS];
+	struct zx279133_l2br_slot l2br_slots[ZX279133_MAX_L2_PON_BRIDGES];
+	struct zx279133_l2br_diag l2br_diags[ZX279133_MAX_L2BR_DIAGS];
+	struct zx279133_l2br_obs_ent l2br_obs_cache[ZX279133_L2BR_OBS_CACHE_SZ];
+	bool pon_o5_active;
+	bool primary_link_up;
+	bool ipv6_vid_key_active;
 	struct zte_nppt *flow_offload;
 	struct zx279133_lan_service lan_service;
+	bool is_zx279132;
+	bool has_pon_port;
 	bool multi_port_mode;
 	u8 primary_xmac_index;
 	u8 primary_hw_port;
@@ -725,6 +1001,8 @@ struct zx279133_eth {
 	struct delayed_work xmac_stats_work;
 	u64 xmac_stats[ZX279133_XMAC_STATS];
 	u32 xmac_stats_last[ZX279133_XMAC_STATS];
+	u64 mac_stats[ZX279133_QOS_SSCH_PORTS][ZX279133_XMAC_STATS];
+	u32 mac_stats_last[ZX279133_QOS_SSCH_PORTS][ZX279133_XMAC_STATS];
 	bool xmac_stats_live;
 	void __iomem *base;
 	void __iomem *pps_base;
@@ -740,6 +1018,25 @@ struct zx279133_eth {
 	phys_addr_t idm_base;
 	phys_addr_t idm_size;
 	void __iomem *idm_mem;
+	phys_addr_t se_ddr_base;
+	phys_addr_t se_ddr_size;
+	void __iomem *se_ddr_mem;
+	u32 se_ddr_smmu1_saved;
+	u64 seddr_active_sdt_mask;
+	u32 seddr_telemetry_seq;
+	u32 seddr_plcr_active;
+	atomic64_t rx_sqm_port_hints;
+	struct delayed_work seddr_telemetry_work;
+	struct {
+		u32 slice_offset;
+		bool row_32b;
+		bool valid;
+	} seddr_sdt_entries[128];
+	DECLARE_BITMAP(seddr_flow_qos_bitmap, 4096);
+	bool se_ddr_prepared;
+	bool se_ddr_stopping;
+	bool ppu_sqm_ext_loaded;
+	bool ppu_sqm_ext_active;
 	struct page_pool *rx_page_pool;
 	struct page_pool *lan_rx_page_pool;
 	struct xdp_rxq_info xdp_rxq[ZX279133_CPU_RX_QUEUES];
@@ -757,11 +1054,13 @@ struct zx279133_eth {
 	u32 qmg_saved[7];
 	u32 sopc_saved[2];
 	u32 red_saved[13];
+	u32 red_132_saved[2];
 	u32 red_np1_saved[18];
-	u32 ssch_saved[4];
+	u32 ssch_saved[8];
 	u32 wsch_saved[15];
 	u32 woe_sch_saved[2];
-	u32 usch_saved[3];
+	u32 usch_saved[7];
+	u32 usch_mount_saved[ZX279133_USCH_TCONT_COUNT];
 	u32 uopc_saved[15];
 	u32 se_parser_debug_saved;
 	u32 se_hash_smmu1_saved[8];
@@ -844,6 +1143,7 @@ struct zx279133_eth {
 	struct delayed_work rx_refill_work;
 	/* Copies the WAN unicast list (macvlans) into the SPA ONU MAC slots. */
 	struct work_struct rx_mode_work;
+	struct work_struct wan_port_work;
 	struct ptp_clock_info ptp_info;
 	struct ptp_clock *ptp_clock;
 	u32 ptp_agc_saved;
@@ -855,10 +1155,32 @@ struct zx279133_eth {
 	bool hardware_prepared;
 	bool rx_hash_active;
 	bool rx_hash_ipv6_active;
+	bool rx_hash_esp_active;
+	bool ppu_tun_ext_active;
+	u64 ppu_tun_d04_prog[ZX279133_PPU_TUN_D04_WORDS];
+	atomic64_t rx_esp_hash_packets;
+	struct zx279133_tun_cfg tun_cfg;
+	struct zx279133_tun_ctx __rcu *tun_ctx;
+	u32 tun_ctx_seq;
+	struct notifier_block tun_netdev_nb;
+	struct notifier_block tun_inetaddr_nb;
+	struct work_struct tun_refresh_work;
+	struct xdp_frame *tun_xdp_batch[2][ZX279133_TUN_BATCH_MAX];
+	struct net_device *tun_xdp_dev[2];
+	u16 tun_xdp_cnt[2];
+	struct {
+		u64 key;
+		unsigned long stamp;
+	} tun_sta_cache[2][16];
 	u32 rx_hash_loads;
 	u8 rx_rss_map[2]; /* WAN, LAN: each bit selects one Linux RX queue. */
+	u8 saved_rx_rss_map[2];
+	bool tun_rss_isolated;
 	bool lan_datapath_ready;
 	bool lan_dsa_active;
+	bool usch_epon_layout;
+	bool epon_usch_quiesced;
+	bool epon_1g_cap_applied;
 	bool serdes_powered;
 	bool np_reset_prepared;
 	bool greg_prepared;
@@ -899,6 +1221,132 @@ struct zx279133_eth {
 	bool ptp_agc_prepared;
 	int irqs[ZX279133_NUM_IRQS];
 };
+
+static inline u32 zx279133_smmu0_eram_start(const struct zx279133_eth *eth)
+{
+	return eth->is_zx279132 ?
+	       ZX279132_SMMU0_ERAM_START_BLOCK :
+	       ZX279133_SMMU0_ERAM_START_BLOCK;
+}
+
+static inline u32 zx279133_smmu0_eram_alloc(const struct zx279133_eth *eth,
+					    u32 *cursor, u32 depth)
+{
+	u32 base = *cursor;
+
+	if (eth->is_zx279132 &&
+	    base < ZX279132_SMMU0_QMG_SKIP_END &&
+	    base + depth > ZX279132_SMMU0_QMG_SKIP_START)
+		base = ZX279132_SMMU0_QMG_SKIP_END;
+
+	*cursor = base + depth;
+	return base;
+}
+
+static inline u32 zx279133_eram_pre_qmg_block(const struct zx279133_eth *eth,
+					      u32 blk133)
+{
+	return eth->is_zx279132 ?
+	       (blk133 - ZX279132_SMMU0_PRE_QMG_SHIFT) : blk133;
+}
+
+static inline u32 zx279133_eram_post_qmg_block(const struct zx279133_eth *eth,
+					       u32 blk133)
+{
+	return eth->is_zx279132 ?
+	       (blk133 + ZX279132_SMMU0_POST_QMG_SHIFT) : blk133;
+}
+
+static inline u8 zx279133_pon_hw_port(const struct zx279133_eth *eth)
+{
+	return eth->primary_hw_port == 6 ? 0U : 6U;
+}
+
+static inline bool zx279133_is_pon_hw_port(const struct zx279133_eth *eth,
+					   u8 hw_port)
+{
+	return eth->has_pon_port && hw_port == zx279133_pon_hw_port(eth);
+}
+
+/* Must be called under rcu_read_lock(). */
+static inline void
+zx279133_format_l2br_lan_ports_rcu(const struct zx279133_eth *eth,
+				   const struct zx279133_l2br_slot *sl,
+				   char *out, size_t out_sz)
+{
+	bool primary_first;
+	size_t off = 0;
+	unsigned int step;
+
+	if (!out || !out_sz)
+		return;
+	out[0] = '\0';
+	if (!eth || !sl || !sl->lan_port_mask) {
+		strscpy(out, "-", out_sz);
+		return;
+	}
+
+	primary_first = eth->ndev && !strcmp(eth->ndev->name, "lan1");
+	for (step = 0; step <= ARRAY_SIZE(eth->phys_ports); step++) {
+		struct net_device *pndev;
+		u8 hwp;
+
+		if (primary_first) {
+			pndev = (step == 0) ? eth->ndev :
+				READ_ONCE(eth->phys_ports[step - 1].ndev);
+			hwp = (step == 0) ? eth->primary_hw_port :
+			      eth->phys_ports[step - 1].hw_port;
+		} else {
+			pndev = (step < ARRAY_SIZE(eth->phys_ports)) ?
+				READ_ONCE(eth->phys_ports[step].ndev) :
+				eth->ndev;
+			hwp = (step < ARRAY_SIZE(eth->phys_ports)) ?
+			      eth->phys_ports[step].hw_port :
+			      eth->primary_hw_port;
+		}
+		if (!pndev || hwp < 1 || hwp >= ZX279133_L2BR_MAX_HW_PORT ||
+		    !(sl->lan_port_mask & BIT(hwp)))
+			continue;
+		if (sl->lan_tag_mask & BIT(hwp)) {
+			if (sl->lan_subif_idx[hwp] > 0) {
+				struct net_device *sub =
+					dev_get_by_index_rcu(
+						&init_net,
+						sl->lan_subif_idx[hwp]);
+
+				if (sub)
+					off += scnprintf(out + off,
+							 out_sz - off,
+							 "%s%s",
+							 off ? "," : "",
+							 sub->name);
+				else
+					off += scnprintf(out + off,
+							 out_sz - off,
+							 "%s%s.%u",
+							 off ? "," : "",
+							 pndev->name,
+							 sl->lan_vid);
+			} else if (sl->vlan_filtered) {
+				off += scnprintf(
+					out + off, out_sz - off, "%s%s:%s(%u)",
+					off ? "," : "", pndev->name,
+					(sl->lan_untag_mask & BIT(hwp)) ?
+						"t*" : "t",
+					sl->lan_vid);
+			} else {
+				off += scnprintf(out + off, out_sz - off,
+						 "%s%s.%u", off ? "," : "",
+						 pndev->name, sl->lan_vid);
+			}
+		} else {
+			off += scnprintf(out + off, out_sz - off, "%s%s",
+					 off ? "," : "", pndev->name);
+		}
+	}
+	if (!off)
+		strscpy(out, "-", out_sz);
+}
 
 static inline struct zx279133_netdev_stats *
 zx279133_netdev_stats(struct zx279133_eth *eth, struct net_device *ndev)
@@ -953,8 +1401,34 @@ zx279133_stats_rx_length_error(struct zx279133_eth *eth, struct net_device *ndev
 
 int zx279133_tm_prepare(struct zx279133_eth *eth);
 void zx279133_tm_restore(struct zx279133_eth *eth);
+int zx279133_uopc_apply_wan_mode(struct zx279133_eth *eth, bool pon_wan);
 int zx279133_np_prepare(struct zx279133_eth *eth);
 void zx279133_np_restore(struct zx279133_eth *eth);
+int zx279133_se_parser_sdt_write(struct zx279133_eth *eth,
+				 u32 sdt_no, const u32 *node);
+bool zx279133_np_esp_rss_enabled(void);
+int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth);
+void zx279133_nppt_wan_port_sync(struct zx279133_eth *eth);
+void zx279133_nppt_l2br_fdb_stats(struct zx279133_eth *eth,
+				  u16 *cache_used, u16 *hw_programmed,
+				  u16 slot_learned[ZX279133_MAX_L2_PON_BRIDGES],
+				  u16 slot_hw[ZX279133_MAX_L2_PON_BRIDGES]);
+bool zx279133_dev_has_routable_ip_rcu(struct net_device *dev);
+bool zx279133_dev_has_pppoe_upper_rcu(struct net_device *target);
+bool zx279133_dev_terminates_l3_rcu(struct net_device *dev);
+void zx279133_nppt_l2br_observe_skb(struct zx279133_eth *eth,
+				    struct net_device *dev,
+				    const struct sk_buff *skb);
+int zx279133_np_tun_runtime_sync(struct zx279133_eth *eth);
+int zx279133_tun_apply_cmd(struct zx279133_eth *eth, const char *buf,
+			   size_t count);
+int zx279133_tun_apply_cmd_rtnl(struct zx279133_eth *eth, const char *buf,
+				size_t count);
+void zx279133_tun_schedule_refresh(struct zx279133_eth *eth);
+int zx279133_ppu_sqm_hooks_set(struct zx279133_eth *eth, bool arm);
+int zx279133_np_sqm_runtime_sync(struct zx279133_eth *eth, bool enabled);
+int zx279133_sqm_global_sync(bool enabled);
+void zx279133_flow_offload_sqm_sync(struct zx279133_eth *eth, bool enabled);
 void zx279133_route_set(struct zx279133_eth *eth, bool enabled);
 int zx279133_vlan_runtime_prepare(struct zx279133_eth *eth);
 int zx279133_direct_port_bringup(struct zx279133_eth *eth, u32 hw_port);
@@ -969,6 +1443,16 @@ void zx279133_pon_detach(struct zx279133_eth *eth, struct net_device *ndev);
 int zx279133_wan_port_bringup(struct zx279133_eth *eth);
 void zx279133_program_spa_uc_macs(struct zx279133_eth *eth);
 int zx279133_lan_vport_wan_set(struct zx279133_eth *eth, u16 vport, bool wan);
+bool zx279133_multi_hw_port_present(const struct zx279133_eth *eth, u8 hw_port);
+u8 zx279133_multi_active_wan_port(const struct zx279133_eth *eth);
+int zx279133_multi_sync_port_modes(struct zx279133_eth *eth, u8 active_wan);
+int zx279133_np_set_global_wan_port(struct zx279133_eth *eth, u8 hw_port);
+void zx279133_np_set_pon_mode(struct zx279133_eth *eth, u8 pon_mode);
+int zx279133_native_usch_sync_tcont0(struct zx279133_eth *eth, bool is_epon);
+int zx279133_multi_port_wan_set(struct zx279133_eth *eth, u8 hw_port, bool wan);
+int zx279133_multi_port_wan_sync_mask(struct zx279133_eth *eth,
+				      unsigned long new_mask);
+void zx279133_wan_port_schedule_sync(struct zx279133_eth *eth);
 void zx279133_rx_mode_work(struct work_struct *work);
 void zx279133_program_spa_cpu_mac(struct zx279133_eth *eth,
 				  const unsigned char *addr);
@@ -1022,6 +1506,8 @@ void zx279133_idm_tx_deactivate(struct zx279133_eth *eth);
 void zx279133_idm_tx_release(struct zx279133_eth *eth, bool hardware_alive);
 int zx279133_idm_omci_xmit_ppu(struct zx279133_eth *eth, const void *data,
 			       size_t len, u16 omcc_gem_id, bool add_ppu_hdr);
+int zx279133_idm_epon_oam_xmit(struct zx279133_eth *eth, const void *data,
+			       size_t len, u16 llid);
 void zx279133_idm_tx_flush_queue_locked(struct zx279133_eth *eth,
 					unsigned int queue);
 unsigned int zx279133_idm_tx_reclaim_queue_locked(struct zx279133_eth *eth,
@@ -1049,6 +1535,10 @@ int zx279133_get_ts_info(struct net_device *ndev,
 
 void zx279133_xmac_stats_start(struct zx279133_eth *eth);
 bool zx279133_xmac_stats_stop(struct zx279133_eth *eth);
+void zx279133_smac_stats_pre_reset(struct zx279133_eth *eth,
+				   unsigned int smac_idx);
+void zx279133_smac_stats_post_reset(struct zx279133_eth *eth,
+				    unsigned int smac_idx);
 void zx279133_xmac_stats_work(struct work_struct *work);
 
 int zx279133_hardware_prepare(struct zx279133_eth *eth);

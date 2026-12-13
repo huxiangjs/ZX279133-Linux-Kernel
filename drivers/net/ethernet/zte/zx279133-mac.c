@@ -643,9 +643,11 @@ static void zx279133_mac_link_down(struct phylink_config *config,
 					       phylink_config);
 
 	mutex_lock(&eth->xmac_lock);
+	WRITE_ONCE(eth->primary_link_up, false);
 	if (eth->hardware_prepared)
 		zx279133_xmac_set_enabled(eth, false);
 	mutex_unlock(&eth->xmac_lock);
+	zx279133_wan_port_schedule_sync(eth);
 }
 
 static void zx279133_mac_link_up(struct phylink_config *config,
@@ -702,12 +704,14 @@ static void zx279133_mac_link_up(struct phylink_config *config,
 	}
 
 	zx279133_xmac_set_pause(eth, tx_pause, rx_pause);
+	WRITE_ONCE(eth->primary_link_up, true);
 
 	if (!eth->multi_port_mode && zx279133_wan_port_bringup(eth))
 		dev_err(eth->dev, "WAN port bring-up failed\n");
 
 out_unlock:
 	mutex_unlock(&eth->xmac_lock);
+	zx279133_wan_port_schedule_sync(eth);
 }
 
 /*
@@ -750,10 +754,12 @@ void zx279133_smac_init(struct zx279133_eth *eth, unsigned int smac_idx)
 	writel(0x00ba2200, smac + 0x0000);
 
 	/* Pulse SMAC reset bit BIT(smac_idx) in 0x2c0004 */
+	zx279133_smac_stats_pre_reset(eth, smac_idx);
 	val = readl(reset);
 	writel(val & ~ZX279133_SMAC_RESET_BIT(smac_idx), reset);
 	usleep_range(1718, 1818);
 	writel(val | ZX279133_SMAC_RESET_BIT(smac_idx), reset);
+	zx279133_smac_stats_post_reset(eth, smac_idx);
 
 	/* Vendor sub-register initialization from nppt_smac_init(0xda1c) */
 	writel(0x00003fff, smac + 0x0004);
