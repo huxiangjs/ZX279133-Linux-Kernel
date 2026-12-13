@@ -1,0 +1,1518 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include <linux/bitfield.h>
+#include <linux/clk-provider.h>
+#include <linux/delay.h>
+#include <linux/io.h>
+#include <linux/jiffies.h>
+#include <linux/kernel.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/reset-controller.h>
+#include <linux/slab.h>
+
+#include <dt-bindings/clock/zte,zx279133-lsp.h>
+#include <dt-bindings/clock/zte,zx279133-topcrm.h>
+#include <dt-bindings/reset/zte,zx279133-lsp.h>
+
+#define ZX279133_TOPCRM_GATE_CTRL	0x38
+#define ZX279133_TOPCRM_GATE_FLAGS	CLK_IGNORE_UNUSED
+#define ZX279133_TOPCRM_SYS_MUX_CTRL	0x00
+#define ZX279133_TOPCRM_CPU_CCI_MUX_CTRL	0x04
+#define ZX279133_CPU_PLL_CONFIG0	0x00
+#define ZX279133_CPU_PLL_CONFIG1	0x04
+#define ZX279133_CPU_PLL_POWERDOWN	BIT(28)
+#define ZX279133_CPU_PLL_LOCK		BIT(30)
+#define ZX279133_CPU_PLL_LOCK_TIMEOUT	50
+#define ZX279133_CPU_MUX_MASK		GENMASK(2, 0)
+#define ZX279133_CPU_PLL_PARENT		7
+#define ZX279133_CPU_PLL_SAFE_PARENT	6
+#define ZX279133_TOPCRM_SEC_WCLK_MUX_CTRL	0x08
+#define ZX279133_TOPCRM_PON_NPPT_WCLK_MUX_CTRL	0x0c
+#define ZX279133_TOPCRM_PCIE_REF_MUX_CTRL	0x10
+#define ZX279133_TOPCRM_UNI_SERDES_GATE_CTRL	0x44
+#define ZX279133_TOPCRM_PON_GATE_CTRL	0x48
+#define ZX279133_TOPCRM_BUS_DIV_CTRL	0x5c
+#define ZX279133_TOPCRM_NUM_CLKS	(ZX279133_TOPCRM_CLK_PCIE_40M + 1)
+#define ZX279133_UART0_CLK_CTRL	0x24
+#define ZX279133_UART_PCLK_GATE	0
+#define ZX279133_UART_WCLK_GATE	1
+#define ZX279133_UART_WCLK_MUX	9
+#define ZX279133_UART_RESET	4
+#define ZX279133_UART_CLK_FLAGS	(CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED)
+#define ZX279133_UART_WCLK_FLAGS	(ZX279133_UART_CLK_FLAGS | CLK_IS_CRITICAL)
+#define ZX279133_WDT0_CLK_CTRL	0x34
+#define ZX279133_WDT1_CLK_CTRL	0x38
+#define ZX279133_WDT_PCLK_GATE	0
+#define ZX279133_WDT_WCLK_GATE	1
+#define ZX279133_WDT_WCLK_DIV_SHIFT	11
+#define ZX279133_WDT_WCLK_DIV_WIDTH	10
+#define ZX279133_WDT_CLK_FLAGS	CLK_IGNORE_UNUSED
+#define ZX279133_EFUSE_CLK_CTRL	0x54
+#define ZX279133_EFUSE_PCLK_GATE	0
+#define ZX279133_EFUSE_WCLK_GATE	1
+#define ZX279133_PWM_CLK_CTRL	0x50
+#define ZX279133_PWM_PCLK_GATE	0
+#define ZX279133_PWM_WCLK_GATE	1
+#define ZX279133_PWM_CLK_FLAGS	CLK_IGNORE_UNUSED
+#define ZX279133_MDIO0_CLK_CTRL	0x04
+#define ZX279133_MDIO1_CLK_CTRL	0x08
+#define ZX279133_MDIO_PCLK_GATE	0
+#define ZX279133_MDIO_WCLK_GATE	1
+#define ZX279133_MDIO_RESET	4
+#define ZX279133_MDIO_WCLK_DIV_SHIFT	11
+#define ZX279133_MDIO_WCLK_DIV_WIDTH	7
+#define ZX279133_MDIO_CLK_FLAGS	CLK_IGNORE_UNUSED
+#define ZX279133_MDIO_RESET_DELAY_MIN_US	300
+#define ZX279133_MDIO_RESET_DELAY_MAX_US	400
+#define ZX279133_I2C0_CLK_CTRL	0x0c
+#define ZX279133_I2C1_CLK_CTRL	0x10
+#define ZX279133_I2C_PCLK_GATE	0
+#define ZX279133_I2C_WCLK_GATE	1
+#define ZX279133_I2C_WCLK_MUX	9
+#define ZX279133_LSP1_NUM_CLKS	(ZX279133_LSP1_CLK_SSP0_WCLK + 1)
+#define ZX279133_LSP1_NUM_RESETS	(ZX279133_LSP1_RESET_SSP0 + 1)
+#define ZX279133_TOPCRM_PVT_PCLK_GATE_CTRL	0x30
+#define ZX279133_TOPCRM_PVT_PCLK_GATE	12
+#define ZX279133_TOPCRM_MISC_DIV_CTRL	0x58
+#define ZX279133_TOPCRM_PVT_GATE_CTRL	0x40
+#define ZX279133_TOPCRM_SPIFC_GATE_CTRL	0x38
+#define ZX279133_TOPCRM_SPIFC_GATE_BIT	16
+#define ZX279133_TOPCRM_USB_GATE_CTRL	0x3c
+#define ZX279133_TOPCRM_USB_GATE_FLAGS	0
+#define ZX279133_TOPCRM_PCIE_GATE_FLAGS	CLK_IGNORE_UNUSED
+#define ZX279133_LSP_SPIFC_CLK_CTRL	0x2c
+#define ZX279133_LSP_SPIFC_PCLK_GATE	0
+#define ZX279133_LSP_SPIFC_WCLK_GATE	1
+#define ZX279133_LSP_SPIFC_WCLK_DIV_SHIFT	6
+#define ZX279133_LSP_SPIFC_WCLK_DIV_WIDTH	6
+#define ZX279132_LSP_SPIFC_WCLK_DIV_SHIFT	11
+#define ZX279132_LSP_SPIFC_WCLK_DIV_WIDTH	4
+#define ZX279133_LSP_SPIFC_RESET	4
+#define ZX279132_TOPCRM_GEPHY_PCLK_BIT		BIT(4)
+#define ZX279132_TOPCRM_PON_CORE_WCLK_BIT	BIT(4)
+#define ZX279132_TOPCRM_PON_WOE0_WCLK_BIT	BIT(9)
+
+enum zx279133_topcrm_parent {
+	ZX279133_PARENT_CLK25M,
+	ZX279133_PARENT_CLK50M,
+	ZX279133_PARENT_CLK100M,
+	ZX279133_PARENT_CLK125M,
+	ZX279133_PARENT_CLK200M,
+	ZX279133_PARENT_CLK250M,
+	ZX279133_PARENT_CLK344M,
+	ZX279133_PARENT_CLK400M,
+	ZX279133_PARENT_CLK416M,
+	ZX279133_PARENT_CLK500M,
+	ZX279133_PARENT_CLK688M,
+	ZX279133_PARENT_CLK1000M_CPU,
+	ZX279133_PARENT_CLK32K,
+	ZX279133_PARENT_CLK172M,
+	ZX279133_PARENT_CLK_PON_125M,
+	ZX279133_PARENT_SYS_ACLK,
+	ZX279133_PARENT_SYS_HCLK,
+	ZX279133_PARENT_SYS_PCLK,
+	ZX279133_PARENT_CCI_ACLK,
+	ZX279133_PARENT_A53_MCLK,
+	ZX279133_PARENT_PON_NPPT_WCLK_MUX,
+	ZX279133_PARENT_SEC_WCLK_MUX,
+	ZX279133_PARENT_COUNT,
+};
+
+struct zx279133_topcrm_gate_desc {
+	const char *name;
+	unsigned long flags;
+	u16 reg_offset;
+	u8 bit_idx;
+	u8 parent;
+};
+
+struct zx279133_topcrm_clk {
+	spinlock_t lock; /* Protects the shared TOPCRM gate register. */
+	struct mutex cpu_pll_lock;
+	void __iomem *base;
+	void __iomem *cpu_pll_base;
+	struct clk_hw cpu_pll_hw;
+	struct clk_init_data cpu_pll_init;
+	struct clk_hw *parents[ZX279133_PARENT_COUNT];
+	struct clk_hw_onecell_data data;
+};
+
+struct zx279133_lsp_clk {
+	spinlock_t lock; /* Protects the LSP clock control registers. */
+	struct clk_hw_onecell_data *data;
+	struct clk_mux uart0_wclk_mux;
+	struct clk_gate uart0_wclk_gate;
+	struct clk_divider spifc_wclk_divider;
+	struct clk_gate spifc_wclk_gate;
+	struct reset_controller_dev rcdev;
+	void __iomem *uart0_reg;
+	void __iomem *spifc_reg;
+};
+
+struct zx279133_lsp1_clk {
+	spinlock_t lock; /* Protects the LSP1 clock control registers. */
+	struct clk_divider wdt_dividers[2];
+	struct clk_gate wdt_gates[2];
+	struct clk_divider mdio_dividers[2];
+	struct clk_gate mdio_gates[2];
+	struct clk_mux ssp0_mux;
+	struct clk_divider ssp0_divider;
+	struct clk_gate ssp0_gate;
+	struct clk_mux i2c_muxes[2];
+	struct clk_gate i2c_gates[2];
+	struct reset_controller_dev rcdev;
+	void __iomem *reset_regs[ZX279133_LSP1_NUM_RESETS];
+	struct clk_hw_onecell_data data;
+};
+
+struct zx279133_topcrm_factor_desc {
+	const char *name;
+	const char *fw_name;
+	u32 mult;
+	u32 div;
+};
+
+static const struct zx279133_topcrm_factor_desc topcrm_factors[] = {
+	[ZX279133_PARENT_CLK25M] = {
+		.name = "clk25m", .fw_name = "osc25m", .mult = 1, .div = 1,
+	},
+	[ZX279133_PARENT_CLK50M] = {
+		.name = "clk50m", .fw_name = "pll-lsp", .mult = 1, .div = 40,
+	},
+	[ZX279133_PARENT_CLK100M] = {
+		.name = "clk100m", .fw_name = "pll-lsp", .mult = 1, .div = 20,
+	},
+	[ZX279133_PARENT_CLK125M] = {
+		.name = "clk125m", .fw_name = "pll-lsp", .mult = 1, .div = 16,
+	},
+	[ZX279133_PARENT_CLK200M] = {
+		.name = "clk200m", .fw_name = "pll-lsp", .mult = 1, .div = 10,
+	},
+	[ZX279133_PARENT_CLK250M] = {
+		.name = "clk250m", .fw_name = "pll-lsp", .mult = 1, .div = 8,
+	},
+	[ZX279133_PARENT_CLK344M] = {
+		.name = "clk344m", .fw_name = "pll-1376m", .mult = 1, .div = 4,
+	},
+	[ZX279133_PARENT_CLK400M] = {
+		.name = "clk400m", .fw_name = "pll-lsp", .mult = 1, .div = 5,
+	},
+	[ZX279133_PARENT_CLK416M] = {
+		.name = "clk416m", .fw_name = "pll-fpp", .mult = 1, .div = 6,
+	},
+	[ZX279133_PARENT_CLK500M] = {
+		.name = "clk500m", .fw_name = "pll-lsp", .mult = 1, .div = 4,
+	},
+	[ZX279133_PARENT_CLK688M] = {
+		.name = "clk688m", .fw_name = "pll-1376m", .mult = 1, .div = 2,
+	},
+	[ZX279133_PARENT_CLK1000M_CPU] = {
+		.name = "clk1000m_cpu", .mult = 1, .div = 2,
+	},
+	[ZX279133_PARENT_CLK32K] = {
+		.name = "clk32k768", .fw_name = "pll-1376m", .mult = 1,
+		.div = 42000,
+	},
+	[ZX279133_PARENT_CLK172M] = {
+		.name = "clk172m", .fw_name = "pll-1376m", .mult = 1, .div = 8,
+	},
+	[ZX279133_PARENT_CLK_PON_125M] = {
+		.name = "clk_pon_125m", .fw_name = "pll-fpp", .mult = 1, .div = 20,
+	},
+};
+
+/* ZX279133 stores the even divisor minus one. */
+static const struct clk_div_table topcrm_even_div_table[] = {
+	{ .val = 1, .div = 2 },
+	{ .val = 3, .div = 4 },
+	{ }
+};
+
+static const struct zx279133_topcrm_gate_desc topcrm_gates[] = {
+	[ZX279133_TOPCRM_CLK_LSP0_100M] = {
+		.name = "lsp0_100m",
+		.flags = ZX279133_TOPCRM_GATE_FLAGS,
+		.reg_offset = ZX279133_TOPCRM_GATE_CTRL,
+		.bit_idx = 12,
+		.parent = ZX279133_PARENT_CLK100M,
+	},
+	[ZX279133_TOPCRM_CLK_LSP0_25M] = {
+		.name = "lsp0_25m",
+		.flags = ZX279133_TOPCRM_GATE_FLAGS,
+		.reg_offset = ZX279133_TOPCRM_GATE_CTRL,
+		.bit_idx = 13,
+		.parent = ZX279133_PARENT_CLK25M,
+	},
+	[ZX279133_TOPCRM_CLK_LSP0_PCLK] = {
+		.name = "lsp0_pclk",
+		.flags = ZX279133_TOPCRM_GATE_FLAGS,
+		.reg_offset = ZX279133_TOPCRM_GATE_CTRL,
+		.bit_idx = 15,
+		.parent = ZX279133_PARENT_SYS_PCLK,
+	},
+	[ZX279133_TOPCRM_CLK_LSP1_32K] = {
+		.name = "lsp1_32k",
+		.flags = 0,
+		.reg_offset = ZX279133_TOPCRM_GATE_CTRL,
+		.bit_idx = 22,
+		.parent = ZX279133_PARENT_CLK32K,
+	},
+	[ZX279133_TOPCRM_CLK_LSP1_PCLK] = {
+		.name = "lsp1_pclk",
+		.flags = 0,
+		.reg_offset = ZX279133_TOPCRM_GATE_CTRL,
+		.bit_idx = 23,
+		.parent = ZX279133_PARENT_SYS_PCLK,
+	},
+	[ZX279133_TOPCRM_CLK_LSP1_25M] = {
+		.name = "lsp1_25m",
+		.flags = 0,
+		.reg_offset = ZX279133_TOPCRM_GATE_CTRL,
+		.bit_idx = 21,
+		.parent = ZX279133_PARENT_CLK25M,
+	},
+	[ZX279133_TOPCRM_CLK_TEMPSENSOR_WCLK] = {
+		.name = "tempsensor_wclk",
+		.flags = 0,
+		.reg_offset = ZX279133_TOPCRM_PVT_GATE_CTRL,
+		.bit_idx = 0,
+	},
+	[ZX279133_TOPCRM_CLK_SPIFC_WCLK] = {
+		.name = "spifc_wclk",
+		.flags = 0,
+		.reg_offset = ZX279133_TOPCRM_SPIFC_GATE_CTRL,
+		.bit_idx = ZX279133_TOPCRM_SPIFC_GATE_BIT,
+		.parent = ZX279133_PARENT_CLK100M,
+	},
+	[ZX279133_TOPCRM_CLK_USB_PCLK] = {
+		.name = "usb_pclk",
+		.flags = ZX279133_TOPCRM_USB_GATE_FLAGS,
+		.reg_offset = ZX279133_TOPCRM_USB_GATE_CTRL,
+		.bit_idx = 4,
+		.parent = ZX279133_PARENT_SYS_PCLK,
+	},
+	[ZX279133_TOPCRM_CLK_USB_CCI_ACLK] = {
+		.name = "usb_cci_aclk",
+		.flags = ZX279133_TOPCRM_USB_GATE_FLAGS,
+		.reg_offset = ZX279133_TOPCRM_USB_GATE_CTRL,
+		.bit_idx = 5,
+		.parent = ZX279133_PARENT_CCI_ACLK,
+	},
+	[ZX279133_TOPCRM_CLK_USB_ACLK] = {
+		.name = "usb_aclk",
+		.flags = ZX279133_TOPCRM_USB_GATE_FLAGS,
+		.reg_offset = ZX279133_TOPCRM_USB_GATE_CTRL,
+		.bit_idx = 6,
+		.parent = ZX279133_PARENT_SYS_ACLK,
+	},
+	[ZX279133_TOPCRM_CLK_PVT_PCLK] = {
+		.name = "pvt_pclk",
+		.flags = 0,
+		.reg_offset = ZX279133_TOPCRM_PVT_PCLK_GATE_CTRL,
+		.bit_idx = ZX279133_TOPCRM_PVT_PCLK_GATE,
+		.parent = ZX279133_PARENT_CLK172M,
+	},
+	[ZX279133_TOPCRM_CLK_PON_IDM_ACLK] = {
+		.name = "pon_idm_aclk",
+		.reg_offset = ZX279133_TOPCRM_PON_GATE_CTRL,
+		.bit_idx = 0,
+		.parent = ZX279133_PARENT_SYS_ACLK,
+	},
+	[ZX279133_TOPCRM_CLK_PON_TM_ACLK] = {
+		.name = "pon_tm_aclk",
+		.reg_offset = ZX279133_TOPCRM_PON_GATE_CTRL,
+		.bit_idx = 1,
+		.parent = ZX279133_PARENT_SYS_ACLK,
+	},
+	[ZX279133_TOPCRM_CLK_PON_PCLK] = {
+		.name = "pon_pclk",
+		.reg_offset = ZX279133_TOPCRM_PON_GATE_CTRL,
+		.bit_idx = 2,
+		.parent = ZX279133_PARENT_SYS_PCLK,
+	},
+	[ZX279133_TOPCRM_CLK_PON_SMAC_WCLK] = {
+		.name = "pon_smac_wclk",
+		.reg_offset = ZX279133_TOPCRM_PON_GATE_CTRL,
+		.bit_idx = 7,
+		.parent = ZX279133_PARENT_CLK125M,
+	},
+	[ZX279133_TOPCRM_CLK_PON_MAC_WCLK] = {
+		.name = "pon_mac_wclk",
+		.reg_offset = ZX279133_TOPCRM_PON_GATE_CTRL,
+		.bit_idx = 12,
+		.parent = ZX279133_PARENT_CLK250M,
+	},
+	[ZX279133_TOPCRM_CLK_IPSEC_WCLK] = {
+		.name = "ipsec_wclk",
+		.flags = ZX279133_TOPCRM_GATE_FLAGS,
+		.reg_offset = ZX279133_TOPCRM_GATE_CTRL,
+		.bit_idx = 17,
+		.parent = ZX279133_PARENT_CCI_ACLK,
+	},
+	[ZX279133_TOPCRM_CLK_IPSEC_ACLK] = {
+		.name = "ipsec_aclk",
+		.flags = ZX279133_TOPCRM_GATE_FLAGS,
+		.reg_offset = ZX279133_TOPCRM_GATE_CTRL,
+		.bit_idx = 19,
+		.parent = ZX279133_PARENT_SYS_ACLK,
+	},
+	[ZX279133_TOPCRM_CLK_SEC_HCLK] = {
+		.name = "sec_hclk",
+		.flags = ZX279133_TOPCRM_GATE_FLAGS,
+		.reg_offset = ZX279133_TOPCRM_GATE_CTRL,
+		.bit_idx = 28,
+		.parent = ZX279133_PARENT_SYS_HCLK,
+	},
+	[ZX279133_TOPCRM_CLK_SEC_WCLK] = {
+		.name = "sec_wclk",
+		.flags = ZX279133_TOPCRM_GATE_FLAGS,
+		.reg_offset = ZX279133_TOPCRM_GATE_CTRL,
+		.bit_idx = 29,
+		.parent = ZX279133_PARENT_SEC_WCLK_MUX,
+	},
+	[ZX279133_TOPCRM_CLK_PCIE_PCLK] = {
+		.name = "pcie_pclk",
+		.flags = ZX279133_TOPCRM_PCIE_GATE_FLAGS,
+		.reg_offset = ZX279133_TOPCRM_USB_GATE_CTRL,
+		.bit_idx = 0,
+		.parent = ZX279133_PARENT_SYS_PCLK,
+	},
+	[ZX279133_TOPCRM_CLK_PCIE_CCI_ACLK] = {
+		.name = "pcie_cci_aclk",
+		.flags = ZX279133_TOPCRM_PCIE_GATE_FLAGS,
+		.reg_offset = ZX279133_TOPCRM_USB_GATE_CTRL,
+		.bit_idx = 1,
+		.parent = ZX279133_PARENT_CCI_ACLK,
+	},
+};
+
+static struct clk_hw *
+zx279133_register_factor(struct device *dev,
+			 const struct zx279133_topcrm_factor_desc *desc)
+{
+	return devm_clk_hw_register_fixed_factor_fwname(dev, dev->of_node,
+			desc->name, desc->fw_name, 0, desc->mult, desc->div);
+}
+
+static struct clk_hw *
+zx279133_register_mux(struct device *dev, const char *name,
+		      const struct clk_parent_data *parents,
+		      unsigned int num_parents, void __iomem *reg,
+		      u8 shift, u8 width, u8 mux_flags, spinlock_t *lock)
+{
+	return devm_clk_hw_register_mux_parent_data_table(dev, name, parents,
+			num_parents, CLK_GET_RATE_NOCACHE, reg, shift, width,
+			mux_flags, NULL, lock);
+}
+
+static struct clk_hw *
+zx279133_register_even_div(struct device *dev, const char *name,
+			   const char *parent_name, void __iomem *reg,
+			   u8 shift, spinlock_t *lock)
+{
+	return devm_clk_hw_register_divider_table(dev, name, parent_name,
+			CLK_GET_RATE_NOCACHE, reg, shift, 2,
+			CLK_DIVIDER_READ_ONLY, topcrm_even_div_table, lock);
+}
+
+struct zx279133_cpu_pll_rate {
+	unsigned long rate;
+	u32 config0;
+	u32 config1;
+};
+
+static const struct zx279133_cpu_pll_rate zx279133_cpu_pll_rates[] = {
+	{ 1800000000UL, 0x20104821, 0x15000000 },
+	{ 2000000000UL, 0x20105021, 0x15000000 },
+	{ 2200000000UL, 0x20105821, 0x15000000 },
+	{ 2400000000UL, 0x20106021, 0x15000000 },
+	{ 2600000000UL, 0x20106821, 0x15000000 },
+	{ 2800000000UL, 0x20107021, 0x15000000 },
+};
+
+static struct zx279133_topcrm_clk *
+zx279133_cpu_pll_to_topcrm(struct clk_hw *hw)
+{
+	return container_of(hw, struct zx279133_topcrm_clk, cpu_pll_hw);
+}
+
+static unsigned long zx279133_cpu_pll_recalc_rate(struct clk_hw *hw,
+						   unsigned long parent_rate)
+{
+	struct zx279133_topcrm_clk *priv = zx279133_cpu_pll_to_topcrm(hw);
+	u32 config0, config1;
+	unsigned int i;
+
+	(void)parent_rate;
+
+	config0 = readl(priv->cpu_pll_base + ZX279133_CPU_PLL_CONFIG0);
+	config1 = readl(priv->cpu_pll_base + ZX279133_CPU_PLL_CONFIG1);
+	config0 &= ~ZX279133_CPU_PLL_LOCK;
+	config1 &= GENMASK(23, 0);
+
+	for (i = 0; i < ARRAY_SIZE(zx279133_cpu_pll_rates); i++) {
+		const struct zx279133_cpu_pll_rate *entry =
+			&zx279133_cpu_pll_rates[i];
+
+		if (entry->config0 == config0 &&
+		    (entry->config1 & GENMASK(23, 0)) == config1)
+			return entry->rate;
+	}
+
+	return 0;
+}
+
+static int zx279133_cpu_pll_determine_rate(struct clk_hw *hw,
+					 struct clk_rate_request *req)
+{
+	unsigned long best_rate = 0, best_delta = ULONG_MAX;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(zx279133_cpu_pll_rates); i++) {
+		unsigned long candidate = zx279133_cpu_pll_rates[i].rate;
+		unsigned long delta;
+
+		if (candidate < req->min_rate || candidate > req->max_rate)
+			continue;
+		delta = req->rate > candidate ? req->rate - candidate :
+			candidate - req->rate;
+		if (!best_rate || delta < best_delta) {
+			best_rate = candidate;
+			best_delta = delta;
+		}
+	}
+	if (!best_rate)
+		return -EINVAL;
+	req->rate = best_rate;
+	return 0;
+}
+
+static int zx279133_cpu_pll_set_rate(struct clk_hw *hw, unsigned long rate,
+				      unsigned long parent_rate)
+{
+	struct zx279133_topcrm_clk *priv = zx279133_cpu_pll_to_topcrm(hw);
+	const struct zx279133_cpu_pll_rate *entry = NULL;
+	void __iomem *mux_reg = priv->base + ZX279133_TOPCRM_CPU_CCI_MUX_CTRL;
+	void __iomem *enable_reg = priv->cpu_pll_base + ZX279133_CPU_PLL_CONFIG1;
+	unsigned long flags, timeout;
+	u32 mux, value;
+	bool restore_pll_parent = false;
+	unsigned int i;
+	int ret = -ETIMEDOUT;
+
+	(void)parent_rate;
+
+	for (i = 0; i < ARRAY_SIZE(zx279133_cpu_pll_rates); i++) {
+		if (zx279133_cpu_pll_rates[i].rate == rate) {
+			entry = &zx279133_cpu_pll_rates[i];
+			break;
+		}
+	}
+	if (!entry)
+		return -EINVAL;
+
+	mutex_lock(&priv->cpu_pll_lock);
+	spin_lock_irqsave(&priv->lock, flags);
+	mux = readl(mux_reg);
+	if (FIELD_GET(ZX279133_CPU_MUX_MASK, mux) ==
+	    ZX279133_CPU_PLL_PARENT) {
+		/*
+		 * The factory CPU clock notifier moves the CPU to the fixed
+		 * parent immediately before the rate-parent PLL is reprogrammed.
+		 * In this mux table that safe parent is FPP/6 (416 MHz).
+		 */
+		mux &= ~ZX279133_CPU_MUX_MASK;
+		mux |= FIELD_PREP(ZX279133_CPU_MUX_MASK,
+				  ZX279133_CPU_PLL_SAFE_PARENT);
+		writel(mux, mux_reg);
+		restore_pll_parent = true;
+	}
+
+	/*
+	 * Factory pll-en-bit = <60 1> is a linear bit index and an
+	 * active-low flag: CONFIG1 bit 28, not TOPCRM offset 0x3c.
+	 * TOPCRM + 0x3c controls USB gates and must not be touched here.
+	 */
+	value = readl(enable_reg) | ZX279133_CPU_PLL_POWERDOWN;
+	writel(value, enable_reg);
+	readl(enable_reg);
+	writel(entry->config0,
+	       priv->cpu_pll_base + ZX279133_CPU_PLL_CONFIG0);
+	writel(entry->config1 | ZX279133_CPU_PLL_POWERDOWN,
+	       priv->cpu_pll_base + ZX279133_CPU_PLL_CONFIG1);
+	readl(priv->cpu_pll_base + ZX279133_CPU_PLL_CONFIG1);
+	value = readl(enable_reg) & ~ZX279133_CPU_PLL_POWERDOWN;
+	writel(value, enable_reg);
+	readl(enable_reg);
+	spin_unlock_irqrestore(&priv->lock, flags);
+
+	timeout = jiffies + ZX279133_CPU_PLL_LOCK_TIMEOUT;
+	do {
+		if (readl(priv->cpu_pll_base + ZX279133_CPU_PLL_CONFIG0) &
+		    ZX279133_CPU_PLL_LOCK) {
+			ret = 0;
+			break;
+		}
+		cpu_relax();
+	} while (time_before(jiffies, timeout));
+
+	if (!ret && restore_pll_parent) {
+		spin_lock_irqsave(&priv->lock, flags);
+		mux = readl(mux_reg);
+		mux &= ~ZX279133_CPU_MUX_MASK;
+		mux |= FIELD_PREP(ZX279133_CPU_MUX_MASK,
+				  ZX279133_CPU_PLL_PARENT);
+		writel(mux, mux_reg);
+		spin_unlock_irqrestore(&priv->lock, flags);
+	}
+
+	mutex_unlock(&priv->cpu_pll_lock);
+	return ret;
+}
+
+static const struct clk_ops zx279133_cpu_pll_ops = {
+	.recalc_rate = zx279133_cpu_pll_recalc_rate,
+	.determine_rate = zx279133_cpu_pll_determine_rate,
+	.set_rate = zx279133_cpu_pll_set_rate,
+};
+
+static int zx279133_topcrm_clk_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct zx279133_topcrm_clk *priv;
+	struct clk_parent_data sys_aclk_parents[4] = {};
+	struct clk_parent_data sec_wclk_parents[4] = {};
+	struct clk_parent_data a53_mclk_parents[8] = {};
+	struct clk_parent_data cci_aclk_parents[8] = {};
+	struct clk_parent_data pon_nppt_wclk_parents[8] = {};
+	struct clk_parent_data pcie_ref_parents[2] = {};
+	struct clk_hw *pvt_div;
+	struct clk_hw *hw;
+	void __iomem *base;
+	void __iomem *cpu_pll_base;
+	void __iomem *reg;
+	bool is_zx279132 = of_device_is_compatible(dev->of_node,
+						   "zte,zx279132-topcrm");
+	unsigned int index;
+	int ret;
+
+	priv = devm_kzalloc(dev,
+			    struct_size(priv, data.hws, ZX279133_TOPCRM_NUM_CLKS),
+			    GFP_KERNEL);
+	if (!priv)
+		return -ENOMEM;
+
+	base = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(base))
+		return PTR_ERR(base);
+
+	cpu_pll_base = devm_platform_ioremap_resource(pdev, 1);
+	if (IS_ERR(cpu_pll_base))
+		return dev_err_probe(dev, PTR_ERR(cpu_pll_base),
+				     "failed to map CPU PLL registers\n");
+
+	spin_lock_init(&priv->lock);
+	mutex_init(&priv->cpu_pll_lock);
+	priv->base = base;
+	priv->cpu_pll_base = cpu_pll_base;
+	priv->cpu_pll_init.name = "pll-cpu";
+	priv->cpu_pll_init.ops = &zx279133_cpu_pll_ops;
+	priv->cpu_pll_init.flags = CLK_GET_RATE_NOCACHE;
+	priv->cpu_pll_hw.init = &priv->cpu_pll_init;
+	ret = devm_clk_hw_register(dev, &priv->cpu_pll_hw);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "failed to register CPU PLL\n");
+
+	for (index = 0; index < ARRAY_SIZE(topcrm_factors); index++) {
+		const struct zx279133_topcrm_factor_desc *desc =
+			&topcrm_factors[index];
+
+		if (index == ZX279133_PARENT_CLK1000M_CPU)
+			hw = devm_clk_hw_register_fixed_factor(dev, desc->name,
+					"pll-cpu", CLK_SET_RATE_PARENT,
+					desc->mult, desc->div);
+		else
+			hw = zx279133_register_factor(dev, desc);
+		if (IS_ERR(hw))
+			return dev_err_probe(dev, PTR_ERR(hw),
+					     "failed to register %s factor\n",
+					     desc->name);
+
+		priv->parents[index] = hw;
+	}
+
+	sys_aclk_parents[0].hw = priv->parents[ZX279133_PARENT_CLK25M];
+	sys_aclk_parents[1].hw = priv->parents[ZX279133_PARENT_CLK100M];
+	sys_aclk_parents[2].hw = priv->parents[ZX279133_PARENT_CLK200M];
+	sys_aclk_parents[3].hw = priv->parents[ZX279133_PARENT_CLK250M];
+	hw = zx279133_register_mux(dev, "sys_aclk", sys_aclk_parents,
+				   ARRAY_SIZE(sys_aclk_parents),
+				   base + ZX279133_TOPCRM_SYS_MUX_CTRL,
+				   0, 2, CLK_MUX_READ_ONLY, &priv->lock);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "failed to register sys_aclk mux\n");
+	priv->parents[ZX279133_PARENT_SYS_ACLK] = hw;
+	priv->data.hws[ZX279133_TOPCRM_CLK_SYS_ACLK] = hw;
+
+	hw = zx279133_register_even_div(dev, "sys_hclk", "sys_aclk",
+					base + ZX279133_TOPCRM_BUS_DIV_CTRL,
+					0, &priv->lock);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "failed to register sys_hclk divider\n");
+	priv->parents[ZX279133_PARENT_SYS_HCLK] = hw;
+	priv->data.hws[ZX279133_TOPCRM_CLK_SYS_HCLK] = hw;
+
+	hw = zx279133_register_even_div(dev, "sys_pclk", "sys_aclk",
+					base + ZX279133_TOPCRM_BUS_DIV_CTRL,
+					4, &priv->lock);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "failed to register sys_pclk divider\n");
+	priv->parents[ZX279133_PARENT_SYS_PCLK] = hw;
+	priv->data.hws[ZX279133_TOPCRM_CLK_SYS_PCLK] = hw;
+
+	cci_aclk_parents[0].hw = priv->parents[ZX279133_PARENT_CLK25M];
+	cci_aclk_parents[1].hw = priv->parents[ZX279133_PARENT_CLK100M];
+	cci_aclk_parents[2].hw = priv->parents[ZX279133_PARENT_CLK200M];
+	cci_aclk_parents[3].hw = priv->parents[ZX279133_PARENT_CLK250M];
+	cci_aclk_parents[4].hw = priv->parents[ZX279133_PARENT_CLK344M];
+	cci_aclk_parents[5].hw = priv->parents[ZX279133_PARENT_CLK400M];
+	cci_aclk_parents[6].hw = priv->parents[ZX279133_PARENT_CLK688M];
+	cci_aclk_parents[7].hw = priv->parents[ZX279133_PARENT_CLK500M];
+	hw = zx279133_register_mux(dev, "cci_aclk", cci_aclk_parents,
+				   ARRAY_SIZE(cci_aclk_parents),
+				   base + ZX279133_TOPCRM_CPU_CCI_MUX_CTRL,
+				   4, 3, CLK_MUX_READ_ONLY, &priv->lock);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "failed to register cci_aclk mux\n");
+	priv->parents[ZX279133_PARENT_CCI_ACLK] = hw;
+	priv->data.hws[ZX279133_TOPCRM_CLK_CCI_ACLK] = hw;
+
+	a53_mclk_parents[0].hw = priv->parents[ZX279133_PARENT_CLK25M];
+	a53_mclk_parents[1].hw = priv->parents[ZX279133_PARENT_CLK100M];
+	a53_mclk_parents[2].hw = priv->parents[ZX279133_PARENT_CLK250M];
+	a53_mclk_parents[3].hw = priv->parents[ZX279133_PARENT_CLK400M];
+	a53_mclk_parents[4].hw = priv->parents[ZX279133_PARENT_CLK500M];
+	a53_mclk_parents[5].hw = priv->parents[ZX279133_PARENT_CLK688M];
+	a53_mclk_parents[6].hw = priv->parents[ZX279133_PARENT_CLK416M];
+	a53_mclk_parents[7].hw = priv->parents[ZX279133_PARENT_CLK1000M_CPU];
+	hw = devm_clk_hw_register_mux_parent_data_table(dev, "a53_mclk",
+						 a53_mclk_parents,
+						 ARRAY_SIZE(a53_mclk_parents),
+						 CLK_GET_RATE_NOCACHE |
+						 (IS_ENABLED(CONFIG_ZTE_ZX279133_CPUFREQ_PROBE) ?
+						  CLK_SET_RATE_PARENT : 0),
+						 base + ZX279133_TOPCRM_CPU_CCI_MUX_CTRL,
+						 0, 3,
+						 IS_ENABLED(CONFIG_ZTE_ZX279133_CPUFREQ_PROBE) ?
+						  0 : CLK_MUX_READ_ONLY,
+						 NULL, &priv->lock);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "failed to register a53_mclk mux\n");
+	priv->parents[ZX279133_PARENT_A53_MCLK] = hw;
+	priv->data.hws[ZX279133_TOPCRM_CLK_A53_MCLK] = hw;
+
+	hw = priv->parents[ZX279133_PARENT_CLK50M];
+	pvt_div = devm_clk_hw_register_divider_parent_hw(dev, "clk1m22", hw, 0,
+							 base + ZX279133_TOPCRM_MISC_DIV_CTRL,
+							 0, 6, CLK_DIVIDER_READ_ONLY,
+							 &priv->lock);
+	if (IS_ERR(pvt_div))
+		return dev_err_probe(dev, PTR_ERR(pvt_div),
+				     "failed to register clk1m22 divider\n");
+
+	hw = devm_clk_hw_register_divider_parent_hw(dev, "pcie_40m",
+						    priv->parents[ZX279133_PARENT_CLK400M],
+						    0, base + ZX279133_TOPCRM_MISC_DIV_CTRL,
+						    8, 5, 0, &priv->lock);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "failed to register PCIe 40 MHz divider\n");
+	priv->data.hws[ZX279133_TOPCRM_CLK_PCIE_40M] = hw;
+
+	pcie_ref_parents[0].hw = priv->parents[ZX279133_PARENT_CLK25M];
+	pcie_ref_parents[1].hw = hw;
+	hw = zx279133_register_mux(dev, "pcie_25m_mux", pcie_ref_parents,
+				   ARRAY_SIZE(pcie_ref_parents),
+				   base + ZX279133_TOPCRM_PCIE_REF_MUX_CTRL,
+				   0, 1, 0, &priv->lock);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "failed to register PCIe reference mux\n");
+	priv->data.hws[ZX279133_TOPCRM_CLK_PCIE_REF] = hw;
+
+	sec_wclk_parents[0].hw = priv->parents[ZX279133_PARENT_CLK25M];
+	sec_wclk_parents[1].hw = priv->parents[ZX279133_PARENT_CLK50M];
+	sec_wclk_parents[2].hw = priv->parents[ZX279133_PARENT_CLK100M];
+	sec_wclk_parents[3].hw = priv->parents[ZX279133_PARENT_CLK200M];
+	hw = zx279133_register_mux(dev, "sec_wclk_mux", sec_wclk_parents,
+				   ARRAY_SIZE(sec_wclk_parents),
+				   base + ZX279133_TOPCRM_SEC_WCLK_MUX_CTRL,
+				   12, 2, CLK_MUX_READ_ONLY, &priv->lock);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "failed to register sec_wclk mux\n");
+	priv->parents[ZX279133_PARENT_SEC_WCLK_MUX] = hw;
+
+	pon_nppt_wclk_parents[0].hw = priv->parents[ZX279133_PARENT_CLK25M];
+	pon_nppt_wclk_parents[1].hw = priv->parents[ZX279133_PARENT_CLK100M];
+	pon_nppt_wclk_parents[2].hw = priv->parents[ZX279133_PARENT_CLK200M];
+	pon_nppt_wclk_parents[3].hw = priv->parents[ZX279133_PARENT_CLK344M];
+	pon_nppt_wclk_parents[4].hw = priv->parents[ZX279133_PARENT_CLK400M];
+	pon_nppt_wclk_parents[5].hw = priv->parents[ZX279133_PARENT_CLK500M];
+	pon_nppt_wclk_parents[6].hw = priv->parents[ZX279133_PARENT_CLK416M];
+	pon_nppt_wclk_parents[7].hw = priv->parents[ZX279133_PARENT_CLK_PON_125M];
+	/*
+	 * Writable: the boot loader leaves the network processor on 125 MHz,
+	 * the factory kernel runs it from clk416m, and the device tree asks for
+	 * that rate.
+	 */
+	hw = zx279133_register_mux(dev, "pon_nppt_wclk_mux",
+				   pon_nppt_wclk_parents,
+				   ARRAY_SIZE(pon_nppt_wclk_parents),
+				   base + ZX279133_TOPCRM_PON_NPPT_WCLK_MUX_CTRL,
+				   24, 3,
+				   is_zx279132 ? CLK_MUX_READ_ONLY : 0,
+				   &priv->lock);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "failed to register pon_nppt_wclk mux\n");
+	priv->parents[ZX279133_PARENT_PON_NPPT_WCLK_MUX] = hw;
+	priv->data.hws[ZX279133_TOPCRM_CLK_PON_NPPT_WCLK_MUX] = hw;
+
+	hw = devm_clk_hw_register_gate_parent_hw(dev, "uni_serdes_pclk",
+						 priv->parents[ZX279133_PARENT_SYS_PCLK],
+						 0,
+						 base + ZX279133_TOPCRM_UNI_SERDES_GATE_CTRL,
+						 8, 0, &priv->lock);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "failed to register uni_serdes_pclk gate\n");
+	priv->data.hws[ZX279133_TOPCRM_CLK_UNI_SERDES_PCLK] = hw;
+
+	hw = devm_clk_hw_register_gate_parent_hw(dev, "uni_serdes_50m",
+						 priv->parents[ZX279133_PARENT_CLK50M],
+						 0,
+						 base + ZX279133_TOPCRM_UNI_SERDES_GATE_CTRL,
+						 9, 0, &priv->lock);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "failed to register uni_serdes_50m gate\n");
+	priv->data.hws[ZX279133_TOPCRM_CLK_UNI_SERDES_50M] = hw;
+
+	hw = devm_clk_hw_register_gate_parent_hw(dev, "pon_serdes_pclk",
+						 priv->parents[ZX279133_PARENT_SYS_PCLK],
+						 0,
+						 base + ZX279133_TOPCRM_UNI_SERDES_GATE_CTRL,
+						 0, 0, &priv->lock);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "failed to register pon_serdes_pclk gate\n");
+	priv->data.hws[ZX279133_TOPCRM_CLK_PON_SERDES_PCLK] = hw;
+
+	/* NPPT uses the vendor-named PON WOE1 working-clock path. */
+	hw = devm_clk_hw_register_gate_parent_hw(dev, "pon_woe1_wclk",
+						 priv->parents[ZX279133_PARENT_PON_NPPT_WCLK_MUX],
+						 0,
+						 base + ZX279133_TOPCRM_PON_GATE_CTRL,
+						 10, 0, &priv->lock);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "failed to register pon_woe1_wclk gate\n");
+	priv->data.hws[ZX279133_TOPCRM_CLK_PON_WOE1_WCLK] = hw;
+
+	for (index = 0; index < ARRAY_SIZE(topcrm_gates); index++) {
+		const struct zx279133_topcrm_gate_desc *desc =
+			&topcrm_gates[index];
+
+		if (!desc->name)
+			continue;
+
+		reg = base + desc->reg_offset;
+		if (index == ZX279133_TOPCRM_CLK_TEMPSENSOR_WCLK) {
+			hw = devm_clk_hw_register_gate_parent_hw(dev, desc->name,
+								 pvt_div, desc->flags,
+								 reg, desc->bit_idx, 0,
+								 &priv->lock);
+		} else {
+			struct clk_hw *parent = priv->parents[desc->parent];
+
+			hw = devm_clk_hw_register_gate_parent_hw(dev, desc->name,
+								 parent, desc->flags,
+								 reg, desc->bit_idx, 0,
+								 &priv->lock);
+		}
+		if (IS_ERR(hw))
+			return dev_err_probe(dev, PTR_ERR(hw),
+					     "failed to register %s gate\n",
+					     desc->name);
+
+		priv->data.hws[index] = hw;
+	}
+
+	hw = devm_clk_hw_register_gate_parent_hw(dev, "lsp1_100m",
+						 priv->parents[ZX279133_PARENT_CLK100M],
+						 ZX279133_TOPCRM_GATE_FLAGS,
+						 base + ZX279133_TOPCRM_GATE_CTRL,
+						 20, 0, &priv->lock);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "failed to register lsp1_100m gate\n");
+	priv->data.hws[ZX279133_TOPCRM_CLK_LSP1_100M] = hw;
+
+	if (is_zx279132) {
+		unsigned long flags;
+		u32 val;
+
+		/*
+		 * OEM zx279132.dts marks gephy_pclk (0x44 BIT(4)), pon_core_wclk
+		 * (0x48 BIT(4)), and pon_woe0_wclk (0x48 BIT(9)) ignore-unused so
+		 * internal GE PHYs (0xb..0xd) and NPPT/PON blocks stay clocked.
+		 */
+		spin_lock_irqsave(&priv->lock, flags);
+		val = readl(base + ZX279133_TOPCRM_UNI_SERDES_GATE_CTRL);
+		writel(val | ZX279132_TOPCRM_GEPHY_PCLK_BIT,
+		       base + ZX279133_TOPCRM_UNI_SERDES_GATE_CTRL);
+		val = readl(base + ZX279133_TOPCRM_PON_GATE_CTRL);
+		writel(val | ZX279132_TOPCRM_PON_CORE_WCLK_BIT |
+		       ZX279132_TOPCRM_PON_WOE0_WCLK_BIT,
+		       base + ZX279133_TOPCRM_PON_GATE_CTRL);
+		spin_unlock_irqrestore(&priv->lock, flags);
+	}
+
+	priv->data.num = ZX279133_TOPCRM_NUM_CLKS;
+	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get,
+					  &priv->data);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "failed to register clock provider\n");
+
+	return 0;
+}
+
+static int zx279133_lsp_reset_update(struct reset_controller_dev *rcdev,
+				     unsigned long id, bool deassert)
+{
+	struct zx279133_lsp_clk *priv =
+		container_of(rcdev, struct zx279133_lsp_clk, rcdev);
+	void __iomem *reg;
+	u8 bit;
+	unsigned long flags;
+	u32 value;
+
+	switch (id) {
+	case ZX279133_LSP_RESET_UART0:
+		reg = priv->uart0_reg;
+		bit = ZX279133_UART_RESET;
+		break;
+	case ZX279133_LSP_RESET_SPIFC:
+		reg = priv->spifc_reg;
+		bit = ZX279133_LSP_SPIFC_RESET;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	spin_lock_irqsave(&priv->lock, flags);
+	value = readl(reg);
+	if (deassert)
+		value |= BIT(bit);
+	else
+		value &= ~BIT(bit);
+	writel(value, reg);
+	spin_unlock_irqrestore(&priv->lock, flags);
+
+	return 0;
+}
+
+static int zx279133_lsp_reset_assert(struct reset_controller_dev *rcdev,
+				     unsigned long id)
+{
+	return zx279133_lsp_reset_update(rcdev, id, false);
+}
+
+static int zx279133_lsp_reset_deassert(struct reset_controller_dev *rcdev,
+				       unsigned long id)
+{
+	return zx279133_lsp_reset_update(rcdev, id, true);
+}
+
+static int zx279133_lsp_reset_reset(struct reset_controller_dev *rcdev,
+				    unsigned long id)
+{
+	int ret;
+
+	ret = zx279133_lsp_reset_assert(rcdev, id);
+	if (ret)
+		return ret;
+
+	/* Match the vendor controller's 10 ms reset hold time. */
+	usleep_range(10000, 11000);
+
+	return zx279133_lsp_reset_deassert(rcdev, id);
+}
+
+static int zx279133_lsp_reset_status(struct reset_controller_dev *rcdev,
+				     unsigned long id)
+{
+	struct zx279133_lsp_clk *priv =
+		container_of(rcdev, struct zx279133_lsp_clk, rcdev);
+	void __iomem *reg;
+	u8 bit;
+
+	switch (id) {
+	case ZX279133_LSP_RESET_UART0:
+		reg = priv->uart0_reg;
+		bit = ZX279133_UART_RESET;
+		break;
+	case ZX279133_LSP_RESET_SPIFC:
+		reg = priv->spifc_reg;
+		bit = ZX279133_LSP_SPIFC_RESET;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	return !(readl(reg) & BIT(bit));
+}
+
+static const struct reset_control_ops zx279133_lsp_reset_ops = {
+	.assert = zx279133_lsp_reset_assert,
+	.deassert = zx279133_lsp_reset_deassert,
+	.reset = zx279133_lsp_reset_reset,
+	.status = zx279133_lsp_reset_status,
+};
+
+static const struct clk_parent_data uart0_pclk_parent = {
+	.fw_name = "pclk",
+};
+
+static const struct clk_parent_data uart0_wclk_parents[] = {
+	{ .fw_name = "wclk25" },
+	{ .fw_name = "wclk100" },
+};
+
+static const struct clk_parent_data spifc_wclk_parent = {
+	.fw_name = "spifc_wclk",
+};
+
+static const struct clk_parent_data lsp1_pclk_parent = {
+	.fw_name = "pclk",
+};
+
+static const struct clk_parent_data lsp1_wclk32k_parent = {
+	.fw_name = "wclk32k",
+};
+
+static const struct clk_parent_data lsp1_wclk25m_parent = {
+	.fw_name = "wclk25m",
+};
+
+static const struct clk_parent_data lsp1_wclk100m_parent = {
+	.fw_name = "wclk100m",
+};
+
+static const struct clk_parent_data lsp1_i2c_wclk_parents[] = {
+	{ .fw_name = "wclk25m" },
+	{ .fw_name = "wclk100m" },
+};
+
+static int zx279133_lsp1_reset_update(struct reset_controller_dev *rcdev,
+				      unsigned long id, bool deassert)
+{
+	struct zx279133_lsp1_clk *priv =
+		container_of(rcdev, struct zx279133_lsp1_clk, rcdev);
+	unsigned long flags;
+	u32 value;
+
+	if (id >= ARRAY_SIZE(priv->reset_regs) || !priv->reset_regs[id])
+		return -EINVAL;
+
+	spin_lock_irqsave(&priv->lock, flags);
+	value = readl(priv->reset_regs[id]);
+	if (deassert)
+		value |= BIT(ZX279133_MDIO_RESET);
+	else
+		value &= ~BIT(ZX279133_MDIO_RESET);
+	writel(value, priv->reset_regs[id]);
+	spin_unlock_irqrestore(&priv->lock, flags);
+
+	return 0;
+}
+
+static int zx279133_lsp1_reset_assert(struct reset_controller_dev *rcdev,
+				      unsigned long id)
+{
+	return zx279133_lsp1_reset_update(rcdev, id, false);
+}
+
+static int zx279133_lsp1_reset_deassert(struct reset_controller_dev *rcdev,
+					unsigned long id)
+{
+	return zx279133_lsp1_reset_update(rcdev, id, true);
+}
+
+static int zx279133_lsp1_reset_reset(struct reset_controller_dev *rcdev,
+				     unsigned long id)
+{
+	int ret;
+
+	ret = zx279133_lsp1_reset_assert(rcdev, id);
+	if (ret)
+		return ret;
+
+	/* Match the vendor driver's assertion and post-deassertion delays. */
+	usleep_range(ZX279133_MDIO_RESET_DELAY_MIN_US,
+		     ZX279133_MDIO_RESET_DELAY_MAX_US);
+
+	ret = zx279133_lsp1_reset_deassert(rcdev, id);
+	if (ret)
+		return ret;
+
+	usleep_range(ZX279133_MDIO_RESET_DELAY_MIN_US,
+		     ZX279133_MDIO_RESET_DELAY_MAX_US);
+
+	return 0;
+}
+
+static int zx279133_lsp1_reset_status(struct reset_controller_dev *rcdev,
+				      unsigned long id)
+{
+	struct zx279133_lsp1_clk *priv =
+		container_of(rcdev, struct zx279133_lsp1_clk, rcdev);
+
+	if (id >= ARRAY_SIZE(priv->reset_regs) || !priv->reset_regs[id])
+		return -EINVAL;
+
+	return !(readl(priv->reset_regs[id]) & BIT(ZX279133_MDIO_RESET));
+}
+
+static const struct reset_control_ops zx279133_lsp1_reset_ops = {
+	.assert = zx279133_lsp1_reset_assert,
+	.deassert = zx279133_lsp1_reset_deassert,
+	.reset = zx279133_lsp1_reset_reset,
+	.status = zx279133_lsp1_reset_status,
+};
+
+static int zx279133_lsp1_clk_probe(struct platform_device *pdev)
+{
+	static const unsigned int offsets[] = {
+		ZX279133_WDT0_CLK_CTRL, ZX279133_WDT1_CLK_CTRL,
+	};
+	static const char * const names[][2] = {
+		{ "wdt0_pclk", "wdt0_wclk" },
+		{ "wdt1_pclk", "wdt1_wclk" },
+	};
+	static const unsigned int mdio_offsets[] = {
+		ZX279133_MDIO0_CLK_CTRL, ZX279133_MDIO1_CLK_CTRL,
+	};
+	static const char * const mdio_names[][2] = {
+		{ "mdio0_pclk", "mdio0_wclk" },
+		{ "mdio1_pclk", "mdio1_wclk" },
+	};
+	static const unsigned int i2c_offsets[] = {
+		ZX279133_I2C0_CLK_CTRL, ZX279133_I2C1_CLK_CTRL,
+	};
+	static const char * const i2c_names[][2] = {
+		{ "i2c0_pclk", "i2c0_wclk" },
+		{ "i2c1_pclk", "i2c1_wclk" },
+	};
+	struct device *dev = &pdev->dev;
+	struct zx279133_lsp1_clk *priv;
+	struct clk_hw_onecell_data *data;
+	struct clk_hw *hw;
+	void __iomem *base;
+	void __iomem *reg;
+	unsigned int index;
+	int ret;
+
+	priv = devm_kzalloc(dev, struct_size(priv, data.hws, ZX279133_LSP1_NUM_CLKS), GFP_KERNEL);
+	if (!priv)
+		return -ENOMEM;
+
+	base = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(base))
+		return PTR_ERR(base);
+
+	spin_lock_init(&priv->lock);
+	for (index = 0; index < ARRAY_SIZE(offsets); index++) {
+		struct clk_divider *divider = &priv->wdt_dividers[index];
+		struct clk_gate *gate = &priv->wdt_gates[index];
+
+		reg = base + offsets[index];
+		hw = devm_clk_hw_register_gate_parent_data(dev, names[index][0],
+							   &lsp1_pclk_parent,
+							   ZX279133_WDT_CLK_FLAGS,
+							   reg, ZX279133_WDT_PCLK_GATE,
+							   0, &priv->lock);
+		if (IS_ERR(hw))
+			return dev_err_probe(dev, PTR_ERR(hw),
+					     "failed to register WDT%u PCLK\n", index);
+		priv->data.hws[index * 2] = hw;
+
+		divider->reg = reg;
+		divider->shift = ZX279133_WDT_WCLK_DIV_SHIFT;
+		divider->width = ZX279133_WDT_WCLK_DIV_WIDTH;
+		divider->lock = &priv->lock;
+
+		gate->reg = reg;
+		gate->bit_idx = ZX279133_WDT_WCLK_GATE;
+		gate->lock = &priv->lock;
+
+		hw = devm_clk_hw_register_composite_pdata(dev, names[index][1],
+							  &lsp1_wclk32k_parent, 1,
+							  NULL, NULL,
+							  &divider->hw,
+							  &clk_divider_ops,
+							  &gate->hw,
+							  &clk_gate_ops,
+							  ZX279133_WDT_CLK_FLAGS);
+		if (IS_ERR(hw))
+			return dev_err_probe(dev, PTR_ERR(hw),
+					     "failed to register WDT%u WCLK\n", index);
+		priv->data.hws[index * 2 + 1] = hw;
+	}
+
+	reg = base + ZX279133_EFUSE_CLK_CTRL;
+	hw = devm_clk_hw_register_gate_parent_data(dev, "efuse_pclk",
+						   &lsp1_pclk_parent, 0, reg,
+						   ZX279133_EFUSE_PCLK_GATE, 0,
+						   &priv->lock);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "failed to register efuse PCLK\n");
+	priv->data.hws[ZX279133_LSP1_CLK_EFUSE_PCLK] = hw;
+
+	hw = devm_clk_hw_register_gate_parent_data(dev, "efuse_wclk",
+						   &lsp1_wclk25m_parent, 0, reg,
+						   ZX279133_EFUSE_WCLK_GATE, 0,
+						   &priv->lock);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "failed to register efuse WCLK\n");
+	priv->data.hws[ZX279133_LSP1_CLK_EFUSE_WCLK] = hw;
+
+	/* Preserve the firmware PWM clock state until a safe consumer exists. */
+	reg = base + ZX279133_PWM_CLK_CTRL;
+	hw = devm_clk_hw_register_gate_parent_data(dev, "pwm_pclk",
+						   &lsp1_pclk_parent,
+						   ZX279133_PWM_CLK_FLAGS, reg,
+						   ZX279133_PWM_PCLK_GATE, 0,
+						   &priv->lock);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "failed to register PWM PCLK\n");
+	priv->data.hws[ZX279133_LSP1_CLK_PWM_PCLK] = hw;
+
+	hw = devm_clk_hw_register_gate_parent_data(dev, "pwm_wclk",
+						   &lsp1_wclk25m_parent,
+						   ZX279133_PWM_CLK_FLAGS, reg,
+						   ZX279133_PWM_WCLK_GATE, 0,
+						   &priv->lock);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "failed to register PWM WCLK\n");
+	priv->data.hws[ZX279133_LSP1_CLK_PWM_WCLK] = hw;
+
+	for (index = 0; index < ARRAY_SIZE(mdio_offsets); index++) {
+		struct clk_divider *divider = &priv->mdio_dividers[index];
+		struct clk_gate *gate = &priv->mdio_gates[index];
+		unsigned int clk_id = ZX279133_LSP1_CLK_MDIO0_PCLK + index * 2;
+
+		reg = base + mdio_offsets[index];
+		priv->reset_regs[ZX279133_LSP1_RESET_MDIO0 + index] = reg;
+		hw = devm_clk_hw_register_gate_parent_data(dev,
+							   mdio_names[index][0],
+							   &lsp1_pclk_parent,
+							   ZX279133_MDIO_CLK_FLAGS,
+							   reg,
+							   ZX279133_MDIO_PCLK_GATE,
+							   0, &priv->lock);
+		if (IS_ERR(hw))
+			return dev_err_probe(dev, PTR_ERR(hw),
+					     "failed to register MDIO%u PCLK\n",
+					     index);
+		priv->data.hws[clk_id] = hw;
+
+		divider->reg = reg;
+		divider->shift = ZX279133_MDIO_WCLK_DIV_SHIFT;
+		divider->width = ZX279133_MDIO_WCLK_DIV_WIDTH;
+		divider->flags = CLK_DIVIDER_READ_ONLY;
+		divider->lock = &priv->lock;
+
+		gate->reg = reg;
+		gate->bit_idx = ZX279133_MDIO_WCLK_GATE;
+		gate->lock = &priv->lock;
+
+		hw = devm_clk_hw_register_composite_pdata(dev,
+							  mdio_names[index][1],
+							  &lsp1_wclk100m_parent, 1,
+							  NULL, NULL,
+							  &divider->hw,
+							  &clk_divider_ro_ops,
+							  &gate->hw,
+							  &clk_gate_ops,
+							  ZX279133_MDIO_CLK_FLAGS);
+		if (IS_ERR(hw))
+			return dev_err_probe(dev, PTR_ERR(hw),
+					     "failed to register MDIO%u WCLK\n",
+					     index);
+		priv->data.hws[clk_id + 1] = hw;
+	}
+
+	for (index = 0; index < ARRAY_SIZE(i2c_offsets); index++) {
+		struct clk_mux *mux = &priv->i2c_muxes[index];
+		struct clk_gate *gate = &priv->i2c_gates[index];
+		unsigned int clk_id = ZX279133_LSP1_CLK_I2C0_PCLK + index * 2;
+
+		reg = base + i2c_offsets[index];
+		priv->reset_regs[ZX279133_LSP1_RESET_I2C0 + index] = reg;
+		hw = devm_clk_hw_register_gate_parent_data(dev,
+							   i2c_names[index][0],
+							   &lsp1_pclk_parent,
+							   0, reg,
+							   ZX279133_I2C_PCLK_GATE,
+							   0, &priv->lock);
+		if (IS_ERR(hw))
+			return dev_err_probe(dev, PTR_ERR(hw),
+					     "failed to register I2C%u PCLK\n",
+					     index);
+		priv->data.hws[clk_id] = hw;
+
+		mux->reg = reg;
+		mux->shift = ZX279133_I2C_WCLK_MUX;
+		mux->mask = 1;
+		mux->lock = &priv->lock;
+
+		gate->reg = reg;
+		gate->bit_idx = ZX279133_I2C_WCLK_GATE;
+		gate->lock = &priv->lock;
+
+		hw = devm_clk_hw_register_composite_pdata(dev,
+							  i2c_names[index][1],
+							  lsp1_i2c_wclk_parents,
+							  ARRAY_SIZE(lsp1_i2c_wclk_parents),
+							  &mux->hw,
+							  &clk_mux_ops,
+							  NULL, NULL,
+							  &gate->hw,
+							  &clk_gate_ops, 0);
+		if (IS_ERR(hw))
+			return dev_err_probe(dev, PTR_ERR(hw),
+					     "failed to register I2C%u WCLK\n",
+					     index);
+		priv->data.hws[clk_id + 1] = hw;
+	}
+
+	/* SSP0 uses the same two sources as I2C, with a one-based divider. */
+	reg = base + 0x14;
+	priv->reset_regs[ZX279133_LSP1_RESET_SSP0] = reg;
+	hw = devm_clk_hw_register_gate_parent_data(dev, "ssp0_pclk",
+						   &lsp1_pclk_parent, 0, reg,
+						   0, 0, &priv->lock);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "SSP0 PCLK registration failed\n");
+	priv->data.hws[ZX279133_LSP1_CLK_SSP0_PCLK] = hw;
+
+	priv->ssp0_mux.reg = reg;
+	priv->ssp0_mux.shift = 9;
+	priv->ssp0_mux.mask = 1;
+	priv->ssp0_mux.lock = &priv->lock;
+	priv->ssp0_divider.reg = reg;
+	priv->ssp0_divider.shift = 11;
+	priv->ssp0_divider.width = 6;
+	priv->ssp0_divider.flags = CLK_DIVIDER_ONE_BASED;
+	priv->ssp0_divider.lock = &priv->lock;
+	priv->ssp0_gate.reg = reg;
+	priv->ssp0_gate.bit_idx = 1;
+	priv->ssp0_gate.lock = &priv->lock;
+	hw = devm_clk_hw_register_composite_pdata(dev, "ssp0_wclk",
+			lsp1_i2c_wclk_parents, ARRAY_SIZE(lsp1_i2c_wclk_parents),
+			&priv->ssp0_mux.hw, &clk_mux_ops,
+			&priv->ssp0_divider.hw, &clk_divider_ops,
+			&priv->ssp0_gate.hw, &clk_gate_ops, 0);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "SSP0 WCLK registration failed\n");
+	priv->data.hws[ZX279133_LSP1_CLK_SSP0_WCLK] = hw;
+
+	priv->data.num = ZX279133_LSP1_NUM_CLKS;
+	data = &priv->data;
+	priv->rcdev.ops = &zx279133_lsp1_reset_ops;
+	priv->rcdev.owner = THIS_MODULE;
+	priv->rcdev.of_node = dev->of_node;
+	priv->rcdev.nr_resets = ARRAY_SIZE(priv->reset_regs);
+
+	ret = devm_reset_controller_register(dev, &priv->rcdev);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "failed to register LSP1 reset controller\n");
+
+	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, data);
+	if (ret)
+		return ret;
+
+	dev_info(dev, "registered %u LSP1 clocks\n", priv->data.num);
+
+	return 0;
+}
+
+static int zx279133_lsp0_clk_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	bool is_zx279132 = of_device_is_compatible(dev->of_node,
+						   "zte,zx279132-lsp-clk");
+	struct zx279133_lsp_clk *priv;
+	struct clk_hw *hw;
+	void __iomem *base;
+	void __iomem *reg;
+	int ret;
+
+	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return -ENOMEM;
+
+	priv->data = devm_kzalloc(dev, struct_size(priv->data, hws, 4), GFP_KERNEL);
+	if (!priv->data)
+		return -ENOMEM;
+
+	base = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(base))
+		return PTR_ERR(base);
+
+	spin_lock_init(&priv->lock);
+	reg = base + ZX279133_UART0_CLK_CTRL;
+	priv->uart0_reg = reg;
+
+	hw = devm_clk_hw_register_gate_parent_data(dev, "uart0_pclk",
+						   &uart0_pclk_parent,
+						   ZX279133_UART_CLK_FLAGS, reg,
+						   ZX279133_UART_PCLK_GATE, 0,
+						   &priv->lock);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+			"failed to register UART0 PCLK\n");
+	priv->data->hws[ZX279133_LSP_CLK_UART0_PCLK] = hw;
+
+	priv->uart0_wclk_mux.reg = reg;
+	priv->uart0_wclk_mux.shift = ZX279133_UART_WCLK_MUX;
+	priv->uart0_wclk_mux.mask = 1;
+	priv->uart0_wclk_mux.lock = &priv->lock;
+
+	priv->uart0_wclk_gate.reg = reg;
+	priv->uart0_wclk_gate.bit_idx = ZX279133_UART_WCLK_GATE;
+	priv->uart0_wclk_gate.lock = &priv->lock;
+
+	hw = devm_clk_hw_register_composite_pdata(dev, "uart0_wclk",
+						  uart0_wclk_parents,
+						  ARRAY_SIZE(uart0_wclk_parents),
+						  &priv->uart0_wclk_mux.hw,
+						  &clk_mux_ops, NULL, NULL,
+						  &priv->uart0_wclk_gate.hw,
+						  &clk_gate_ops,
+						  ZX279133_UART_WCLK_FLAGS);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "failed to register UART0 WCLK\n");
+	priv->data->hws[ZX279133_LSP_CLK_UART0_WCLK] = hw;
+
+	reg = base + ZX279133_LSP_SPIFC_CLK_CTRL;
+	priv->spifc_reg = reg;
+
+	hw = devm_clk_hw_register_gate_parent_data(dev, "sfc_pclk",
+						   &uart0_pclk_parent, 0, reg,
+						   ZX279133_LSP_SPIFC_PCLK_GATE,
+						   0, &priv->lock);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "failed to register SPI-FC PCLK\n");
+	priv->data->hws[ZX279133_LSP_CLK_SPIFC_PCLK] = hw;
+
+	priv->spifc_wclk_divider.reg = reg;
+	priv->spifc_wclk_divider.shift = is_zx279132 ?
+		ZX279132_LSP_SPIFC_WCLK_DIV_SHIFT :
+		ZX279133_LSP_SPIFC_WCLK_DIV_SHIFT;
+	priv->spifc_wclk_divider.width = is_zx279132 ?
+		ZX279132_LSP_SPIFC_WCLK_DIV_WIDTH :
+		ZX279133_LSP_SPIFC_WCLK_DIV_WIDTH;
+	if (is_zx279132)
+		priv->spifc_wclk_divider.flags = CLK_DIVIDER_READ_ONLY;
+	priv->spifc_wclk_divider.lock = &priv->lock;
+
+	priv->spifc_wclk_gate.reg = reg;
+	priv->spifc_wclk_gate.bit_idx = ZX279133_LSP_SPIFC_WCLK_GATE;
+	priv->spifc_wclk_gate.lock = &priv->lock;
+
+	hw = devm_clk_hw_register_composite_pdata(dev, "sfc_wclk",
+						  &spifc_wclk_parent, 1,
+						  NULL, NULL,
+						  &priv->spifc_wclk_divider.hw,
+						  is_zx279132 ?
+						  &clk_divider_ro_ops :
+						  &clk_divider_ops,
+						  &priv->spifc_wclk_gate.hw,
+						  &clk_gate_ops, 0);
+	if (IS_ERR(hw))
+		return dev_err_probe(dev, PTR_ERR(hw),
+				     "failed to register SPI-FC WCLK\n");
+	priv->data->hws[ZX279133_LSP_CLK_SPIFC_WCLK] = hw;
+
+	priv->data->num = 4;
+	priv->rcdev.ops = &zx279133_lsp_reset_ops;
+	priv->rcdev.owner = THIS_MODULE;
+	priv->rcdev.of_node = dev->of_node;
+	priv->rcdev.nr_resets = 2;
+
+	ret = devm_reset_controller_register(dev, &priv->rcdev);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "failed to register reset controller\n");
+
+	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get,
+					   priv->data);
+}
+
+static const struct of_device_id zx279133_lsp_clk_of_match[] = {
+	{ .compatible = "zte,zx279132-topcrm" },
+	{ .compatible = "zte,zx279133-topcrm" },
+	{ .compatible = "zte,zx279132-lsp-clk" },
+	{ .compatible = "zte,zx279133-lsp-clk" },
+	{ .compatible = "zte,zx279133-lsp1-clk" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, zx279133_lsp_clk_of_match);
+
+static int zx279133_clk_probe(struct platform_device *pdev);
+
+static struct platform_driver zx279133_lsp_clk_driver = {
+	.probe = zx279133_clk_probe,
+	.driver = {
+		.name = "zx279133-lsp-clk",
+		.of_match_table = zx279133_lsp_clk_of_match,
+	},
+};
+
+static int zx279133_clk_probe(struct platform_device *pdev)
+{
+	if (of_device_is_compatible(pdev->dev.of_node, "zte,zx279133-topcrm") ||
+	    of_device_is_compatible(pdev->dev.of_node, "zte,zx279132-topcrm"))
+		return zx279133_topcrm_clk_probe(pdev);
+
+	if (of_device_is_compatible(pdev->dev.of_node, "zte,zx279133-lsp1-clk"))
+		return zx279133_lsp1_clk_probe(pdev);
+
+	return zx279133_lsp0_clk_probe(pdev);
+}
+module_platform_driver(zx279133_lsp_clk_driver);
+
+MODULE_DESCRIPTION("ZTE ZX279133 clock driver");
+MODULE_LICENSE("GPL");
