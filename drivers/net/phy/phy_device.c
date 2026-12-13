@@ -1121,6 +1121,31 @@ EXPORT_SYMBOL(fwnode_get_phy_id);
  * Returns an allocated &struct phy_device on success, %-ENODEV if there is
  * no PHY present, or %-EIO on bus access error.
  */
+#define ZX279051_PHY_ID		0x000084b9
+
+/*
+ * ZTE ZX279051 2.5G PHYs appear on alternate hardware BOMs of boards that also
+ * ship Clause 45 Realtek RTL8221B/RTL8226B PHYs at the same MDIO address.
+ * The ZX279051 does not populate standard IEEE 802.3 C45 Devices-In-Package
+ * registers, exposing its 0x84b9 identifier only at MMD 7 (AN) MDIO_DEVID1.
+ * Fall back to probing that register when standard C45 enumeration finds no
+ * PHY so a single C45 DT node automatically binds either PHY BOM.
+ */
+static bool phy_c45_is_zx279051(struct mii_bus *bus, int addr)
+{
+	int id1, id2;
+
+	if (!IS_ENABLED(CONFIG_ZX279051_PHY) || !bus->read_c45)
+		return false;
+
+	id1 = mdiobus_c45_read(bus, addr, MDIO_MMD_AN, MDIO_DEVID1);
+	if (id1 != ZX279051_PHY_ID)
+		return false;
+
+	id2 = mdiobus_c45_read(bus, addr, MDIO_MMD_AN, MDIO_DEVID1);
+	return id2 == ZX279051_PHY_ID;
+}
+
 struct phy_device *get_phy_device(struct mii_bus *bus, int addr, bool is_c45)
 {
 	struct phy_c45_device_ids c45_ids;
@@ -1131,10 +1156,15 @@ struct phy_device *get_phy_device(struct mii_bus *bus, int addr, bool is_c45)
 	c45_ids.mmds_present = 0;
 	memset(c45_ids.device_ids, 0xff, sizeof(c45_ids.device_ids));
 
-	if (is_c45)
+	if (is_c45) {
 		r = get_phy_c45_ids(bus, addr, &c45_ids);
-	else
+		if ((r == -ENODEV || (!r && !c45_ids.mmds_present)) &&
+		    phy_c45_is_zx279051(bus, addr))
+			return phy_device_create(bus, addr, ZX279051_PHY_ID,
+						 false, NULL);
+	} else {
 		r = get_phy_c22_id(bus, addr, &phy_id);
+	}
 
 	if (r)
 		return ERR_PTR(r);
