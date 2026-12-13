@@ -1233,28 +1233,12 @@ static void flow_offload_work_add(struct flow_offload_work *offload)
 	struct nf_flow_hw_result result;
 	struct nf_flow_rule *rule;
 	struct flow_stats stats;
-	int dir, ret;
+	int dir;
 
 	if (test_bit(NF_FLOW_TEARDOWN, &flow->flags) ||
 	    test_bit(NF_FLOW_CLOSING, &flow->flags) ||
 	    test_bit(NF_FLOW_HW_DYING, &flow->flags))
 		return;
-	/* Existing software flows may retry HW admission; never oversubscribe.
-	 * New over-limit candidates are already dropped synchronously by ADD.
-	 */
-	ret = nf_flow_clients_reserve(flow);
-	if (ret == -ENOENT)
-		return;
-	if (ret) {
-		memset(&result, 0, sizeof(result));
-		result.error = ret;
-		strscpy(result.reason, "client NPU connection limit reached",
-			sizeof(result.reason));
-		for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++)
-			if (flow->hw[dir].state != NF_FLOW_HW_INSTALLED)
-				nf_flow_hw_record(flow, dir, &result, true);
-		return;
-	}
 	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
 		if (dir == FLOW_OFFLOAD_DIR_REPLY &&
 		    !test_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags))

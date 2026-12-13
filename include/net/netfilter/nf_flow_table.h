@@ -256,7 +256,6 @@ struct flow_offload {
 	struct nf_flow_client *client_ip[FLOW_OFFLOAD_DIR_MAX];
 	u8 client_hw_mask;
 	bool client_active;
-	bool client_hw_slot;
 #endif
 };
 
@@ -490,13 +489,9 @@ static inline bool nf_flow_pppoe_proto(struct sk_buff *skb, __be16 *inner_proto)
 	this_cpu_dec((net)->ft.stat->count)
 
 #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
-int nf_flow_clients_bind(struct nf_flowtable *table, struct flow_offload *flow);
-int nf_flow_clients_reserve(struct flow_offload *flow);
-int nf_flow_clients_limits_show(struct seq_file *seq, void *v);
-int nf_flow_clients_limits_write(struct file *file, char *buf, size_t count);
+void nf_flow_clients_bind(struct flow_offload *flow);
 void nf_flow_clients_hw(struct flow_offload *flow, u8 hw_mask);
 void nf_flow_clients_deactivate(struct flow_offload *flow);
-void nf_flow_clients_release(struct flow_offload *flow);
 void *nf_flow_clients_scope_owner(struct net *net);
 void nf_flow_clients_scope_get(const void *owner);
 void nf_flow_clients_scope_put(const void *owner);
@@ -517,12 +512,10 @@ bool nf_flow_offload_stats_aggregate(struct nf_flowtable *table);
 void nf_flow_offload_stats_force(struct nf_flowtable *table, struct flow_offload *flow);
 void nf_flow_offload_stats_flush(void);
 #else
-static inline int nf_flow_clients_bind(struct nf_flowtable *t, struct flow_offload *f) { return 0; }
-static inline int nf_flow_clients_reserve(struct flow_offload *f) { return 0; }
+static inline void nf_flow_clients_bind(struct flow_offload *f) {}
 static inline void nf_flow_clients_hw(struct flow_offload *f, u8 hw_mask) {}
 static inline void nf_flow_clients_deactivate(struct flow_offload *f) {}
 static inline void nf_flow_clients_stats_error(struct flow_offload *f) {}
-static inline void nf_flow_clients_release(struct flow_offload *f) {}
 static inline void nf_flow_clients_account(struct flow_offload *f, int d, u64 b, bool h) {}
 static inline int nf_flow_clients_init_net(struct net *n) { return 0; }
 static inline void nf_flow_clients_free_net(struct net *n) {}

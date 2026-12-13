@@ -49,6 +49,10 @@ struct nf_conntrack_net_ecache {
 };
 
 struct nf_conntrack_net {
+#ifdef CONFIG_NF_CONNTRACK_CLIENT_QUOTA
+	struct nf_ct_client_quota *client_quota;
+	struct ct_ip_bucket *client_ip_buckets;
+#endif
 	/* only used when new connection is allocated: */
 	atomic_t count;
 	unsigned int expect_count;

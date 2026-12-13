@@ -31,9 +31,6 @@ struct nf_flow_client {
 	atomic_t connections;
 	atomic_t hw_connections;
 	atomic_t hw_partial_connections;
-	/* Candidate reservations and installed HW flows; table->lock held. */
-	u32 hw_limit;
-	u32 hw_slots;
 	u64 previous[2];
 	u64 total[2];
 	u64 rate[2];
@@ -61,11 +58,30 @@ struct nf_flow_clients {
 	u32 sampled_hw_connections;
 };
 
+struct nf_flow_endpoint_key {
+	union nf_inet_addr address;
+	u32 ifindex;
+	u32 hash;
+	u8 family;
+	bool valid;
+};
+
 static struct nf_flow_client *
-nf_flow_client_get(struct nf_flow_clients *table, const u8 *mac)
+nf_flow_client_lookup_rcu(struct nf_flow_clients *table, const u8 *mac,
+			  u32 hash)
 {
 	struct nf_flow_client *client;
-	u32 hash = jhash(mac, ETH_ALEN, 0);
+
+	hash_for_each_possible_rcu(table->macs, client, hash, hash)
+		if (ether_addr_equal(client->mac, mac))
+			return client;
+	return NULL;
+}
+
+static struct nf_flow_client *
+nf_flow_client_get(struct nf_flow_clients *table, const u8 *mac, u32 hash)
+{
+	struct nf_flow_client *client;
 
 	/* Flow insertion only; packet accounting uses the existing flow refs. */
 	hash_for_each_possible(table->macs, client, hash, hash)
@@ -77,43 +93,78 @@ nf_flow_client_get(struct nf_flow_clients *table, const u8 *mac)
 	if (!client)
 		return NULL;
 	ether_addr_copy(client->mac, mac);
-	hash_add(table->macs, &client->hash, hash);
+	hash_add_rcu(table->macs, &client->hash, hash);
 	list_add_tail_rcu(&client->list, &table->records);
 	table->count++;
 	return client;
 }
 
-/* Only flow insertion performs this lookup; packet accounting keeps its refs. */
-static struct nf_flow_client *
-nf_flow_endpoint_get(struct nf_flow_clients *table, struct nf_flow_client *parent,
-		     struct flow_offload *flow, int dir)
+static void
+nf_flow_endpoint_key_resolve(struct flow_offload *flow, int dir,
+			     u32 mac_hash, struct nf_flow_endpoint_key *key)
 {
 	const struct flow_offload_tuple *tuple = &flow->tuplehash[dir].tuple;
-	const union nf_inet_addr *source = &flow->ct->tuplehash[!dir].tuple.src.u3;
-	union nf_inet_addr address = {};
+	const union nf_inet_addr *source =
+		&flow->ct->tuplehash[!dir].tuple.src.u3;
 	struct net_device *dev, *master;
-	struct nf_flow_client *client;
-	u32 ifindex, hash;
 
+	memset(key, 0, sizeof(*key));
 	dev = tuple->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT ?
 		dev_get_by_index_rcu(nf_ct_net(flow->ct), tuple->out.ifidx) :
 		tuple->dst_cache->dev;
 	if (!dev)
-		return NULL;
+		return;
 	master = netdev_master_upper_dev_get_rcu(dev);
-	ifindex = master && netif_is_bridge_master(master) ? master->ifindex : dev->ifindex;
+	key->ifindex = master && netif_is_bridge_master(master) ?
+		master->ifindex : dev->ifindex;
 	if (tuple->l3proto == NFPROTO_IPV4)
-		address.ip = source->ip;
+		key->address.ip = source->ip;
 	else if (tuple->l3proto == NFPROTO_IPV6)
-		address = *source;
+		key->address = *source;
 	else
+		return;
+	key->family = tuple->l3proto;
+	key->hash = jhash2(key->address.all, ARRAY_SIZE(key->address.all),
+			   key->ifindex ^ tuple->l3proto) ^ mac_hash;
+	key->valid = true;
+}
+
+static struct nf_flow_client *
+nf_flow_endpoint_lookup_rcu(struct nf_flow_clients *table,
+			    struct nf_flow_client *parent,
+			    const struct nf_flow_endpoint_key *key)
+{
+	struct nf_flow_client *client;
+
+	if (!key->valid)
 		return NULL;
-	hash = jhash2(address.all, ARRAY_SIZE(address.all), ifindex ^ tuple->l3proto) ^
-		jhash(parent->mac, ETH_ALEN, 0);
-	hash_for_each_possible(table->endpoints, client, hash, hash) {
-		if (client->parent == parent && client->ifindex == ifindex &&
-		    client->family == tuple->l3proto &&
-		    !memcmp(&client->address, &address, sizeof(address)))
+	hash_for_each_possible_rcu(table->endpoints, client, hash, key->hash) {
+		if (client->parent == parent &&
+		    client->ifindex == key->ifindex &&
+		    client->family == key->family &&
+		    !memcmp(&client->address, &key->address,
+			    sizeof(key->address)))
+			return client;
+	}
+	return NULL;
+}
+
+/* Only flow insertion performs this lookup; packet accounting keeps its refs. */
+static struct nf_flow_client *
+nf_flow_endpoint_get(struct nf_flow_clients *table,
+		     struct nf_flow_client *parent,
+		     const struct nf_flow_endpoint_key *key)
+{
+	struct nf_flow_client *client;
+
+	if (!key->valid)
+		return NULL;
+	hash_for_each_possible(table->endpoints, client, hash, key->hash) {
+		if (client->parent == parent &&
+		    client->ifindex == key->ifindex &&
+		    client->family == key->family &&
+		    !memcmp(&client->address, &key->address,
+			    sizeof(key->address)))
 			return client;
 	}
 	if (table->endpoint_count >= NF_FLOW_ENDPOINT_LIMIT)
@@ -122,11 +173,11 @@ nf_flow_endpoint_get(struct nf_flow_clients *table, struct nf_flow_client *paren
 	if (!client)
 		return NULL;
 	client->parent = parent;
-	client->address = address;
-	client->family = tuple->l3proto;
-	client->ifindex = ifindex;
+	client->address = key->address;
+	client->family = key->family;
+	client->ifindex = key->ifindex;
 	ether_addr_copy(client->mac, parent->mac);
-	hash_add(table->endpoints, &client->hash, hash);
+	hash_add_rcu(table->endpoints, &client->hash, key->hash);
 	list_add_tail_rcu(&client->list, &table->records);
 	table->endpoint_count++;
 	return client;
@@ -136,84 +187,6 @@ static struct nf_flow_client *
 nf_flow_client_ref(struct flow_offload *flow, int level, int dir)
 {
 	return level ? flow->client_ip[dir] : flow->client[dir];
-}
-
-/* One slot per logical connection, even when both directions/endpoints match.
- * Reservations prevent concurrent ADD workers from oversubscribing a limit.
- * Existing slots survive policy changes and client deactivation until actual
- * hardware removal (or final flow free) has completed.
- */
-static int nf_flow_clients_reserve_locked(struct flow_offload *flow)
-{
-	struct nf_flow_client *c;
-	int d;
-
-	if (flow->client_hw_slot)
-		return 0;
-	for (d = 0; d < FLOW_OFFLOAD_DIR_MAX; d++) {
-		c = flow->client[d];
-		if (!c || (d && c == flow->client[0]))
-			continue;
-		if (c->hw_limit && c->hw_slots >= c->hw_limit)
-			return -EDQUOT;
-	}
-	for (d = 0; d < FLOW_OFFLOAD_DIR_MAX; d++) {
-		c = flow->client[d];
-		if (c && (!d || c != flow->client[0]))
-			c->hw_slots++;
-	}
-	flow->client_hw_slot = true;
-	return 0;
-}
-
-static void nf_flow_clients_slot_put_locked(struct flow_offload *flow)
-{
-	struct nf_flow_client *c;
-	int d;
-
-	if (!flow->client_hw_slot)
-		return;
-	for (d = 0; d < FLOW_OFFLOAD_DIR_MAX; d++) {
-		c = flow->client[d];
-		if (c && (!d || c != flow->client[0])) {
-			if (WARN_ON_ONCE(!c->hw_slots))
-				continue;
-			c->hw_slots--;
-		}
-	}
-	flow->client_hw_slot = false;
-}
-
-/* A failed/uncertain MMIO delete must not create a reusable quota slot. */
-static bool nf_flow_clients_slot_safe(struct flow_offload *flow)
-{
-	int d, error;
-
-	for (d = 0; d < FLOW_OFFLOAD_DIR_MAX; d++) {
-		if (flow->hw[d].state == NF_FLOW_HW_QUARANTINED)
-			return false;
-		error = flow->hw[d].error;
-		if (error && error != -EAGAIN && error != -ENOSPC &&
-		    error != -ENOMEM && error != -EOPNOTSUPP && error != -EEXIST &&
-		    error != -ENETDOWN && error != -ENOENT && error != -EDQUOT)
-			return false;
-	}
-	return true;
-}
-
-int nf_flow_clients_reserve(struct flow_offload *flow)
-{
-	struct nf_flow_clients *table = nf_ct_net(flow->ct)->ft.clients;
-	int ret;
-
-	if (READ_ONCE(flow->client_hw_slot))
-		return 0;
-	spin_lock_bh(&table->lock);
-	spin_lock_bh(&flow->hw_lock);
-	ret = flow->client_active ? nf_flow_clients_reserve_locked(flow) : -ENOENT;
-	spin_unlock_bh(&flow->hw_lock);
-	spin_unlock_bh(&table->lock);
-	return ret;
 }
 
 static bool nf_flow_client_mac(struct flow_offload *flow, int dir, u8 *mac)
@@ -248,34 +221,60 @@ static bool nf_flow_client_mac(struct flow_offload *flow, int dir, u8 *mac)
 	return found;
 }
 
-int nf_flow_clients_bind(struct nf_flowtable *flowtable, struct flow_offload *flow)
+void nf_flow_clients_bind(struct flow_offload *flow)
 {
 	struct nf_flow_clients *table = nf_ct_net(flow->ct)->ft.clients;
-	u8 mac[ETH_ALEN];
-	int dir, level, ret = 0;
+	struct nf_flow_endpoint_key ep_key[FLOW_OFFLOAD_DIR_MAX];
+	u8 mac[FLOW_OFFLOAD_DIR_MAX][ETH_ALEN];
+	u32 mac_hash[FLOW_OFFLOAD_DIR_MAX];
+	bool has_mac[FLOW_OFFLOAD_DIR_MAX] = {};
+	bool need_lock = false;
+	int dir, level;
 
 	rcu_read_lock();
-	spin_lock_bh(&table->lock);
+	if (unlikely(READ_ONCE(table->dead))) {
+		rcu_read_unlock();
+		return;
+	}
 	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
-		if (!nf_flow_client_mac(flow, dir, mac))
+		if (!nf_flow_client_mac(flow, dir, mac[dir]))
 			continue;
-		flow->client[dir] = nf_flow_client_get(table, mac);
-		if (!flow->client[dir]) {
-			table->errors++;
-			continue;
+		has_mac[dir] = true;
+		mac_hash[dir] = jhash(mac[dir], ETH_ALEN, 0);
+		nf_flow_endpoint_key_resolve(flow, dir, mac_hash[dir],
+					     &ep_key[dir]);
+		flow->client[dir] = nf_flow_client_lookup_rcu(table, mac[dir],
+							      mac_hash[dir]);
+		if (likely(flow->client[dir]))
+			flow->client_ip[dir] = nf_flow_endpoint_lookup_rcu(
+				table, flow->client[dir], &ep_key[dir]);
+		if (unlikely(!flow->client[dir] || !flow->client_ip[dir]))
+			need_lock = true;
+	}
+	if (unlikely(need_lock)) {
+		spin_lock_bh(&table->lock);
+		for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
+			if (!has_mac[dir])
+				continue;
+			if (!flow->client[dir])
+				flow->client[dir] = nf_flow_client_get(
+					table, mac[dir], mac_hash[dir]);
+			if (!flow->client[dir]) {
+				WRITE_ONCE(table->errors, table->errors + 1);
+				continue;
+			}
+			if (!flow->client_ip[dir])
+				flow->client_ip[dir] = nf_flow_endpoint_get(
+					table, flow->client[dir],
+					&ep_key[dir]);
+			if (!flow->client_ip[dir])
+				WRITE_ONCE(table->errors, table->errors + 1);
 		}
-		flow->client_ip[dir] = nf_flow_endpoint_get(table, flow->client[dir], flow, dir);
-		if (!flow->client_ip[dir])
-			table->errors++;
+		spin_unlock_bh(&table->lock);
 	}
 	spin_lock_bh(&flow->hw_lock);
 	if (!test_bit(NF_FLOW_TEARDOWN, &flow->flags) &&
 	    !test_bit(NF_FLOW_CLOSING, &flow->flags)) {
-		if (nf_flowtable_hw_offload(flowtable)) {
-			ret = nf_flow_clients_reserve_locked(flow);
-			if (ret)
-				goto unlock;
-		}
 		flow->client_active = true;
 		atomic_inc(&table->connections);
 		for (level = 0; level < 2; level++)
@@ -286,11 +285,8 @@ int nf_flow_clients_bind(struct nf_flowtable *flowtable, struct flow_offload *fl
 					atomic_inc(&client->connections);
 			}
 	}
-unlock:
 	spin_unlock_bh(&flow->hw_lock);
-	spin_unlock_bh(&table->lock);
 	rcu_read_unlock();
-	return ret;
 }
 
 static void nf_flow_clients_hw_locked(struct flow_offload *flow, u8 hw_mask)
@@ -320,21 +316,11 @@ static void nf_flow_clients_hw_locked(struct flow_offload *flow, u8 hw_mask)
 
 void nf_flow_clients_hw(struct flow_offload *flow, u8 hw_mask)
 {
-	struct nf_flow_clients *table = nf_ct_net(flow->ct)->ft.clients;
-
-	/* Stable periodic STATS samples need no new shared-table lock. */
-	if (hw_mask && READ_ONCE(flow->client_hw_mask) == hw_mask)
+	if (READ_ONCE(flow->client_hw_mask) == hw_mask)
 		return;
-	if (!hw_mask && !READ_ONCE(flow->client_hw_slot) &&
-	    !READ_ONCE(flow->client_hw_mask))
-		return;
-	spin_lock_bh(&table->lock);
 	spin_lock_bh(&flow->hw_lock);
 	nf_flow_clients_hw_locked(flow, hw_mask);
-	if (!hw_mask && nf_flow_clients_slot_safe(flow))
-		nf_flow_clients_slot_put_locked(flow);
 	spin_unlock_bh(&flow->hw_lock);
-	spin_unlock_bh(&table->lock);
 }
 
 void nf_flow_clients_deactivate(struct flow_offload *flow)
@@ -356,22 +342,6 @@ void nf_flow_clients_deactivate(struct flow_offload *flow)
 		}
 out:
 	spin_unlock_bh(&flow->hw_lock);
-}
-
-void nf_flow_clients_release(struct flow_offload *flow)
-{
-	struct nf_flow_clients *table = nf_ct_net(flow->ct)->ft.clients;
-
-	/* Final free follows hardware-work completion; also unwinds failed ADD. */
-	nf_flow_clients_deactivate(flow);
-	if (!flow->client_hw_slot)
-		return;
-	spin_lock_bh(&table->lock);
-	spin_lock_bh(&flow->hw_lock);
-	if (nf_flow_clients_slot_safe(flow))
-		nf_flow_clients_slot_put_locked(flow);
-	spin_unlock_bh(&flow->hw_lock);
-	spin_unlock_bh(&table->lock);
 }
 
 void nf_flow_clients_account(struct flow_offload *flow, int dir,
@@ -564,81 +534,4 @@ void nf_flow_clients_free_net(struct net *net)
 	/* Drain fast-path users and any scope reader using the weak net pointer. */
 	synchronize_rcu();
 	nf_flow_clients_scope_put(table);
-}
-
-
-/* Policy writes never alter live counts or walk the connection table. */
-int nf_flow_clients_limits_write(struct file *file, char *buf, size_t count)
-{
-	struct seq_file *seq = file->private_data;
-	struct nf_flow_clients *table = seq_file_single_net(seq)->ft.clients;
-	struct { u8 mac[ETH_ALEN]; u32 limit; struct nf_flow_client *client; } rows[32];
-	struct nf_flow_client *c;
-	char *cursor = buf, *line, mac[18], number[11], extra;
-	unsigned int limit, n = 0, i;
-	bool replace;
-	int ret = 0;
-
-	if (!count || count > 4096)
-		return -EINVAL;
-	replace = !strncmp(buf, "replace\n", 8);
-	if (replace)
-		cursor += 8;
-	else if (!strncmp(buf, "set ", 4))
-		cursor += 4;
-	else
-		return -EINVAL;
-	while ((line = strsep(&cursor, "\n"))) {
-		if (!*line)
-			continue;
-		if (n == ARRAY_SIZE(rows) || (!replace && n) ||
-		    sscanf(line, "%17s %10s %c", mac, number, &extra) != 2 ||
-		    kstrtou32(number, 10, &limit) ||
-		    strlen(mac) != 17 || !mac_pton(mac, rows[n].mac) ||
-		    !is_valid_ether_addr(rows[n].mac) || limit > 65535)
-			return -EINVAL;
-		for (i = 0; i < n; i++)
-			if (ether_addr_equal(rows[i].mac, rows[n].mac))
-				return -EINVAL;
-		rows[n++].limit = limit;
-	}
-	if (!replace && !n)
-		return -EINVAL;
-	spin_lock_bh(&table->lock);
-	/* Allocate all required MAC records before changing any existing policy. */
-	for (i = 0; i < n; i++) {
-		rows[i].client = nf_flow_client_get(table, rows[i].mac);
-		if (!rows[i].client) {
-			ret = -ENOMEM;
-			goto out;
-		}
-	}
-	if (replace)
-		list_for_each_entry(c, &table->records, list)
-			if (!c->parent)
-				WRITE_ONCE(c->hw_limit, 0);
-	for (i = 0; i < n; i++)
-		WRITE_ONCE(rows[i].client->hw_limit, rows[i].limit);
-out:
-	spin_unlock_bh(&table->lock);
-	return ret;
-}
-
-int nf_flow_clients_limits_show(struct seq_file *seq, void *v)
-{
-	struct nf_flow_clients *table = seq_file_single_net(seq)->ft.clients;
-	struct nf_flow_client *c;
-	int bucket;
-
-	seq_puts(seq, "version=2 source=flowtable quota=npu-connections\n");
-	rcu_read_lock();
-	hash_for_each_rcu(table->macs, bucket, c, hash) {
-		if (!READ_ONCE(c->hw_limit))
-			continue;
-		seq_printf(seq, "client_mac=%pM limit=%u slots=%u hw_connections=%d\n",
-			   c->mac, READ_ONCE(c->hw_limit), READ_ONCE(c->hw_slots),
-			   atomic_read(&c->hw_connections));
-	}
-	rcu_read_unlock();
-	return 0;
 }

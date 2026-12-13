@@ -207,6 +207,8 @@ EXPORT_SYMBOL_GPL(nf_conntrack_max);
 seqcount_spinlock_t nf_conntrack_generation __read_mostly;
 static siphash_aligned_key_t nf_conntrack_hash_rnd;
 
+#include "nf_conntrack_client_quota.h"
+
 static u32 hash_conntrack_raw(const struct nf_conntrack_tuple *tuple,
 			      unsigned int zoneid,
 			      const struct net *net)
@@ -507,6 +509,7 @@ static u32 nf_conntrack_get_id(const struct nf_conntrack *nfct)
 static void
 clean_from_lists(struct nf_conn *ct)
 {
+	ct_client_release(ct);
 	hlist_nulls_del_rcu(&ct->tuplehash[IP_CT_DIR_ORIGINAL].hnnode);
 	hlist_nulls_del_rcu(&ct->tuplehash[IP_CT_DIR_REPLY].hnnode);
 
@@ -902,6 +905,11 @@ nf_conntrack_hash_check_insert(struct nf_conn *ct)
 			goto chaintoolong;
 	}
 
+	if (!ct_client_admit(ct)) {
+		err = -EDQUOT;
+		goto out;
+	}
+
 	smp_wmb();
 	/* The caller holds a reference to this object */
 	refcount_set(&ct->ct_general.use, 2);
@@ -1076,6 +1084,9 @@ static int nf_ct_resolve_clash_harder(struct sk_buff *skb, u32 repl_idx)
 				    zone, net))
 			return __nf_ct_resolve_clash(skb, h);
 	}
+
+	if (!ct_client_admit(loser_ct))
+		return NF_DROP;
 
 	/* We want the clashing entry to go away real soon: 1 second timeout. */
 	WRITE_ONCE(loser_ct->timeout, nfct_time_stamp + HZ);
@@ -1263,6 +1274,11 @@ chaintoolong:
 			ret = NF_DROP;
 			goto dying;
 		}
+	}
+
+	if (!ct_client_admit(ct)) {
+		NF_CT_STAT_INC(net, insert_failed);
+		goto dying;
 	}
 
 	/* Timeout is relative to confirmation time, not original
@@ -2513,6 +2529,7 @@ i_see_dead_people:
 	flush_work(&conntrack_gc_work.dwork.work);
 
 	list_for_each_entry(net, net_exit_list, exit_list) {
+		ct_quota_exit(net);
 		warn_on_keymap_list_leak(net);
 		nf_conntrack_ecache_pernet_fini(net);
 		nf_conntrack_expect_pernet_fini(net);
@@ -2761,9 +2778,15 @@ int nf_conntrack_init_net(struct net *net)
 	nf_conntrack_tstamp_pernet_init(net);
 	nf_conntrack_ecache_pernet_init(net);
 	nf_conntrack_proto_pernet_init(net);
+	ret = ct_quota_init(net);
+	if (ret)
+		goto err_quota;
 
 	return 0;
 
+err_quota:
+	nf_conntrack_ecache_pernet_fini(net);
+	nf_conntrack_expect_pernet_fini(net);
 err_expect:
 	free_percpu(net->ct.stat);
 	return ret;

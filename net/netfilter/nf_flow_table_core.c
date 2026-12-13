@@ -273,7 +273,7 @@ static void flow_offload_free_rcu(struct rcu_head *rcu_head)
 
 void flow_offload_free(struct flow_offload *flow)
 {
-	nf_flow_clients_release(flow);
+	nf_flow_clients_deactivate(flow);
 	switch (flow->type) {
 	case NF_FLOW_OFFLOAD_ROUTE:
 		flow_offload_route_release(flow);
@@ -342,9 +342,7 @@ int flow_offload_add(struct nf_flowtable *flow_table, struct flow_offload *flow)
 {
 	int err;
 
-	err = nf_flow_clients_bind(flow_table, flow);
-	if (err)
-		return err;
+	nf_flow_clients_bind(flow);
 	flow->timeout = nf_flowtable_time_stamp + flow_offload_get_timeout(flow);
 
 	err = rhashtable_insert_fast(&flow_table->rhashtable,

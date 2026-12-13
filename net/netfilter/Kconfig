@@ -145,6 +145,13 @@ config NF_CONNTRACK_ZONES
 
 	  If unsure, say `N'.
 
+config NF_CONNTRACK_CLIENT_QUOTA
+	bool "Connection quotas for configured client addresses"
+	depends on NF_CONNTRACK && PROC_FS
+	help
+	  Count and cap confirmed connections for a configured group of client
+	  IPv4 and IPv6 addresses, independent of flow offload.
+
 config NF_CONNTRACK_PROCFS
 	bool "Supply CT list in procfs (OBSOLETE)"
 	depends on PROC_FS
