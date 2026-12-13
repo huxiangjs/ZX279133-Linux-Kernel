@@ -1881,8 +1881,9 @@ static int zx279133_l2br_debug_show(struct seq_file *s, void *unused)
 	mutex_lock(&eth->datapath_lock);
 	zx279133_nppt_l2br_fdb_stats(eth, &cache_used, &hw_prog,
 				     slot_learned, slot_hw);
-	seq_printf(s, "ppu_armed=%u vid_key_active=%u active_wan_port=%u active_count=%u pon_active_count=%u fdb_cache=%u fdb_hw=%u\n",
+	seq_printf(s, "ppu_armed=%u d13u_armed=%u vid_key_active=%u active_wan_port=%u active_count=%u pon_active_count=%u fdb_cache=%u fdb_hw=%u\n",
 		   READ_ONCE(eth->ppu_l2br_ext_active) ? 1U : 0U,
+		   READ_ONCE(eth->ppu_l2br_d13u_active) ? 1U : 0U,
 		   READ_ONCE(eth->vid_key_active) ? 1U : 0U,
 		   (unsigned int)READ_ONCE(eth->active_global_wan_port),
 		   (unsigned int)READ_ONCE(eth->l2br_active_count),
@@ -1904,8 +1905,9 @@ static int zx279133_l2br_debug_show(struct seq_file *s, void *unused)
 			dev_get_by_index_rcu(&init_net, sl->mcast_pon_ifindex) : NULL;
 		zx279133_format_l2br_lan_ports_rcu(eth, sl, ports_str,
 						   sizeof(ports_str));
-		seq_printf(s, "slot[%u] mode=%s l3=%u br=%s pon=%s mcast=%s ports=%s vf=%u br_vid=%u uni=%u wire=%u mc_vid=%u lan_vid=%u act=%u pon_tci=%#06x lan_tci=%#06x gem=%u tcont=%u usch=%u untag=%#x tag=%#x fdb_sw=%u fdb_hw=%u\n",
+		seq_printf(s, "slot[%u] mode=%s%s l3=%u br=%s pon=%s mcast=%s ports=%s vf=%u br_vid=%u uni=%u wire=%u mc_vid=%u lan_vid=%u act=%u pon_tci=%#06x lan_tci=%#06x gem=%u tcont=%u usch=%u untag=%#x tag=%#x fdb_sw=%u fdb_hw=%u\n",
 			   k, sl->has_pon ? "pon" : "local",
+			   sl->pon_untagged ? "-untagged" : "",
 			   sl->terminates_l3 ? 1U : 0U,
 			   br_nd ? br_nd->name : "-",
 			   pon_nd ? pon_nd->name : "-",
@@ -7266,9 +7268,58 @@ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
 	return 0;
 }
 
+/*
+ * D-13u (PC 7908..7931): untagged EPON <-> LAN companion for D-13 v2.
+ *
+ * Ingress (entered from PC 6901 "tag_cnt != 2" when an untagged PON slot is
+ * armed): QinQ/other tag counts still go to oem_607; untagged frames do the
+ * same SDT 9 SA lookup as PC 6914..6920 and then reuse the LAN untagged
+ * ut_hit_<k> block (sa_br_mask check, SPR[8], in_tagged=0, L2_off) before
+ * joining proto_chk (PC 6924).
+ *
+ * Egress (entered from the slot's br_<k> block after gem/qid MOVI): send the
+ * frame untouched to the PON TM USCH (PC 363), i.e. eg_pon_rewrite without
+ * the 802.1Q tag store. PON->PON hairpins and tagged LAN sources punt to CPU.
+ */
+#define ZX279133_D13U_IN_PC	(ZX279133_PPU_L2BR_D13U_PC + 0U)
+#define ZX279133_D13U_EG_PC	(ZX279133_PPU_L2BR_D13U_PC + 9U)
+
+static void zx279133_ppu_l2br_build_d13u(u64 d13u[ZX279133_PPU_L2BR_D13U_WORDS],
+					 u16 ut_hit_pc)
+{
+	const u16 b = ZX279133_PPU_L2BR_D13U_PC;
+
+	memset(d13u, 0, sizeof(u64) * ZX279133_PPU_L2BR_D13U_WORDS);
+	/* 7908: tag_cnt != 0 (QinQ) -> oem_607 (same as PC 7033) */
+	d13u[0] = zx279133_ppu_cbr_raw(7022U, 0x12U, 16U, 3U, 0U, true);
+	d13u[1] = 0x0010c0000000001fULL; /* MOVI SPR[3] <- 0 */
+	d13u[2] = 0x0000000000000000ULL; /* NOP (RAW guard SPR[3]) */
+	d13u[3] = 0x0550001800000521ULL; /* copy KEY[0..1] <- SPR[3][15:0] */
+	d13u[4] = 0x07502000080c0525ULL; /* LD KEY[2..7] <- PKT[L2 + 6] (SA) */
+	d13u[5] = 0x0018000120800004ULL; /* ZCAM SDT 9 SA lookup -> 0x24..0x27 */
+	/* SA miss -> punt CPU (learn SA), else fall through (as PC 6919) */
+	d13u[6] = 0x0108000000000000ULL | ((u64)(b + 7U) << 31) |
+		  ((u64)1591U << 15) | 0x4be0ULL;
+	/* roamed SA (sa_port != 0) -> punt CPU (as PC 6920) */
+	d13u[7] = zx279133_ppu_cbr_raw(1591U, 0x24U, 22U, 6U, 0U, true);
+	d13u[8] = zx279133_ppu_jmp_raw(ut_hit_pc, b + 8U);
+	/* 7917: PON->PON hairpin (iswanport) -> punt CPU (as PC 6983) */
+	d13u[9] = 0x0108000000000000ULL | ((u64)(b + 10U) << 31) |
+		  ((u64)1591U << 15) | 0x3220ULL;
+	/* tagged LAN -> untagged PON needs a tag strip: leave it to the CPU */
+	d13u[10] = zx279133_ppu_cbr_raw(1591U, 2U, 4U, 1U, 1U, false);
+	d13u[11] = 0x0105d00000000524ULL; /* SPR[23][12:8] <- 0 (no meter) */
+	d13u[12] = 0x050180a400000527ULL; /* SPR[6][7:0] <- L2_off */
+	d13u[13] = 0x0501a0a400000527ULL; /* SPR[6][23:16] <- L2_off */
+	d13u[14] = 0x0103c00000000525ULL; /* SPR[15][5:0] <- 0 (PON, RAW guard SPR[6]) */
+	d13u[15] = 0x0102840000000520ULL; /* SPR[10][2] <- 0 (no policer) */
+	d13u[16] = zx279133_ppu_jmp_raw(363U, b + 16U); /* -> PC 363 (TM USCH) */
+}
+
 static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
 					 u64 *prog,
-					 u64 d21_prog[ZX279133_PPU_L2BR_D21_WORDS])
+					 u64 d21_prog[ZX279133_PPU_L2BR_D21_WORDS],
+					 u64 d13u_prog[ZX279133_PPU_L2BR_D13U_WORDS])
 {
 	static const u8 br_da_cbr_off[ZX279133_MAX_L2_PON_BRIDGES] = {
 		69U, 76U, 83U, 62U
@@ -7308,6 +7359,20 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
 	} else if (!eth->is_zx279132) {
 		prog[3] = zx279133_ppu_cbr_raw(6901U, 14U, 0U, 6U, 0U, false);
 		prog[4] = zx279133_ppu_cbr_raw(7022U, 14U, 0U, 6U, 6U, true);
+	}
+	memset(d13u_prog, 0, sizeof(u64) * ZX279133_PPU_L2BR_D13U_WORDS);
+	if (pon_ok && !eth->is_zx279132) {
+		for (k = 0; k < ZX279133_MAX_L2_PON_BRIDGES; k++) {
+			const struct zx279133_l2br_slot *s = &eth->l2br_slots[k];
+
+			if (!s->active || !s->has_pon || !s->pon_untagged)
+				continue;
+			/* 6901: tag_cnt != 2 -> D-13u (untagged check) */
+			prog[5] = zx279133_ppu_cbr_raw(ZX279133_D13U_IN_PC, 0x12U,
+						       16U, 3U, 2U, true);
+			zx279133_ppu_l2br_build_d13u(d13u_prog, ut_hit_pcs[k]);
+			break;
+		}
 	}
 	for (p = 1U; p <= 6U; p++) {
 		for (k = 0; k < ZX279133_MAX_L2_PON_BRIDGES; k++) {
@@ -7413,7 +7478,29 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
 
 		if (!s->active || (s->has_pon && !pon_ok))
 			continue;
-		if (s->has_pon) {
+		if (s->has_pon && s->pon_untagged) {
+			/*
+			 * Untagged EPON slot: no wire_vid match at PC 6902..6905
+			 * (ingress enters via D-13u); LAN->PON loads gem/qid and
+			 * leaves through the D-13u untagged PON egress. Without
+			 * D-13u (ZX279132) seal the PON egress with a CPU punt.
+			 */
+			if (d13u_prog[0]) {
+				prog[off + 0U] = zx279133_ppu_movi_u16(
+					16U, 0U, 16U, s->gem_id);
+				prog[off + 1U] = zx279133_ppu_movi_u16(
+					16U, 16U, 9U, s->usch_qid & 0x01ffU);
+				prog[off + 2U] = zx279133_ppu_jmp_raw(
+					ZX279133_D13U_EG_PC,
+					(u16)(ZX279133_PPU_L2BR_D13_PC + off + 2U));
+			} else {
+				prog[off + 0U] = zx279133_ppu_jmp_raw(
+					1591U,
+					(u16)(ZX279133_PPU_L2BR_D13_PC + off));
+				prog[off + 1U] = 0ULL;
+				prog[off + 2U] = 0ULL;
+			}
+		} else if (s->has_pon) {
 			u16 wire_vid = (s->wire_vid ? s->wire_vid : s->vid) &
 				       0x0fffU;
 
@@ -7493,11 +7580,12 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
 {
 	u64 blk[4];
 	u64 d21_prog[ZX279133_PPU_L2BR_D21_WORDS] = {};
+	u64 d13u_prog[ZX279133_PPU_L2BR_D13U_WORDS] = {};
 	u64 *prog = NULL;
 	const size_t total_words = ZX279133_PPU_L2BR_D13_WORDS +
 				   ZX279133_PPU_L2BR_D13_EXT_WORDS;
 	u32 gate;
-	bool arm, arm_d21 = false;
+	bool arm, arm_d21 = false, arm_d13u = false;
 	unsigned int i;
 	int ret = 0;
 
@@ -7506,10 +7594,13 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
 	    !READ_ONCE(eth->vid_key_active)) {
 		WRITE_ONCE(eth->ppu_l2br_ext_active, false);
 		WRITE_ONCE(eth->ppu_l2br_d21_active, false);
+		WRITE_ONCE(eth->ppu_l2br_d13u_active, false);
 		memset(eth->ppu_l2br_d13_prog, 0,
 		       sizeof(eth->ppu_l2br_d13_prog));
 		memset(eth->ppu_l2br_d21_prog, 0,
 		       sizeof(eth->ppu_l2br_d21_prog));
+		memset(eth->ppu_l2br_d13u_prog, 0,
+		       sizeof(eth->ppu_l2br_d13u_prog));
 		return 0;
 	}
 
@@ -7534,13 +7625,18 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
 		prog = kcalloc(total_words, sizeof(*prog), GFP_KERNEL);
 		if (!prog)
 			return -ENOMEM;
-		arm_d21 = zx279133_ppu_l2br_build_prog(eth, prog, d21_prog);
+		arm_d21 = zx279133_ppu_l2br_build_prog(eth, prog, d21_prog,
+						       d13u_prog);
+		arm_d13u = d13u_prog[0] != 0ULL;
 		if (READ_ONCE(eth->ppu_l2br_ext_active) &&
 		    READ_ONCE(eth->ppu_l2br_d21_active) == arm_d21 &&
+		    READ_ONCE(eth->ppu_l2br_d13u_active) == arm_d13u &&
 		    !memcmp(prog, eth->ppu_l2br_d13_prog,
 			    sizeof(eth->ppu_l2br_d13_prog)) &&
 		    (!arm_d21 || !memcmp(d21_prog, eth->ppu_l2br_d21_prog,
-					 sizeof(eth->ppu_l2br_d21_prog)))) {
+					 sizeof(eth->ppu_l2br_d21_prog))) &&
+		    (!arm_d13u || !memcmp(d13u_prog, eth->ppu_l2br_d13u_prog,
+					  sizeof(eth->ppu_l2br_d13u_prog)))) {
 			memzero_explicit(prog, total_words * sizeof(*prog));
 			kfree(prog);
 			return 0;
@@ -7552,10 +7648,13 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
 
 	if (arm && READ_ONCE(eth->ppu_l2br_ext_active) &&
 	    READ_ONCE(eth->ppu_l2br_d21_active) == arm_d21 &&
+	    READ_ONCE(eth->ppu_l2br_d13u_active) == arm_d13u &&
 	    !memcmp(prog, eth->ppu_l2br_d13_prog,
 		    sizeof(eth->ppu_l2br_d13_prog)) &&
 	    (!arm_d21 || !memcmp(d21_prog, eth->ppu_l2br_d21_prog,
-				 sizeof(eth->ppu_l2br_d21_prog))))
+				 sizeof(eth->ppu_l2br_d21_prog))) &&
+	    (!arm_d13u || !memcmp(d13u_prog, eth->ppu_l2br_d13u_prog,
+				  sizeof(eth->ppu_l2br_d13u_prog))))
 		goto out_gate;
 
 	ret = zx279133_ppu_instruction_read(eth, ZX279133_PPU_PC607_BLK_PC,
@@ -7581,12 +7680,24 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
 	}
 	WRITE_ONCE(eth->ppu_l2br_ext_active, false);
 	WRITE_ONCE(eth->ppu_l2br_d21_active, false);
+	WRITE_ONCE(eth->ppu_l2br_d13u_active, false);
 	memset(eth->ppu_l2br_d13_prog, 0, sizeof(eth->ppu_l2br_d13_prog));
 	memset(eth->ppu_l2br_d21_prog, 0, sizeof(eth->ppu_l2br_d21_prog));
+	memset(eth->ppu_l2br_d13u_prog, 0, sizeof(eth->ppu_l2br_d13u_prog));
 
 	if (arm) {
 		const u64 *ext_prog = prog + ZX279133_PPU_L2BR_D13_WORDS;
 
+		if (arm_d13u) {
+			/* Write D-13u before the D-13 base that branches to it. */
+			for (i = 0; i < ZX279133_PPU_L2BR_D13U_WORDS; i += 4) {
+				ret = zx279133_ppu_hash_write(
+					eth, ZX279133_PPU_L2BR_D13U_PC + i,
+					&d13u_prog[i]);
+				if (ret)
+					goto out_gate;
+			}
+		}
 		if (arm_d21) {
 			for (i = 0; i < ZX279133_PPU_L2BR_D21_WORDS; i += 4) {
 				ret = zx279133_ppu_hash_write(
@@ -7619,7 +7730,11 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
 		if (arm_d21)
 			memcpy(eth->ppu_l2br_d21_prog, d21_prog,
 			       sizeof(eth->ppu_l2br_d21_prog));
+		if (arm_d13u)
+			memcpy(eth->ppu_l2br_d13u_prog, d13u_prog,
+			       sizeof(eth->ppu_l2br_d13u_prog));
 		WRITE_ONCE(eth->ppu_l2br_d21_active, arm_d21);
+		WRITE_ONCE(eth->ppu_l2br_d13u_active, arm_d13u);
 		WRITE_ONCE(eth->ppu_l2br_ext_active, true);
 	}
 
@@ -8089,6 +8204,8 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
 	memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
 	WRITE_ONCE(eth->ppu_l2br_ext_active, false);
 	memset(eth->ppu_l2br_d13_prog, 0, sizeof(eth->ppu_l2br_d13_prog));
+	WRITE_ONCE(eth->ppu_l2br_d13u_active, false);
+	memset(eth->ppu_l2br_d13u_prog, 0, sizeof(eth->ppu_l2br_d13u_prog));
 	ret = request_firmware(&fw, "zte/zx279133/mcode_intel.bin", eth->dev);
 	if (ret)
 		return dev_err_probe(eth->dev, ret,
@@ -8368,6 +8485,8 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
 	memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
 	WRITE_ONCE(eth->ppu_l2br_ext_active, false);
 	memset(eth->ppu_l2br_d13_prog, 0, sizeof(eth->ppu_l2br_d13_prog));
+	WRITE_ONCE(eth->ppu_l2br_d13u_active, false);
+	memset(eth->ppu_l2br_d13u_prog, 0, sizeof(eth->ppu_l2br_d13u_prog));
 	WRITE_ONCE(eth->ppu_firmware_crc32, 0);
 	WRITE_ONCE(eth->vid_key_active, false);
 	WRITE_ONCE(eth->ipv6_vid_key_active, false);

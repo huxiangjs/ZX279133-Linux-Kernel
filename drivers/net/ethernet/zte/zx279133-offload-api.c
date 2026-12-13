@@ -1824,8 +1824,11 @@ static void zx279133_l2br_discover_unfiltered(
 				break;
 			}
 			if (info_hook(0, 0, false, &pinfo) ||
-			    pinfo.mcast_only || pinfo.wire_vid < 1 ||
-			    pinfo.wire_vid >= VLAN_VID_MASK) {
+			    pinfo.mcast_only ||
+			    (pinfo.pon_untagged ?
+			     (eth->is_zx279132 || pinfo.wire_vid != 0) :
+			     (pinfo.wire_vid < 1 ||
+			      pinfo.wire_vid >= VLAN_VID_MASK))) {
 				rej = ZX279133_L2BR_REJ_PON_OMCI_UNMAPPED;
 				break;
 			}
@@ -1971,6 +1974,9 @@ static void zx279133_l2br_discover_unfiltered(
 	cand.wire_vid = uc_info.wire_vid;
 	cand.pon_pcp = uc_info.pon_pcp & 7U;
 	cand.pon_tci = ((u16)cand.pon_pcp << 13) | (cand.wire_vid & 0x0fffU);
+	cand.pon_untagged = uc_info.pon_untagged;
+	if (cand.pon_untagged)
+		cand.pon_tci = 0;
 	cand.gem_id = uc_info.gem_id;
 	cand.usch_qid = uc_info.usch_qid;
 	cand.tcont_idx = uc_info.tcont_idx;
@@ -2088,8 +2094,11 @@ static void zx279133_l2br_discover_vlan_filtered(
 					}
 					if (info_hook(0, 0, false, &pinfo) ||
 					    pinfo.mcast_only ||
-					    pinfo.wire_vid < 1 ||
-					    pinfo.wire_vid >= VLAN_VID_MASK) {
+					    (pinfo.pon_untagged ?
+					     (eth->is_zx279132 ||
+					      pinfo.wire_vid != 0) :
+					     (pinfo.wire_vid < 1 ||
+					      pinfo.wire_vid >= VLAN_VID_MASK))) {
 						rej = ZX279133_L2BR_REJ_PON_OMCI_UNMAPPED;
 						break;
 					}
@@ -2298,6 +2307,9 @@ static void zx279133_l2br_discover_vlan_filtered(
 		cand.pon_pcp = uc_info.pon_pcp & 7U;
 		cand.pon_tci = ((u16)cand.pon_pcp << 13) |
 			       (cand.wire_vid & 0x0fffU);
+		cand.pon_untagged = uc_info.pon_untagged;
+		if (cand.pon_untagged)
+			cand.pon_tci = 0;
 		cand.gem_id = uc_info.gem_id;
 		cand.usch_qid = uc_info.usch_qid;
 		cand.tcont_idx = uc_info.tcont_idx;

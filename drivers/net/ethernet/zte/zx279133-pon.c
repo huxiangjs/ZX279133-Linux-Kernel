@@ -309,6 +309,37 @@ module_param(pon_tx_pcp_queue, bool, 0644);
 MODULE_PARM_DESC(pon_tx_pcp_queue,
 		 "Map 802.1p PCP into USCH TX queue [18:16] on slowpath (default false: flat Q0 pre-32M)");
 
+static bool l2br_epon_untagged;
+
+static int zx279133_pon_l2br_epon_untagged_set(const char *val,
+					       const struct kernel_param *kp)
+{
+	bool old_v = READ_ONCE(l2br_epon_untagged);
+	struct zx279133_pon *pon;
+	int ret;
+
+	ret = param_set_bool(val, kp);
+	if (ret || old_v == READ_ONCE(l2br_epon_untagged))
+		return ret;
+
+	down_read(&g_zte_pon_rwsem);
+	pon = g_zx279133_pon;
+	if (pon && pon->eth)
+		zx279133_wan_port_schedule_sync(pon->eth);
+	up_read(&g_zte_pon_rwsem);
+
+	return 0;
+}
+
+static const struct kernel_param_ops zx279133_pon_l2br_epon_untagged_ops = {
+	.set = zx279133_pon_l2br_epon_untagged_set,
+	.get = param_get_bool,
+};
+module_param_cb(l2br_epon_untagged, &zx279133_pon_l2br_epon_untagged_ops,
+		&l2br_epon_untagged, 0644);
+MODULE_PARM_DESC(l2br_epon_untagged,
+		 "Offload an untagged EPON bare-pon L2 bridge in hardware (D-13u, experimental, default false; auto-resyncs bridge on change)");
+
 static int initial_mode = -1;
 module_param(initial_mode, int, 0444);
 MODULE_PARM_DESC(initial_mode,
@@ -4950,6 +4981,24 @@ static int zx279133_pon_resolve_l2br_info(u16 subif_vid, u8 subif_pcp,
 		if (!zx279133_pon_epon_tx_ready(pon))
 			return -EAGAIN;
 		llid = (u8)READ_ONCE(pon->pon_onu_id);
+		if (!subif_vid && best_score <= 0 && !push_conflict &&
+		    READ_ONCE(l2br_epon_untagged)) {
+			/*
+			 * No PUSH_ANI rule for untagged UNI traffic: the CPU
+			 * slowpath sends/receives bare `pon` frames untagged on
+			 * the LLID, so offload the bridge with an untagged wire
+			 * (D-13u) that mirrors that exact behaviour.
+			 */
+			out->uni_vid = 0;
+			out->wire_vid = 0;
+			out->gem_id = llid;
+			out->tcont_idx = (u8)((llid << 1) & 0x3fU);
+			out->pon_pcp = 0;
+			out->usch_qid = (u16)llid << 4;
+			out->vlan_act = ZTE_PON_VLAN_PASS;
+			out->pon_untagged = true;
+			return 0;
+		}
 		if (!subif_vid) {
 			if (best_score <= 0 || push_conflict ||
 			    best_wire_vid < 1 || best_wire_vid >= VLAN_VID_MASK)

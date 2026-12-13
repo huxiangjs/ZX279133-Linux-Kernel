@@ -43,6 +43,12 @@
 #define ZX279133_PPU_L2BR_D13_EXT_WORDS		144U
 #define ZX279133_PPU_L2BR_D21_PC		7860U
 #define ZX279133_PPU_L2BR_D21_WORDS		16U
+/*
+ * D-13u @ PC 7908..7931 (< 8192 general pool after USB D-22 @ 7876..7907):
+ * untagged EPON <-> LAN optical L2 bridge companion of D-13 v2.
+ */
+#define ZX279133_PPU_L2BR_D13U_PC		7908U
+#define ZX279133_PPU_L2BR_D13U_WORDS		24U
 #define ZX279133_MAX_L2_PON_BRIDGES		4U
 #define ZX279133_PPU_TUN_D04_PC		11800U
 #define ZX279133_PPU_TUN_D04_WORDS	56U
@@ -109,6 +115,7 @@ struct zte_pon_l2br_port_info {
 	u8 pon_pcp;
 	u8 vlan_act;
 	bool mcast_only;
+	bool pon_untagged;
 };
 
 extern int (*zx279133_pon_flow_gem_hook)(u16 vlan_id, u8 pcp, u16 *gem_id,
@@ -936,6 +943,7 @@ struct zx279133_l2br_slot {
 	u8 wifi_port_count;
 	bool vlan_filtered;
 	bool has_pon;
+	bool pon_untagged;
 	bool has_wifi;
 	bool terminates_l3;
 	bool active;
@@ -990,10 +998,12 @@ struct zx279133_eth {
 	u8 l2br_diag_count;
 	bool ppu_l2br_ext_active;
 	bool ppu_l2br_d21_active;
+	bool ppu_l2br_d13u_active;
 	seqcount_t l2br_seq;
 	u64 ppu_l2br_d13_prog[ZX279133_PPU_L2BR_D13_WORDS +
 			      ZX279133_PPU_L2BR_D13_EXT_WORDS];
 	u64 ppu_l2br_d21_prog[ZX279133_PPU_L2BR_D21_WORDS];
+	u64 ppu_l2br_d13u_prog[ZX279133_PPU_L2BR_D13U_WORDS];
 	struct zx279133_l2br_slot l2br_slots[ZX279133_MAX_L2_PON_BRIDGES];
 	struct zx279133_l2br_diag l2br_diags[ZX279133_MAX_L2BR_DIAGS];
 	struct zx279133_l2br_obs_ent l2br_obs_cache[ZX279133_L2BR_OBS_CACHE_SZ];
