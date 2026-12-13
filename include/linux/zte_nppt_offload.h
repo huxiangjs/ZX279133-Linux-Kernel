@@ -134,7 +134,7 @@ enum zx279133_flow_port zte_nppt_dev_vlan_port(struct zte_nppt *np,
 enum zx279133_flow_port zte_nppt_dev_vlan_port_pon(struct zte_nppt *np,
 						   struct net_device *dev,
 						   u16 vid, u8 pcp, u16 *port,
-						   u8 *pon_tcont);
+						   u8 *pon_tcont, int *pon_rc);
 int zte_nppt_flow_ready(struct zte_nppt *np);
 
 /* VID0 LAN Host format only; no VLAN-aware FDB or automatic learning ABI. */
@@ -172,4 +172,11 @@ struct zte_nppt_host *zte_nppt_host_lookup_get(struct zte_nppt *np, const u8 *ma
 int zte_nppt_host_limit(struct zte_nppt *np, struct zte_nppt_host *host,
 			 u8 slot, bool upload, bool download);
 void zte_nppt_host_watch(struct zte_nppt *np, u8 slot, const u8 *mac);
+
+bool zte_nppt_sqm_enabled(struct zte_nppt *np);
+u32 zte_nppt_seddr_mb(struct zte_nppt *np);
+void zte_nppt_seddr_port_hint_set(struct zte_nppt *np, u16 dport, u8 hint);
+void zte_nppt_seddr_flow_qos_sync(struct zte_nppt *np, u16 slot,
+				  u8 queue, u16 plcr_id, bool valid);
+u64 zte_nppt_seddr_port_hits(struct zte_nppt *np);
 #endif

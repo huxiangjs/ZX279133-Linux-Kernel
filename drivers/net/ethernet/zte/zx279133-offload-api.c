@@ -316,6 +316,8 @@ int zx279133_flow_offload_reset(struct zx279133_eth *eth)
 	if (!ret)
 		ret = !eth->hardware_prepared && zx279133_meter_active(np->meters) ?
 			-EBUSY : zx279133_meter_drain(np->meters, eth);
+	if (!ret)
+		zx279133_seddr_flow_qos_reset(eth);
 	zx279133_hosts_reset_result(np->hosts, ret);
 	np->generation++;
 	up_read(&np->driver_lock);
@@ -466,7 +468,7 @@ static int zx279133_multi_dev_hw_port(struct zx279133_eth *eth,
 	}
 	pon = READ_ONCE(eth->pon_ndev);
 	if (pon && cur == pon) {
-		*hw_port = zx279133_tx_port;
+		*hw_port = (eth->primary_hw_port == 6) ? 0U : zx279133_tx_port;
 		if (base_dev)
 			*base_dev = cur;
 		return 0;
@@ -477,7 +479,8 @@ static int zx279133_multi_dev_hw_port(struct zx279133_eth *eth,
 bool zx279133_nppt_host_port_valid(struct zte_nppt *np, u16 port)
 {
 	if (np && np->eth && np->eth->multi_port_mode)
-		return port >= 1 && port <= 5;
+		return (port >= 1 && port <= 5) ||
+		       (port == 6 && np->eth->primary_hw_port == 6);
 	return port >= 59 && port <= 62;
 }
 
@@ -510,26 +513,33 @@ bool zx279133_nppt_dev_owned(struct zte_nppt *np, struct net_device *dev)
  */
 static enum zx279133_flow_port
 zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
-			    u16 vlan_id, u8 pcp, u16 *gemport, u8 *pon_tcont)
+			    u16 vlan_id, u8 pcp, u16 *gemport, u8 *pon_tcont,
+			    int *pon_rc)
 {
 	unsigned long wan_vports;
 	u16 vid = 0;
 
 	if (pon_tcont)
 		*pon_tcont = 0;
+	if (pon_rc)
+		*pon_rc = 0;
 	if (!eth || !dev || !gemport)
 		return ZX279133_FLOW_PORT_NONE;
 	wan_vports = READ_ONCE(eth->lan_wan_vports);
 	if (eth->multi_port_mode) {
 		struct net_device *base_dev = NULL;
 		unsigned long wan_mask = READ_ONCE(eth->multi_wan_ports);
+		u8 pon_port = zx279133_pon_hw_port(eth);
+		u8 active_wan = READ_ONCE(eth->hardware_prepared) ?
+				READ_ONCE(eth->active_global_wan_port) :
+				zx279133_multi_active_wan_port(eth);
 		enum zx279133_flow_port role;
 		u8 hw_port = 0;
 
 		if (zx279133_multi_dev_hw_port(eth, dev, &hw_port, &base_dev))
 			return ZX279133_FLOW_PORT_NONE;
 		*gemport = hw_port;
-		if (eth->has_pon_port) {
+		if (eth->has_pon_port && base_dev == READ_ONCE(eth->pon_ndev)) {
 			int (*gem_hook)(u16 vlan_id, u8 pcp, u16 *gem_id,
 					u8 *tcont_idx);
 			u16 lookup_vid;
@@ -537,30 +547,35 @@ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
 			u8 tcont_idx = 0;
 			int hook_ret;
 
-			if (hw_port != zx279133_tx_port)
-				return ZX279133_FLOW_PORT_LAN;
-			if (netif_is_bridge_port(dev) ||
-			    netif_is_bridge_port(base_dev)) {
+			if (!(wan_mask & BIT(pon_port)) ||
+			    active_wan != pon_port) {
 				*gemport = 0;
 				return ZX279133_FLOW_PORT_NONE;
 			}
 			lookup_vid = vlan_id ? vlan_id :
 				(is_vlan_dev(dev) ? vlan_dev_vlan_id(dev) : 0);
-			if (lookup_vid < 1 || lookup_vid >= VLAN_VID_MASK) {
+			if (lookup_vid >= VLAN_VID_MASK) {
 				*gemport = 0;
 				return ZX279133_FLOW_PORT_NONE;
 			}
-			if (vlan_id && !is_vlan_dev(dev)) {
-				struct net_device *vdev;
-				bool bridged;
+			if (netif_is_bridge_port(base_dev)) {
+				struct net_device *br;
+				struct bridge_vlan_info vinfo;
+				u16 br_proto = 0;
+				bool vlan_ok = false;
 
 				rcu_read_lock();
-				vdev = __vlan_find_dev_deep_rcu(base_dev,
-								htons(ETH_P_8021Q),
-								vlan_id);
-				bridged = vdev && netif_is_bridge_port(vdev);
+				br = netdev_master_upper_dev_get_rcu(base_dev);
+				if (lookup_vid >= 1 && br &&
+				    br_vlan_enabled(br) &&
+				    !br_vlan_get_proto(br, &br_proto) &&
+				    br_proto == ETH_P_8021Q &&
+				    !br_vlan_get_info_rcu(base_dev, lookup_vid,
+							  &vinfo) &&
+				    !(vinfo.flags & BRIDGE_VLAN_INFO_UNTAGGED))
+					vlan_ok = true;
 				rcu_read_unlock();
-				if (bridged) {
+				if (!vlan_ok) {
 					*gemport = 0;
 					return ZX279133_FLOW_PORT_NONE;
 				}
@@ -570,8 +585,11 @@ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
 				   gem_hook(lookup_vid, pcp & 7U, &pon_gem,
 					    &tcont_idx) :
 				   -EAGAIN;
-			if (!gem_hook || hook_ret || !pon_gem) {
+			if (!gem_hook || hook_ret) {
 				*gemport = 0;
+				if (pon_rc && hook_ret != -EOPNOTSUPP)
+					*pon_rc = !gem_hook ? -EAGAIN :
+						  (hook_ret ?: -EAGAIN);
 				return ZX279133_FLOW_PORT_NONE;
 			}
 			*gemport = pon_gem;
@@ -579,11 +597,14 @@ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
 				*pon_tcont = tcont_idx;
 			return ZX279133_FLOW_PORT_WAN;
 		}
-		if (netif_is_bridge_port(dev)) {
-			role = ZX279133_FLOW_PORT_LAN;
-			goto out_multi_role;
+		if (zx279133_is_pon_hw_port(eth, hw_port)) {
+			*gemport = 0;
+			return ZX279133_FLOW_PORT_NONE;
 		}
-		if (vlan_id && !is_vlan_dev(dev)) {
+		if (netif_is_bridge_port(dev) ||
+		    netif_is_bridge_port(base_dev)) {
+			role = ZX279133_FLOW_PORT_LAN;
+		} else if (vlan_id && !is_vlan_dev(dev)) {
 			struct net_device *vdev;
 			bool bridged = false;
 
@@ -591,69 +612,27 @@ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
 			vdev = __vlan_find_dev_deep_rcu(base_dev,
 							htons(ETH_P_8021Q),
 							vlan_id);
-			if (vdev) {
+			if (vdev)
 				bridged = netif_is_bridge_port(vdev);
-				rcu_read_unlock();
-				if (bridged) {
-					role = ZX279133_FLOW_PORT_LAN;
-					goto out_multi_role;
-				}
-				role = (wan_mask & BIT(hw_port)) ?
-					ZX279133_FLOW_PORT_WAN :
-					ZX279133_FLOW_PORT_LAN;
-				goto out_multi_role;
-			}
 			rcu_read_unlock();
+			if (bridged)
+				role = ZX279133_FLOW_PORT_LAN;
+			else
+				role = (wan_mask & BIT(hw_port)) ?
+				       ZX279133_FLOW_PORT_WAN :
+				       ZX279133_FLOW_PORT_LAN;
+		} else {
+			role = (wan_mask & BIT(hw_port)) ?
+			       ZX279133_FLOW_PORT_WAN :
+			       ZX279133_FLOW_PORT_LAN;
 		}
-		if (netif_is_bridge_port(base_dev)) {
-			role = ZX279133_FLOW_PORT_LAN;
-			goto out_multi_role;
+		if (role == ZX279133_FLOW_PORT_LAN && hw_port == active_wan) {
+			*gemport = 0;
+			return ZX279133_FLOW_PORT_NONE;
 		}
-		role = (wan_mask & BIT(hw_port)) ?
-			ZX279133_FLOW_PORT_WAN :
-			ZX279133_FLOW_PORT_LAN;
-out_multi_role:
-		{
-			u8 active_wan = READ_ONCE(eth->hardware_prepared) ?
-					READ_ONCE(eth->active_global_wan_port) :
-					zx279133_multi_active_wan_port(eth);
-
-			if (role == ZX279133_FLOW_PORT_WAN) {
-				if (active_wan == ZX279133_WAN_PORT_NONE ||
-				    hw_port != active_wan)
-					return ZX279133_FLOW_PORT_NONE;
-			} else if (hw_port == active_wan ||
-				   hw_port == zx279133_tx_port) {
-				return ZX279133_FLOW_PORT_NONE;
-			}
-		}
-		if (role == ZX279133_FLOW_PORT_WAN &&
-		    hw_port == zx279133_tx_port) {
-			int (*gem_hook)(u16 vlan_id, u8 pcp, u16 *gem_id,
-					u8 *tcont_idx);
-			u16 lookup_vid = vlan_id ? vlan_id :
-				(is_vlan_dev(dev) ? vlan_dev_vlan_id(dev) : 0);
-			u16 pon_gem = 0;
-			u8 tcont_idx = 0;
-
-			gem_hook = READ_ONCE(zx279133_pon_flow_gem_hook);
-			if (gem_hook) {
-				int hook_ret = gem_hook(lookup_vid, pcp & 7U,
-							&pon_gem, &tcont_idx);
-
-				if (hook_ret == -EOPNOTSUPP)
-					return ZX279133_FLOW_PORT_NONE;
-				if (!hook_ret && pon_gem) {
-					*gemport = pon_gem;
-					if (pon_tcont)
-						*pon_tcont = tcont_idx;
-				} else {
-					*gemport = 0;
-				}
-			} else {
-				*gemport = 0;
-			}
-		}
+		/* All direct Ethernet WAN ports egress via SSCH (8 queues) */
+		if (role == ZX279133_FLOW_PORT_WAN && pon_tcont)
+			*pon_tcont = ZX279133_PON_TCONT_SSCH_WAN;
 		return role;
 	}
 	if (dev == eth->ndev) {
@@ -677,7 +656,7 @@ static enum zx279133_flow_port
 zx279133_flow_dev_port(struct zx279133_eth *eth, struct net_device *dev,
 		       u16 *gemport)
 {
-	return zx279133_flow_dev_vlan_port(eth, dev, 0, 0, gemport, NULL);
+	return zx279133_flow_dev_vlan_port(eth, dev, 0, 0, gemport, NULL, NULL);
 }
 
 enum zx279133_flow_port zte_nppt_dev_port(struct zte_nppt *np,
@@ -691,17 +670,17 @@ enum zx279133_flow_port zte_nppt_dev_vlan_port(struct zte_nppt *np,
 					       u16 vid, u16 *port)
 {
 	return zx279133_flow_dev_vlan_port(np ? np->eth : NULL, dev, vid, 0,
-					   port, NULL);
+					   port, NULL, NULL);
 }
 EXPORT_SYMBOL_GPL(zte_nppt_dev_vlan_port);
 
 enum zx279133_flow_port zte_nppt_dev_vlan_port_pon(struct zte_nppt *np,
 						   struct net_device *dev,
 						   u16 vid, u8 pcp, u16 *port,
-						   u8 *pon_tcont)
+						   u8 *pon_tcont, int *pon_rc)
 {
 	return zx279133_flow_dev_vlan_port(np ? np->eth : NULL, dev, vid, pcp,
-					   port, pon_tcont);
+					   port, pon_tcont, pon_rc);
 }
 EXPORT_SYMBOL_GPL(zte_nppt_dev_vlan_port_pon);
 EXPORT_SYMBOL_GPL(zte_nppt_dev_port);
@@ -942,7 +921,7 @@ int zte_nppt_native_qos_gates_set(struct zte_nppt *np, bool qosen,
 
 	if (ret)
 		return ret;
-	if (np->eth->multi_port_mode)
+	if (np->eth->multi_port_mode && !zx279133_qos_enabled())
 		return -EOPNOTSUPP;
 	ret = zx279133_native_sdt128_io(np->eth, 1, 0, entry, false);
 	if (ret)
@@ -1008,7 +987,7 @@ int zte_nppt_native_plcr_profile_set(struct zte_nppt *np,
 
 	if (ret)
 		return ret;
-	if (np->eth->multi_port_mode)
+	if (np->eth->multi_port_mode && !zx279133_qos_enabled())
 		return -EOPNOTSUPP;
 	if (zx279133_meter_profile_busy(np->meters, id))
 		return -EBUSY;
@@ -1034,7 +1013,7 @@ int zte_nppt_native_plcr_binding_set(struct zte_nppt *np,
 
 	if (ret)
 		return ret;
-	if (np->eth->multi_port_mode)
+	if (np->eth->multi_port_mode && !zx279133_qos_enabled())
 		return -EOPNOTSUPP;
 	if (zx279133_meter_binding_busy(np->meters, id) ||
 	    (binding && zx279133_meter_profile_busy(np->meters, binding->profile)))
@@ -1107,7 +1086,7 @@ int zte_nppt_native_ssch_global_set(struct zte_nppt *np,
 
 	if (ret)
 		return ret;
-	if (np->eth->multi_port_mode)
+	if (np->eth->multi_port_mode && !zx279133_qos_enabled())
 		return -EOPNOTSUPP;
 	if (zx279133_qos_conflicts(np->eth, -1))
 		return -EBUSY;
@@ -1133,7 +1112,9 @@ int zte_nppt_native_ssch_mode_set(struct zte_nppt *np,
 
 	if (ret)
 		return ret;
-	if (np->eth->multi_port_mode)
+	if (port == 8)
+		return -EPERM;
+	if (np->eth->multi_port_mode && !zx279133_qos_enabled())
 		return -EOPNOTSUPP;
 	if (zx279133_qos_conflicts(np->eth, port))
 		return -EBUSY;
@@ -1159,7 +1140,9 @@ int zte_nppt_native_ssch_weight_set(struct zte_nppt *np,
 
 	if (ret)
 		return ret;
-	if (np->eth->multi_port_mode)
+	if (port == 8)
+		return -EPERM;
+	if (np->eth->multi_port_mode && !zx279133_qos_enabled())
 		return -EOPNOTSUPP;
 	if (zx279133_qos_conflicts(np->eth, port))
 		return -EBUSY;
@@ -1185,7 +1168,9 @@ int zte_nppt_native_ssch_queue_set(struct zte_nppt *np,
 
 	if (ret)
 		return ret;
-	if (np->eth->multi_port_mode)
+	if (port == 8)
+		return -EPERM;
+	if (np->eth->multi_port_mode && !zx279133_qos_enabled())
 		return -EOPNOTSUPP;
 	if (zx279133_qos_conflicts(np->eth, port))
 		return -EBUSY;
@@ -1211,7 +1196,9 @@ int zte_nppt_native_ssch_port_set(struct zte_nppt *np,
 
 	if (ret)
 		return ret;
-	if (np->eth->multi_port_mode)
+	if (port == 8)
+		return -EPERM;
+	if (np->eth->multi_port_mode && !zx279133_qos_enabled())
 		return -EOPNOTSUPP;
 	if (zx279133_qos_conflicts(np->eth, port))
 		return -EBUSY;
@@ -3260,9 +3247,10 @@ static ssize_t wan_ports_show(struct device *dev,
 		struct net_device *pon = READ_ONCE(eth->pon_ndev);
 		unsigned int i;
 
-		if (eth->has_pon_port)
-			return sysfs_emit(buf, "%s\n", pon ? pon->name : "pon");
-
+		if (eth->has_pon_port &&
+		    (wan_mask & BIT(zx279133_pon_hw_port(eth))))
+			n += sysfs_emit_at(buf, n, "%s ",
+					   pon ? pon->name : "pon");
 		if (eth->ndev && (wan_mask & BIT(eth->primary_hw_port)))
 			n += sysfs_emit_at(buf, n, "%s ", eth->ndev->name);
 		for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
@@ -3270,8 +3258,6 @@ static ssize_t wan_ports_show(struct device *dev,
 			if (ndev && (wan_mask & BIT(eth->phys_ports[i].hw_port)))
 				n += sysfs_emit_at(buf, n, "%s ", ndev->name);
 		}
-		if (pon && (wan_mask & BIT(zx279133_tx_port)))
-			n += sysfs_emit_at(buf, n, "%s ", pon->name);
 		n += sysfs_emit_at(buf, n, "\n");
 		return n;
 	}
@@ -3302,6 +3288,16 @@ static ssize_t wan_ports_store(struct device *dev,
 		return -ENODEV;
 	if (sscanf(buf, "%15s %u", name, &wan) != 2 || wan > 1)
 		return -EINVAL;
+	if (eth->multi_port_mode && eth->has_pon_port) {
+		struct net_device *pon = READ_ONCE(eth->pon_ndev);
+		const char *pon_name = pon ? pon->name : "pon";
+
+		if (!strcmp(name, pon_name)) {
+			ret = zx279133_multi_port_wan_set(
+				eth, zx279133_pon_hw_port(eth), !!wan);
+			return ret ? ret : count;
+		}
+	}
 	ndev = dev_get_by_name(&init_net, name);
 	if (!ndev)
 		return -ENODEV;
@@ -3310,17 +3306,14 @@ static ssize_t wan_ports_store(struct device *dev,
 		u8 hw_port = 0;
 
 		ret = zx279133_multi_dev_hw_port(eth, ndev, &hw_port, &base_dev);
-		if (!ret && eth->has_pon_port &&
-		    ((hw_port >= 1 && hw_port <= 5) || !wan)) {
-			dev_put(ndev);
-			return -EOPNOTSUPP;
-		}
-		if (!ret && wan && netif_is_bridge_port(ndev))
+		if (!ret && wan && base_dev != READ_ONCE(eth->pon_ndev) &&
+		    (netif_is_bridge_port(ndev) ||
+		     (base_dev && netif_is_bridge_port(base_dev))))
 			ret = -EBUSY;
 		dev_put(ndev);
 		if (ret)
 			return ret == -EBUSY ? ret : -EINVAL;
-		ret = zx279133_multi_port_wan_set(eth, hw_port, wan);
+		ret = zx279133_multi_port_wan_set(eth, hw_port, !!wan);
 		return ret ? ret : count;
 	}
 	ret = zx279133_flow_lan_vid(eth, ndev, &vid);
@@ -3330,7 +3323,7 @@ static ssize_t wan_ports_store(struct device *dev,
 	dev_put(ndev);
 	if (ret)
 		return ret == -EBUSY ? ret : -EINVAL;
-	ret = zx279133_lan_vport_wan_set(eth, vid, wan);
+	ret = zx279133_lan_vport_wan_set(eth, vid, !!wan);
 
 	return ret ? ret : count;
 }
@@ -3450,7 +3443,7 @@ int zte_nppt_meter_get(struct zte_nppt *np,
 
 	if (ret)
 		return ret;
-	if (np->eth->multi_port_mode)
+	if (np->eth->multi_port_mode && !zx279133_qos_enabled())
 		return -EOPNOTSUPP;
 	if (!meter)
 		return -EINVAL;
@@ -3532,15 +3525,17 @@ int zte_nppt_ppu_vid_probe(struct zte_nppt *np, u8 *me,
 EXPORT_SYMBOL_GPL(zte_nppt_ppu_vid_probe);
 
 
-/* OEM MAC policers use independent source/destination binding ranges. */
+/*
+ * OEM MAC policers use independent source/destination binding ranges
+ * (0x414/0x814) and on multi_port_mode are serviced by D-14 (PC 7024..7031)
+ * gated solely on SDT 1 BIT(26) (mac_global), independent of global SQM.
+ */
 int zte_nppt_meter_mac_get(struct zte_nppt *np,
 			   const struct zte_nppt_plcr_profile *profile,
 			   u8 slot, bool download, struct zte_nppt_meter **out)
 {
 	if (!np || !np->eth)
 		return -ENODEV;
-	if (np->eth->multi_port_mode)
-		return -EOPNOTSUPP;
 	return zx279133_meter_mac_get(&np->meters, np->eth, profile,
 				      slot, download, out);
 }
@@ -3564,8 +3559,6 @@ int zte_nppt_mac_global_set(struct zte_nppt *np, bool enabled)
 
 	if (!np || !np->eth)
 		return -ENODEV;
-	if (np->eth->multi_port_mode)
-		return -EOPNOTSUPP;
 	ret = zx279133_native_sdt128_io(np->eth, 1, 0, w, false);
 
 	if (ret)
@@ -3653,3 +3646,42 @@ void zte_nppt_host_watch(struct zte_nppt *np, u8 slot, const u8 *mac)
 	zx279133_host_watch(np->hosts, slot, mac);
 }
 EXPORT_SYMBOL_GPL(zte_nppt_host_watch);
+
+u32 zte_nppt_meter_flow_capacity(struct zte_nppt *np)
+{
+	return np && np->eth ? zx279133_meter_flow_capacity(np->eth) : 32U;
+}
+EXPORT_SYMBOL_GPL(zte_nppt_meter_flow_capacity);
+
+bool zte_nppt_sqm_enabled(struct zte_nppt *np)
+{
+	return zx279133_qos_enabled();
+}
+EXPORT_SYMBOL_GPL(zte_nppt_sqm_enabled);
+
+u32 zte_nppt_seddr_mb(struct zte_nppt *np)
+{
+	return np && np->eth ? (u32)(np->eth->se_ddr_size >> 20) : 0U;
+}
+EXPORT_SYMBOL_GPL(zte_nppt_seddr_mb);
+
+void zte_nppt_seddr_port_hint_set(struct zte_nppt *np, u16 dport, u8 hint)
+{
+	if (np && np->eth)
+		zx279133_seddr_port_hint_set(np->eth, dport, hint);
+}
+EXPORT_SYMBOL_GPL(zte_nppt_seddr_port_hint_set);
+
+void zte_nppt_seddr_flow_qos_sync(struct zte_nppt *np, u16 slot,
+				  u8 queue, u16 plcr_id, bool valid)
+{
+	if (np && np->eth)
+		zx279133_seddr_flow_qos_sync(np->eth, slot, queue, plcr_id, valid);
+}
+EXPORT_SYMBOL_GPL(zte_nppt_seddr_flow_qos_sync);
+
+u64 zte_nppt_seddr_port_hits(struct zte_nppt *np)
+{
+	return np && np->eth ? atomic64_read(&np->eth->rx_sqm_port_hints) : 0ULL;
+}
+EXPORT_SYMBOL_GPL(zte_nppt_seddr_port_hits);

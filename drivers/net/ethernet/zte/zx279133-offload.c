@@ -161,7 +161,8 @@ struct zx279133_flow_data {
 	struct zte_nppt_plcr_profile police;
 	u32 police_index;
 	bool police_set;
-	u8 meter_bucket;
+	u16 meter_bucket;
+	u16 meter_flow_id;
 	u16 vlan_tci;
 	u8 traffic_class;
 	u8 egress_queue;
@@ -728,7 +729,8 @@ static void zx279133_fast_response_build(u8 *fast,
 	 */
 	zx279133_vlan_response(fast, &data->vlan);
 	if (data->police_set)
-		zx279133_meter_response(fast, data->meter_bucket);
+		zx279133_meter_response_ext(fast, data->meter_bucket,
+					    data->meter_flow_id);
 
 	/* The OEM response has an eight-bit replacement, not a DSCP mask. */
 	if (data->traffic_class_set) {
@@ -1328,10 +1330,13 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 			data->vlan_tci = data->vlan.tci;
 			break;
 		case FLOW_ACTION_POLICE:
-			if ((spec->multi_port && !READ_ONCE(multi_port_queues)) ||
-			    !READ_ONCE(experimental_police)) {
+			if (!zte_nppt_sqm_enabled(offload->np) &&
+			    ((spec->multi_port && !READ_ONCE(multi_port_queues)) ||
+			     !READ_ONCE(experimental_police) ||
+			     (act->hw_index & 0xffff0000U) == 0x53510000U ||
+			     (act->hw_index & 0xffff0000U) == 0x53520000U)) {
 				NL_SET_ERR_MSG_MOD(f->common.extack,
-						   "NPPT police is disabled on flat-Q0 PON boards or without experimental_police");
+						   "NPPT SQM/police is disabled while SQM is off");
 				return -EOPNOTSUPP;
 			}
 			if (data->police_set || act->police.rate_pkt_ps ||
@@ -1344,10 +1349,17 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 				NL_SET_ERR_MSG_MOD(f->common.extack, "NPPT experimental police supports byte rate drop/pipe only");
 				return -EOPNOTSUPP;
 			}
-			ret = zx279133_police_tokens(act->police.rate_bytes_ps,
-						     act->police.burst, police_unit_bps,
-						     police_burst_unit,
-						     &data->police);
+			if ((act->hw_index & 0xffff0000U) == 0x53510000U ||
+			    (act->hw_index & 0xffff0000U) == 0x53520000U)
+				ret = zx279133_mac_police_tokens(
+					act->police.rate_bytes_ps, 0,
+					police_unit_bps, police_burst_unit,
+					&data->police);
+			else
+				ret = zx279133_police_tokens(
+					act->police.rate_bytes_ps,
+					act->police.burst, police_unit_bps,
+					police_burst_unit, &data->police);
 			if (ret) {
 				NL_SET_ERR_MSG_MOD(f->common.extack, "NPPT police rate/burst cannot be represented");
 				return ret;
@@ -1362,7 +1374,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 				return -EOPNOTSUPP;
 			}
 			data->egress_queue =
-				(spec->multi_port && !READ_ONCE(multi_port_queues)) ?
+				!zte_nppt_sqm_enabled(offload->np) ?
 				0 : act->priority;
 			data->egress_queue_set = true;
 			break;
@@ -1375,7 +1387,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 	/* TCP/UDP flowtable callbacks arrive as independent direction rules. */
 	if (!data->egress_queue_set) {
 		data->egress_queue =
-			(spec->multi_port && !READ_ONCE(multi_port_queues)) ?
+			!zte_nppt_sqm_enabled(offload->np) ?
 			0 : zx279133_sqm_queue(data, *ipv6, *ip_proto);
 		data->egress_queue_set = true;
 	}
@@ -1399,25 +1411,37 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 	 * Besides LAN <-> WAN, a flow may be routed between two LAN ports,
 	 * as when one of them serves as a second WAN.
 	 */
-	*egress = zte_nppt_dev_vlan_port_pon(
-		offload->np, odev, zx279133_vlan_egress_vid(data),
-		data->vlan_push ?
-			((data->vlan_tci & VLAN_PRIO_MASK) >> VLAN_PRIO_SHIFT) :
-			0,
-		gemport, &data->pon_tcont);
-	if (*egress == ZX279133_FLOW_PORT_WAN && !*gemport) {
-		NL_SET_ERR_MSG_MOD(f->common.extack,
-				   "waiting for PON XGEM datapath readiness");
-		return -EAGAIN;
-	}
-	if (*egress == ZX279133_FLOW_PORT_NONE || !*gemport ||
-	    (*ingress == ZX279133_FLOW_PORT_WAN &&
-	     *egress == ZX279133_FLOW_PORT_WAN) ||
-	    (spec->multi_port && *ingress == ZX279133_FLOW_PORT_LAN &&
-	     *egress == ZX279133_FLOW_PORT_LAN && igemport == *gemport &&
-	     !data->vlan.tagged && !data->vlan_push)) {
-		NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported egress or WAN-to-WAN path");
-		return -EOPNOTSUPP;
+	{
+		int pon_rc = 0;
+
+		*egress = zte_nppt_dev_vlan_port_pon(
+			offload->np, odev, zx279133_vlan_egress_vid(data),
+			data->vlan_push ?
+				((data->vlan_tci & VLAN_PRIO_MASK) >>
+				 VLAN_PRIO_SHIFT) :
+				0,
+			gemport, &data->pon_tcont, &pon_rc);
+		if (*egress == ZX279133_FLOW_PORT_WAN &&
+		    data->pon_tcont == ZX279133_PON_TCONT_SSCH_WAN) {
+			spec->wan_egress_ssch = true;
+			data->pon_tcont = 0;
+		}
+		if (*egress == ZX279133_FLOW_PORT_WAN && pon_rc == -EAGAIN) {
+			NL_SET_ERR_MSG_MOD(f->common.extack,
+					   "waiting for PON XGEM datapath readiness");
+			return -EAGAIN;
+		}
+		if (*egress == ZX279133_FLOW_PORT_NONE || pon_rc ||
+		    ((*egress == ZX279133_FLOW_PORT_LAN ||
+		      spec->wan_egress_ssch) && !*gemport) ||
+		    (*ingress == ZX279133_FLOW_PORT_WAN &&
+		     *egress == ZX279133_FLOW_PORT_WAN) ||
+		    (spec->multi_port && *ingress == ZX279133_FLOW_PORT_LAN &&
+		     *egress == ZX279133_FLOW_PORT_LAN && igemport == *gemport &&
+		     !data->vlan.tagged && !data->vlan_push)) {
+			NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported egress or WAN-to-WAN path");
+			return -EOPNOTSUPP;
+		}
 	}
 	if (*pppoe_sid && *ingress != ZX279133_FLOW_PORT_LAN) {
 		NL_SET_ERR_MSG_MOD(f->common.extack, "PPPoE push requires LAN ingress");
@@ -1698,6 +1722,170 @@ static int zx279133_flow_entry_hw_clear(struct zx279133_flow_offload *offload,
 
 #include "zx279133-client-limits.h"
 
+/*
+ * Phase 3: Zero-eviction in-place QoS / DSCP / PLCR-4K fastpath update.
+ * When nf_flow_table_sqm updates only egress queue, DSCP/TC wash, or per-flow
+ * PLCR rate on an already-installed hardware flow (all match tuple, NAT, VLAN,
+ * PPPoE/4in6 encap, and port routing fields identical), rewrite IKEY + ZCAM/DDR
+ * in place while preserving live stat, age, wanid, and Host leases.
+ */
+static bool zx279133_flow_spec_same_forwarding(const struct zx279133_flow_spec *a,
+					       const struct zx279133_flow_spec *b)
+{
+	return !memcmp(&a->data.eth, &b->data.eth, sizeof(a->data.eth)) &&
+	       !memcmp(&a->data.tuple, &b->data.tuple, sizeof(a->data.tuple)) &&
+	       !memcmp(&a->data.src_v6, &b->data.src_v6, sizeof(a->data.src_v6)) &&
+	       !memcmp(&a->data.dst_v6, &b->data.dst_v6, sizeof(a->data.dst_v6)) &&
+	       a->data.vlan.vid == b->data.vlan.vid &&
+	       a->data.vlan.tagged == b->data.vlan.tagged &&
+	       a->data.vlan.edit == b->data.vlan.edit &&
+	       a->data.vlan.tci == b->data.vlan.tci &&
+	       a->data.vlan_tci == b->data.vlan_tci &&
+	       a->data.vlan_push == b->data.vlan_push &&
+	       a->data.pon_tcont == b->data.pon_tcont &&
+	       !memcmp(&a->xlate, &b->xlate, sizeof(a->xlate)) &&
+	       !memcmp(&a->xlate_src_v6, &b->xlate_src_v6, sizeof(a->xlate_src_v6)) &&
+	       !memcmp(&a->xlate_dst_v6, &b->xlate_dst_v6, sizeof(a->xlate_dst_v6)) &&
+	       !memcmp(a->nat66_words, b->nat66_words, sizeof(a->nat66_words)) &&
+	       a->nat66_dip_adj == b->nat66_dip_adj &&
+	       !memcmp(a->tun_sipv6, b->tun_sipv6, sizeof(a->tun_sipv6)) &&
+	       !memcmp(a->tun_dipv6, b->tun_dipv6, sizeof(a->tun_dipv6)) &&
+	       !memcmp(a->tun_hl, b->tun_hl, sizeof(a->tun_hl)) &&
+	       a->egress_mtu == b->egress_mtu &&
+	       a->tun_4in6 == b->tun_4in6 &&
+	       a->nat_users == b->nat_users &&
+	       a->ingress == b->ingress && a->egress == b->egress &&
+	       a->gemport == b->gemport && a->pppoe_sid == b->pppoe_sid &&
+	       a->ip_proto == b->ip_proto && a->ipv6 == b->ipv6 &&
+	       a->multi_port == b->multi_port &&
+	       a->wan_egress_ssch == b->wan_egress_ssch;
+}
+
+static int zx279133_flow_update_qos_inplace(struct zx279133_flow_offload *offload,
+					    struct zx279133_flow_block *block,
+					    struct zx279133_flow_entry *peer,
+					    struct zx279133_flow_spec *new_spec,
+					    struct flow_cls_offload *f)
+{
+	struct zte_nppt_meter *new_meter = NULL, *old_meter = peer->meter;
+	u8 fast[ZX279133_FAST_DATA_SIZE];
+	u32 ikey[ZX279133_FAST_IKEY_SIZE / sizeof(u32)];
+	u32 table[ZX279133_ZCAM_ENTRY_SIZE / sizeof(u32)];
+	unsigned int table_words;
+	bool same_police;
+	int ret;
+
+	same_police = peer->spec.data.police_set == new_spec->data.police_set &&
+		      (!new_spec->data.police_set ||
+		       (peer->spec.data.police_index == new_spec->data.police_index &&
+			peer->spec.data.police.cir == new_spec->data.police.cir &&
+			peer->spec.data.police.cbs == new_spec->data.police.cbs));
+
+	if (same_police) {
+		new_meter = old_meter;
+		new_spec->data.meter_bucket = peer->spec.data.meter_bucket;
+		new_spec->data.meter_flow_id = peer->spec.data.meter_flow_id;
+	} else if (new_spec->data.police_set) {
+		struct zte_nppt_plcr_timing timing;
+
+		ret = zte_nppt_native_plcr_timing_get(offload->np, &timing);
+		if (ret)
+			return ret;
+		if (timing.time_count != 62500 || timing.packet_length != 8000 ||
+		    timing.packet_offset != 24 || timing.loose_length != 16000)
+			return -EOPNOTSUPP;
+		ret = zte_nppt_meter_get(offload->np, &new_spec->data.police,
+					 dev_net(block->ndev),
+					 new_spec->data.police_index, &new_meter);
+		if (ret)
+			return ret;
+		new_spec->data.meter_bucket = zte_nppt_meter_bucket(new_meter);
+		new_spec->data.meter_flow_id = zte_nppt_meter_flow_id(new_meter);
+	}
+
+	zx279133_fast_response_build(fast, new_spec, peer->ikey, peer->stat,
+				     peer->has_stat, peer->pppoe, peer->wanid);
+	if (peer->full) {
+		zx279133_fast_full_table_build(table, fast, peer->key, peer->age);
+		table_words = ARRAY_SIZE(table);
+		ret = zx279133_flow_table_write(offload, peer, table, table_words);
+		if (ret)
+			goto err_put_new_meter;
+	} else {
+		bool disarmed_first = !same_police && peer->spec.data.police_set;
+
+		table_words = ARRAY_SIZE(ikey) * 2;
+		if (disarmed_first) {
+			u8 fast_dis[ZX279133_FAST_DATA_SIZE];
+			u32 table_dis[ZX279133_ZCAM_ENTRY_SIZE / sizeof(u32)];
+
+			memcpy(fast_dis, fast, sizeof(fast_dis));
+			fast_dis[19] &= ~0xfcU;
+			fast_dis[29] &= ~0x20U;
+			zx279133_fast_multi_table_build(table_dis, fast_dis,
+							peer->key, peer->age);
+			ret = zx279133_flow_table_write(offload, peer,
+							table_dis, table_words);
+			if (ret)
+				goto err_put_new_meter;
+		}
+		memcpy(ikey, fast, sizeof(ikey));
+		ret = zte_nppt_ikey_write(offload->np, peer->ikey, ikey);
+		if (ret) {
+			if (disarmed_first)
+				goto err_restore_table;
+			goto err_put_new_meter;
+		}
+		if (!disarmed_first || new_spec->data.police_set) {
+			zx279133_fast_multi_table_build(table, fast,
+							peer->key, peer->age);
+			ret = zx279133_flow_table_write(offload, peer,
+							table, table_words);
+			if (ret)
+				goto err_restore_ikey;
+		}
+	}
+
+	if (!same_police && old_meter) {
+		if (zte_nppt_meter_put(offload->np, old_meter))
+			zte_nppt_meter_abandon(offload->np, old_meter);
+	}
+	peer->meter = new_meter;
+	peer->spec = *new_spec;
+	if (!peer->full)
+		zte_nppt_seddr_flow_qos_sync(
+			offload->np, peer->ikey,
+			peer->spec.data.egress_queue,
+			peer->spec.data.police_set ?
+				peer->spec.data.meter_flow_id : 0,
+			true);
+	return 0;
+
+err_restore_ikey:
+	if (!peer->full) {
+		zx279133_fast_response_build(fast, &peer->spec, peer->ikey,
+					     peer->stat, peer->has_stat,
+					     peer->pppoe, peer->wanid);
+		memcpy(ikey, fast, sizeof(ikey));
+		(void)zte_nppt_ikey_write(offload->np, peer->ikey, ikey);
+	}
+err_restore_table:
+	if (!peer->full) {
+		zx279133_fast_response_build(fast, &peer->spec, peer->ikey,
+					     peer->stat, peer->has_stat,
+					     peer->pppoe, peer->wanid);
+		zx279133_fast_multi_table_build(table, fast, peer->key, peer->age);
+		(void)zx279133_flow_table_write(offload, peer, table,
+						ARRAY_SIZE(ikey) * 2);
+	}
+err_put_new_meter:
+	if (!same_police && new_meter) {
+		if (zte_nppt_meter_put(offload->np, new_meter))
+			zte_nppt_meter_abandon(offload->np, new_meter);
+	}
+	return ret;
+}
+
 static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
 				 struct zx279133_flow_block *block,
 				 struct flow_cls_offload *f)
@@ -1804,6 +1992,14 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
 			}
 			ret = peer->refused ? -EOPNOTSUPP : 0;
 			goto out_free;
+		}
+		if (!peer->retired && !peer->refused && !peer->stale &&
+		    peer->fblock == block->fblock &&
+		    zx279133_flow_spec_same_forwarding(&peer->spec, &entry->spec)) {
+			ret = zx279133_flow_update_qos_inplace(offload, block,
+							       peer, &entry->spec, f);
+			if (!ret)
+				goto out_free;
 		}
 		/*
 		 * Break before make: a changed rule is never acknowledged as the
@@ -2045,7 +2241,9 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
 			goto out_put_wanid;
 		}
 		spec.data.meter_bucket = zte_nppt_meter_bucket(entry->meter);
+		spec.data.meter_flow_id = zte_nppt_meter_flow_id(entry->meter);
 		entry->spec.data.meter_bucket = spec.data.meter_bucket;
+		entry->spec.data.meter_flow_id = spec.data.meter_flow_id;
 	}
 	zx279133_fast_response_build(fast, &entry->spec, entry->ikey,
 				     entry->stat, entry->has_stat, pppoe,
@@ -2126,6 +2324,12 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
 			goto out_clear_ikey;
 		}
 	}
+	if (!entry->full)
+		zte_nppt_seddr_flow_qos_sync(
+			offload->np, entry->ikey, entry->spec.data.egress_queue,
+			entry->spec.data.police_set ?
+				entry->spec.data.meter_flow_id : 0,
+			true);
 	__module_get(THIS_MODULE);
 	entry->module_pinned = true;
 	zx279133_clients_sync(offload);
@@ -2232,6 +2436,8 @@ static int zx279133_flow_entry_remove(struct zx279133_flow_offload *offload,
 		entry->stale = true;
 		return ret;
 	}
+	if (!entry->full)
+		zte_nppt_seddr_flow_qos_sync(offload->np, entry->ikey, 0, 0, false);
 	/* Invalidate before the final read, retaining its index until settled. */
 	if (stats || retire || entry->stat_group) {
 		ret = zx279133_flow_counter_collect(offload, entry,
@@ -2796,6 +3002,44 @@ static struct notifier_block zx279133_offload_inetaddr_nb = {
 	.notifier_call = zx279133_offload_inetaddr_event,
 };
 
+static struct zte_nppt *zx279133_sqm_active_np;
+
+static void zx279133_sqm_hw_sync_port_hint(u16 port, u8 hint)
+{
+	struct zte_nppt *np = READ_ONCE(zx279133_sqm_active_np);
+
+	if (np)
+		zte_nppt_seddr_port_hint_set(np, port, hint);
+}
+
+static u32 zx279133_sqm_hw_cap_buckets_max(void)
+{
+	struct zte_nppt *np = READ_ONCE(zx279133_sqm_active_np);
+
+	return np ? zte_nppt_meter_flow_capacity(np) : 32U;
+}
+
+static u32 zx279133_sqm_hw_seddr_mb(void)
+{
+	struct zte_nppt *np = READ_ONCE(zx279133_sqm_active_np);
+
+	return np ? zte_nppt_seddr_mb(np) : 0U;
+}
+
+static u64 zx279133_sqm_hw_port_hits(void)
+{
+	struct zte_nppt *np = READ_ONCE(zx279133_sqm_active_np);
+
+	return np ? zte_nppt_seddr_port_hits(np) : 0ULL;
+}
+
+static const struct nf_sqm_hw_accel_ops zx279133_sqm_hw_ops = {
+	.sync_port_hint		= zx279133_sqm_hw_sync_port_hint,
+	.cap_buckets_max	= zx279133_sqm_hw_cap_buckets_max,
+	.seddr_mb		= zx279133_sqm_hw_seddr_mb,
+	.port_hw_hits		= zx279133_sqm_hw_port_hits,
+};
+
 static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
 {
 	struct zx279133_flow_offload *offload;
@@ -2838,7 +3082,9 @@ static void *zx279133_offload_attach(struct zte_nppt *np, struct device *dev)
 	zx279133_diag_init(offload);
 	mutex_lock(&zx279133_offload_instances_lock);
 	list_add_tail(&offload->instance_node, &zx279133_offload_instances);
+	WRITE_ONCE(zx279133_sqm_active_np, np);
 	mutex_unlock(&zx279133_offload_instances_lock);
+	nf_flow_sqm_set_hw_ops(&zx279133_sqm_hw_ops);
 	return offload;
 keys:
 	rhashtable_destroy(&offload->key_flows);
@@ -2882,7 +3128,10 @@ static int zx279133_offload_detach(void *priv)
 	unsigned int i;
 
 	WRITE_ONCE(offload->detached, true);
+	nf_flow_sqm_set_hw_ops(NULL);
 	mutex_lock(&zx279133_offload_instances_lock);
+	if (READ_ONCE(zx279133_sqm_active_np) == offload->np)
+		WRITE_ONCE(zx279133_sqm_active_np, NULL);
 	if (!list_empty(&offload->instance_node))
 		list_del_init(&offload->instance_node);
 	mutex_unlock(&zx279133_offload_instances_lock);
