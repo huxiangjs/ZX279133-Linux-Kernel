@@ -1034,6 +1034,12 @@ void zx279133_program_spa_uc_macs(struct zx279133_eth *eth)
 		 * by unused slave random MACs on 5-port + multi-VLAN setups.
 		 * Tier 3: Remaining spare slots for enslaved port MACs.
 		 */
+		if (READ_ONCE(eth->usb.smac0_active)) {
+			struct net_device *usb = rcu_access_pointer(eth->usb.usb_ndev);
+
+			zx279133_spa_add_dev_macs(usb, addrs, &n, max_slots,
+						  ndev->dev_addr);
+		}
 		if (pon && (wan_mask & BIT(zx279133_pon_hw_port(eth))))
 			zx279133_spa_add_dev_macs(pon, addrs, &n, max_slots,
 						  ndev->dev_addr);
@@ -3288,6 +3294,109 @@ int zx279133_direct_port_bringup(struct zx279133_eth *eth, u32 hw_port)
 	return ret;
 }
 
+int zx279133_np_usb_smac0_setup_locked(struct zx279133_eth *eth, bool enable)
+{
+	static const u8 spa_addrs[ZX279133_USB_SPA1_SAVED_WORDS] = {
+		0, 1, 10, 13, 17, 18, 19,
+	};
+	struct zx279133_usb_state *usb = &eth->usb;
+	u32 table[ZX279133_PRO_BLOCKS_PER_PORT][ZX279133_SMMU0_WORDS];
+	u32 mf[ZX279133_SMMU0_WORDS];
+	u32 mf_addr = (1U + zx279133_eram_pre_qmg_block(
+		eth, ZX279133_MF_ERAM_BASE_BLOCK)) << 7;
+	u32 pro_block = zx279133_eram_post_qmg_block(
+		eth, ZX279133_PRO_ERAM_BASE_BLOCK) + ZX279133_PRO_BLOCKS_PER_PORT;
+	u32 start = 0x00c00000U | (ZX279133_PPU_USB_D22_PC << 1) | BIT(0);
+	unsigned int idx, word, block;
+	int ret;
+
+	lockdep_assert_held(&eth->datapath_lock);
+	if (!zx279133_usb_smac0_available(eth))
+		return -EBUSY;
+	if (!enable) {
+		if (!usb->np_saved)
+			return 0;
+		ret = zx279133_spa_indirect_write(eth, 1, 0, 0);
+		if (ret)
+			return ret;
+		ret = zx279133_proto_table_write(eth, 1, usb->proto_saved);
+		if (ret)
+			return ret;
+		ret = zx279133_mf_eram_entry_write(eth, 1, usb->mf_saved);
+		if (ret)
+			return ret;
+		for (idx = 1; idx < ARRAY_SIZE(spa_addrs); idx++) {
+			ret = zx279133_spa_indirect_write(eth, 1, spa_addrs[idx],
+							  usb->spa_saved[idx]);
+			if (ret)
+				return ret;
+		}
+		ret = zx279133_spa_indirect_write(eth, 1, 0, usb->spa_saved[0]);
+		if (!ret)
+			usb->np_saved = false;
+		return ret;
+	}
+	if (!eth->ppu_usb_d22_loaded)
+		return -EOPNOTSUPP;
+	if (usb->np_saved)
+		return -EBUSY;
+	for (idx = 0; idx < ARRAY_SIZE(spa_addrs); idx++) {
+		ret = zx279133_spa_indirect_read(eth, 1, spa_addrs[idx],
+						 &usb->spa_saved[idx]);
+		if (ret)
+			return ret;
+	}
+	ret = zx279133_smmu0_read(eth, mf_addr, usb->mf_saved,
+				  ARRAY_SIZE(usb->mf_saved),
+				  ZX279133_SMMU0_CMD_READ);
+	if (ret)
+		return ret;
+	for (block = 0; block < ARRAY_SIZE(usb->proto_saved); block++) {
+		ret = zx279133_smmu0_read(eth, (pro_block + block) << 7,
+					  usb->proto_saved[block],
+					  ZX279133_SMMU0_WORDS,
+					  ZX279133_SMMU0_CMD_READ);
+		if (ret)
+			return ret;
+	}
+	usb->np_saved = true;
+	ret = zx279133_spa_indirect_write(eth, 1, 0, 0);
+	if (ret)
+		return ret;
+	for (block = 0; block < ARRAY_SIZE(table); block++)
+		for (word = 0; word < ZX279133_SMMU0_WORDS; word++)
+			table[block][word] = 0x30303030U;
+	ret = zx279133_proto_table_write(eth, 1, table);
+	if (ret)
+		return ret;
+	ret = zx279133_spa_indirect_write(eth, 1, 1, 0x0000088eU);
+	if (ret)
+		return ret;
+	ret = zx279133_spa_indirect_write(eth, 1, 10, 0x01f4000cU);
+	if (ret)
+		return ret;
+	ret = zx279133_spa_indirect_write(eth, 1, 13, 0x00008008U);
+	if (ret)
+		return ret;
+	ret = zx279133_spa_indirect_write(eth, 1, 17, 0x0e014400U);
+	if (ret)
+		return ret;
+	ret = zx279133_spa_indirect_write(eth, 1, 18, 0x000001f1U);
+	if (ret)
+		return ret;
+	ret = zx279133_spa_indirect_write(eth, 1, 19, 0x148c0000U);
+	if (ret)
+		return ret;
+	mf[0] = start;
+	mf[1] = 0x0e014400U;
+	mf[2] = 0x000001f1U;
+	mf[3] = 0x148c0000U;
+	ret = zx279133_mf_eram_entry_write(eth, 1, mf);
+	if (ret)
+		return ret;
+	return zx279133_spa_indirect_write(eth, 1, 0, start);
+}
+
 int zx279133_sg351_ports_bringup(struct zx279133_eth *eth)
 {
 	u8 active_wan;
@@ -5535,6 +5644,36 @@ int zx279133_np_wifi_port_setup(struct zx279133_eth *eth, u8 vport, bool wan)
 		return ret;
 
 	return zx279133_spa_indirect_write(eth, vport, 19, attr19 | BIT(18));
+}
+
+int zx279133_np_usb_port_teardown(struct zx279133_eth *eth, u8 vport)
+{
+	u32 mf_entry[ZX279133_SMMU0_WORDS] = {
+		0, 0x0e014400U, 0x000001f1U, 0x148c0000U,
+	};
+	u32 sdt6_entry[ZX279133_SMMU0_WORDS] = {
+		vport < 32U ? (0x10000U << (vport - 16U)) : 0U,
+		vport >= 32U ? (1U << (vport - 32U)) : 0U,
+		0U, ZX279133_PORT_TYPE_LAN,
+	};
+	u32 pt_blk;
+	int ret;
+
+	if (!eth || vport != ZX279133_USB_WAN_VPORT)
+		return -EINVAL;
+	ret = zx279133_spa_indirect_write(eth, vport, 19, 0x148c0000U);
+	if (ret)
+		return ret;
+	ret = zx279133_mf_eram_entry_write(eth, vport, mf_entry);
+	if (ret)
+		return ret;
+	pt_blk = zx279133_eram_post_qmg_block(
+		eth, ZX279133_PORT_TYPE_ERAM_BASE_BLOCK) + vport;
+	ret = zx279133_smmu0_write(eth, pt_blk << 7, sdt6_entry, 4,
+				   ZX279133_SMMU0_CMD_WRITE);
+	if (ret)
+		return ret;
+	return zx279133_proto_table_write(eth, vport, zx279133_lan_proto_table);
 }
 
 int zx279133_np_qca_woe_mode_sync_locked(struct zx279133_eth *eth, bool active)
@@ -7864,6 +8003,67 @@ static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
 	return 0;
 }
 
+static int zx279133_ppu_usb_d22_prepare(struct zx279133_eth *eth,
+					const struct firmware *fw)
+{
+	static const u64 program[32] = {
+		/* 7876..7887: SMAC0 shaped egress -> IDM RX Q11 (meta3 = 0x55538000) */
+		0x0701400018280523ULL, 0x0707800018100523ULL,
+		0x010401000000052fULL, 0x010420aaa600052fULL,
+		0x010144001e000525ULL, 0x01078e033c000528ULL,
+		0x0000000000000000ULL, 0x040000280000029bULL,
+		0x040000f00000011bULL, 0x040000800000061bULL,
+		0x0018000000000000ULL, 0x0000000000000000ULL,
+		/* 7888..7891: PC 1936 dispatch (meta4[31:28]==6 -> 7892, else D-15b 7196) */
+		0x0290f64f000280c3ULL, 0x01080f690e0e0520ULL,
+		0x0000000000000000ULL, 0x0000000000000000ULL,
+		/* 7892..7907: USB WAN downstream ingress -> PC 561 (in_port=47, WAN attr) */
+		0x0700c00018580523ULL, 0x0701000018500523ULL,
+		0x010140000000052fULL, 0x010160291c00052fULL,
+		0x0500f44c00000525ULL, 0x0101300002000520ULL,
+		0x010400000000852fULL, 0x040000180000059bULL,
+		0x040000200000051bULL, 0x0400002800000b9bULL,
+		0x0408000018d8061fULL, 0x040000800000061bULL,
+		0x01080f7081188520ULL, 0x0000000000000000ULL,
+		0x0000000000000000ULL, 0x0000000000000000ULL,
+	};
+	u64 block[4];
+	unsigned int slot;
+	int ret;
+
+	if (!zx279133_usb_smac0_available(eth) || !eth->ppu_wifi_d15_loaded)
+		return 0;
+	if (fw->size != 103456)
+		return -EINVAL;
+	if (get_unaligned_be64(fw->data + 16 + 1936 * 8) !=
+	    ZX279133_PPU_PC1936_ORIG)
+		return -EINVAL;
+	for (slot = 0; slot < ARRAY_SIZE(program); slot++) {
+		if (get_unaligned_be64(fw->data + 16 +
+			(ZX279133_PPU_USB_D22_PC + slot) * 8) !=
+		    ZX279133_PPU_IDLE_INSN)
+			return -EINVAL;
+	}
+	for (slot = 0; slot < ARRAY_SIZE(program); slot += 4) {
+		ret = zx279133_ppu_hash_write(eth,
+					      ZX279133_PPU_USB_D22_PC + slot,
+					      &program[slot]);
+		if (ret)
+			return ret;
+	}
+	ret = zx279133_ppu_instruction_read(eth, 1936, block);
+	if (ret)
+		return ret;
+	if (block[0] != ZX279133_PPU_PC1936_HOOK)
+		return -ESTALE;
+	block[0] = 0x010803c88f680520ULL;
+	ret = zx279133_ppu_hash_write(eth, 1936, block);
+	if (ret)
+		return ret;
+	eth->ppu_usb_d22_loaded = true;
+	return 0;
+}
+
 static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
 {
 	const struct firmware *fw;
@@ -7878,6 +8078,7 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
 	int ret;
 
 	WRITE_ONCE(eth->ppu_firmware_crc32, 0);
+	eth->ppu_usb_d22_loaded = false;
 	WRITE_ONCE(eth->vid_key_active, false);
 	WRITE_ONCE(eth->ipv6_vid_key_active, false);
 	eth->ppu_version_valid = false;
@@ -8028,6 +8229,9 @@ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
 		ret = zx279133_ppu_wifi_d15_prepare(eth, fw);
 		if (ret)
 			goto out_gate;
+		ret = zx279133_ppu_usb_d22_prepare(eth, fw);
+		if (ret)
+			goto out_gate;
 		if (eth->zx201_tagging) {
 			ret = zx279133_ppu_companion_prepare(eth, fw);
 			if (ret)
@@ -8151,6 +8355,7 @@ static void zx279133_ppu_mcode_restore(struct zx279133_eth *eth)
 {
 	if (READ_ONCE(eth->ppu_sqm_ext_active))
 		(void)zx279133_ppu_sqm_hooks_set(eth, false);
+	eth->ppu_usb_d22_loaded = false;
 	eth->ppu_mcode_prepared = false;
 	eth->ppu_sqm_ext_loaded = false;
 	eth->ppu_wifi_d15_loaded = false;

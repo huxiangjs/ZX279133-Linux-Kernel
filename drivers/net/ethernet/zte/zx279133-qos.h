@@ -52,6 +52,7 @@ struct zte_npu_qos_status;
 struct zte_npu_qos_op_req;
 
 bool zx279133_qos_enabled(void);
+bool zx279133_qos_port_shaped(const struct zx279133_eth *eth, u8 slot);
 int zx279133_qos_set_enabled(bool val);
 bool zx279133_qos_split_enabled(void);
 int zx279133_qos_set_split_enabled(struct zx279133_eth *eth, bool val);

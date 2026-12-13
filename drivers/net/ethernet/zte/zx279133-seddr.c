@@ -218,7 +218,7 @@ static void zx279133_seddr_telemetry_work(struct work_struct *work)
 	struct zte_seddr_sqm_telemetry __iomem *out;
 	u64 ul_bytes = 0, dl_bytes = 0;
 	bool hw_ready, sample_red, red_aborted = false;
-	bool has_pon, multi_port;
+	bool has_pon, multi_port, usb_ul_active;
 	u8 pon_mode, primary_xmac;
 	unsigned int p, q;
 	u32 seq;
@@ -260,6 +260,15 @@ static void zx279133_seddr_telemetry_work(struct work_struct *work)
 		if (eth->has_pon_port && pon)
 			ul_bytes += zx279133_seddr_dev_tx_bytes(pon);
 	}
+	if (READ_ONCE(eth->usb.smac0_active)) {
+		struct net_device *usb_dev;
+
+		rcu_read_lock();
+		usb_dev = rcu_dereference(eth->usb.usb_ndev);
+		if (usb_dev)
+			ul_bytes += zx279133_seddr_dev_tx_bytes(usb_dev);
+		rcu_read_unlock();
+	}
 	if (eth->ndev) {
 		if (!eth->multi_port_mode ||
 		    test_bit(eth->primary_hw_port, &eth->multi_wan_ports))
@@ -285,6 +294,8 @@ static void zx279133_seddr_telemetry_work(struct work_struct *work)
 	hw_ready = eth->hardware_prepared;
 	has_pon = eth->has_pon_port;
 	multi_port = eth->multi_port_mode;
+	usb_ul_active = READ_ONCE(eth->usb.smac0_active) &&
+			zx279133_qos_port_shaped(eth, 0);
 	primary_xmac = eth->primary_xmac_index;
 	pon_mode = READ_ONCE(eth->pon_mode);
 	sample_red = hw_ready && eth->red_prepared &&
@@ -346,9 +357,32 @@ static void zx279133_seddr_telemetry_work(struct work_struct *work)
 			}
 		}
 
+		if (!red_aborted && usb_ul_active) {
+			for (q = 0; q < 8; q++) {
+				struct zte_nppt_red_usage_full u;
+				u32 cur;
+
+				if (READ_ONCE(eth->se_ddr_stopping) ||
+				    !READ_ONCE(eth->se_ddr_prepared)) {
+					red_aborted = true;
+					break;
+				}
+				if (zx279133_native_red_usage_full_get(
+					    eth, 320U + q, &u))
+					continue;
+				cur = u.output_self_raw;
+				snap.usch_red_qlen_sum += cur;
+				if (cur > snap.usch_red_qlen_max)
+					snap.usch_red_qlen_max = cur;
+				if (cur > snap.usch_q_blocks[q])
+					snap.usch_q_blocks[q] =
+						min_t(u32, cur, U16_MAX);
+			}
+		}
+
 		/* Active LAN SSCH ports (0..5); strictly skip Port 8 (RED 384..391) */
 		for (p = 0; !red_aborted && p <= 5; p++) {
-			if (p == wan_ssch)
+			if (p == wan_ssch || (usb_ul_active && p == 0))
 				continue;
 			if (!multi_port && p != 4)
 				continue;

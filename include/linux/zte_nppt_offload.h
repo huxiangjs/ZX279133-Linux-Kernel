@@ -50,6 +50,7 @@ struct seq_file;
 #define ZTE_NPPT_CAP_TUN_4IN6		BIT_ULL(11)
 #define ZTE_NPPT_CAP_IPV6_VID_KEY	BIT_ULL(12)
 #define ZTE_NPPT_CAP_WIFI_OFFLOAD	BIT_ULL(13)
+#define ZTE_NPPT_CAP_USB_OFFLOAD	BIT_ULL(14)
 
 enum zx279133_flow_port {
 	ZX279133_FLOW_PORT_NONE,
@@ -197,4 +198,7 @@ int zte_nppt_qos_op(struct zte_nppt *np, const struct zte_npu_qos_op_req *req);
 int zte_nppt_sync_wan_ports(struct zte_nppt *np, struct zte_npu_wan_ports_req *req);
 int zte_nppt_tun_op(struct zte_nppt *np, struct zte_npu_tun_op_req *req);
 bool zte_nppt_is_wifi_dev(struct zte_nppt *np, struct net_device *dev);
+bool zte_nppt_is_vport_dev(struct zte_nppt *np, struct net_device *dev);
+void zte_nppt_rx_flow_get(struct zte_nppt *np);
+void zte_nppt_rx_flow_put(struct zte_nppt *np);
 #endif

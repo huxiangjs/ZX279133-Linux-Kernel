@@ -155,6 +155,12 @@ bool zx279133_qos_enabled(void)
 }
 EXPORT_SYMBOL_GPL(zx279133_qos_enabled);
 
+bool zx279133_qos_port_shaped(const struct zx279133_eth *eth, u8 slot)
+{
+	return eth && slot < ZX279133_QOS_PORTS && zx279133_qos_enabled() &&
+	       READ_ONCE(eth->qos.policy[slot][ZTE_NPPT_SHAPER_PORT].status.applied);
+}
+
 static const u8 zx279133_qos_ports[ZX279133_QOS_PORTS] = {
 	0, 1, 2, 3, 4, 5, ZX279133_QOS_PORT_PON
 };
@@ -168,6 +174,9 @@ static int zx279133_qos_slot(struct zx279133_eth *eth, struct net_device *dev)
 
 	if (!dev)
 		return -EOPNOTSUPP;
+	if (zx279133_usb_dev_owned(eth, dev) &&
+	    zx279133_usb_smac0_available(eth))
+		return 0;
 	if (eth->has_pon_port && dev == eth->pon_ndev)
 		return ZX279133_QOS_PORT_PON;
 	if (dev == eth->ndev) {
@@ -202,6 +211,8 @@ static struct net_device *zx279133_qos_slot_ndev(struct zx279133_eth *eth,
 		if (ndev && eth->phys_ports[i].mac_index == slot)
 			return ndev;
 	}
+	if (slot == 0U && zx279133_usb_smac0_available(eth))
+		return rcu_access_pointer(eth->usb.usb_ndev);
 	return NULL;
 }
 

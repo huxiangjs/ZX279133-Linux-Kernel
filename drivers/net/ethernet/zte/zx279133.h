@@ -21,6 +21,7 @@
 #include "zx279133-stats.h"
 #include "zx279133-lan.h"
 #include "zx279133-wifi.h"
+#include "zx279133-usb.h"
 #include "zx279133-qos.h"
 #include "zx279133-seddr.h"
 
@@ -1011,6 +1012,7 @@ struct zx279133_eth {
 	u8 primary_xmac_index;
 	u8 primary_hw_port;
 	struct zx279133_phys_port phys_ports[ZX279133_MAX_PHYS_PORTS];
+	struct zx279133_usb_state usb;
 	struct net_device *pon_ndev;
 	struct zx279133_netdev_stats pon_stats;
 	struct zx279133_netdev_stats stats;
@@ -1225,6 +1227,7 @@ struct zx279133_eth {
 	bool se_hash_prepared;
 	bool se_age_done;
 	bool ppu_mcode_prepared;
+	bool ppu_usb_d22_loaded;
 	u32 ppu_firmware_crc32;
 	bool vid_key_active;
 	bool ppu_version_valid;
@@ -1571,6 +1574,7 @@ int zx279133_flow_offload_init(struct zx279133_eth *eth);
 void zx279133_flow_offload_flush(struct zx279133_eth *eth);
 int zx279133_flow_offload_reset(struct zx279133_eth *eth);
 bool zx279133_flow_offload_active(struct zx279133_eth *eth);
+bool zx279133_flow_offload_rx_active(const struct zx279133_eth *eth);
 int zx279133_flow_offload_setup_tc(struct zx279133_eth *eth,
 				   struct net_device *ndev,
 				   enum tc_setup_type type, void *type_data);

@@ -127,8 +127,9 @@ static bool zx279133_wifi_any_mc2uc(const struct zx279133_eth *eth)
 {
 	unsigned int i;
 
-	for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
+	for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
 		if (READ_ONCE(eth->wifi_slots[i].used) &&
+		    !READ_ONCE(eth->wifi_slots[i].is_usb) &&
 		    READ_ONCE(eth->wifi_slots[i].up) &&
 		    READ_ONCE(eth->wifi_slots[i].mc2uc))
 			return true;
@@ -322,7 +323,7 @@ static int zx279133_mtk_slot_dev_vport(const struct zx279133_eth *eth,
 
 	rcu_read_lock();
 	s = zx279133_wifi_find_slot_by_dev_rcu(eth, cur);
-	if (!s) {
+	if (!s || READ_ONCE(s->is_usb)) {
 		rcu_read_unlock();
 		return -ENODEV;
 	}
@@ -400,10 +401,11 @@ zx279133_mtk_woe_vport_ndev_rcu(const struct zx279133_eth *eth, u8 vport)
 	unsigned int idx;
 
 	if (!eth || vport < ZX279133_WIFI_VPORT_BASE ||
-	    vport > ZX279133_WIFI_VPORT_MAX)
+	    vport > ZX279133_WIFI_DYN_VPORT_MAX)
 		return NULL;
 	idx = vport - ZX279133_WIFI_VPORT_BASE;
 	if (!READ_ONCE(eth->wifi_slots[idx].used) ||
+	    READ_ONCE(eth->wifi_slots[idx].is_usb) ||
 	    !READ_ONCE(eth->wifi_slots[idx].up))
 		return NULL;
 	return rcu_dereference_bh(eth->wifi_slots[idx].ndev);
@@ -484,26 +486,41 @@ static bool zx279133_wifi_offload_rx_cb(struct sk_buff *skb)
 		     READ_ONCE(eth->tx_stopping)))
 		return false;
 
-	/* Under active HW WOE (D-16/D-18), punted SKBs stay on Linux stack */
-	if (READ_ONCE(eth->wifi_woe_hw_active))
-		return false;
-
-	if (!zx279133_flow_offload_active(eth))
+	if (!zx279133_flow_offload_rx_active(eth))
 		return false;
 
 	slot = zx279133_wifi_find_slot_by_dev_rcu(eth, skb->dev);
 	if (likely(!slot) || unlikely(!READ_ONCE(slot->up)))
 		return false;
 
+	/* Under active HW WOE (D-16/D-18), non-MTK backend, or D-15 opt-out, Wi-Fi SKBs stay on Linux stack */
+	if (!READ_ONCE(slot->is_usb) &&
+	    (READ_ONCE(eth->woe_ops) != &zx279133_mtk_woe_ops ||
+	     READ_ONCE(eth->wifi_woe_hw_active) ||
+	     !READ_ONCE(wifi_d15_en)))
+		return false;
+
 	if (unlikely(skb->pkt_type != PACKET_HOST &&
 		     skb->pkt_type != PACKET_OTHERHOST))
 		return false;
-	if (unlikely(skb_is_nonlinear(skb) || skb_cloned(skb) ||
-		     skb_vlan_tag_present(skb) || !skb_mac_header_was_set(skb)))
+	if (unlikely(skb_vlan_tag_present(skb) || !skb_mac_header_was_set(skb)))
 		return false;
 	if (unlikely(skb->data - skb_mac_header(skb) != ETH_HLEN ||
 		     skb->len < 28U ||
 		     skb->len + ETH_HLEN > ZX279133_IDM_RX_FRAME_LIMIT))
+		return false;
+	if (unlikely(skb_is_gso(skb) ||
+		     skb->ip_summed == CHECKSUM_PARTIAL ||
+		     !skb_frags_readable(skb)))
+		return false;
+	if (READ_ONCE(slot->is_usb)) {
+		if (!netif_running(skb->dev) ||
+		    netif_is_bridge_port(skb->dev) ||
+		    !READ_ONCE(eth->usb.smac0_active))
+			return false;
+	}
+	if (unlikely(skb_is_nonlinear(skb) && skb_headlen(skb) < 64U &&
+		     skb_linearize(skb)))
 		return false;
 
 	eh = eth_hdr(skb);
@@ -614,10 +631,30 @@ static bool zx279133_wifi_offload_rx_cb(struct sk_buff *skb)
 	}
 
 	pkt_bytes = skb->len + ETH_HLEN;
-	__skb_push(skb, ETH_HLEN);
-	if (unlikely(zx279133_idm_wifi_xmit_ppu(eth, skb, slot->vport))) {
-		__skb_pull(skb, ETH_HLEN);
-		return false;
+	{
+		unsigned int orig_len = skb->len;
+		unsigned int pad = pkt_bytes < ETH_ZLEN ?
+				   ETH_ZLEN - pkt_bytes : 0U;
+
+		if (unlikely(skb_is_nonlinear(skb) && skb_linearize(skb)))
+			return false;
+		if (unlikely(skb_cloned(skb) ||
+			     (pad && skb_tailroom(skb) < pad))) {
+			if (pskb_expand_head(skb, 0, pad, GFP_ATOMIC))
+				return false;
+		}
+		if (pad) {
+			memset(__skb_put(skb, pad), 0, pad);
+			pkt_bytes = ETH_ZLEN;
+		}
+		__skb_push(skb, ETH_HLEN);
+		if (unlikely(zx279133_idm_wifi_xmit_ppu(eth, skb,
+							slot->vport))) {
+			__skb_pull(skb, ETH_HLEN);
+			if (skb->len != orig_len)
+				__skb_trim(skb, orig_len);
+			return false;
+		}
 	}
 
 	atomic64_inc(&slot->up_ppu_packets);
@@ -769,8 +806,9 @@ static void zx279133_mtk_woe_hw_reprogram_locked(struct zx279133_eth *eth)
 	    !zte_woe_available()) {
 		bool any_slot = false;
 
-		for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
-			if (READ_ONCE(eth->wifi_slots[i].used)) {
+		for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
+			if (READ_ONCE(eth->wifi_slots[i].used) &&
+			    !READ_ONCE(eth->wifi_slots[i].is_usb)) {
 				any_slot = true;
 				break;
 			}
@@ -799,10 +837,10 @@ static void zx279133_mtk_woe_hw_reprogram_locked(struct zx279133_eth *eth)
 				eth, base + t, b, 0, false, woe_hw);
 	}
 
-	for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
+	for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
 		struct zx279133_wifi_slot *s = &eth->wifi_slots[i];
 
-		if (!READ_ONCE(s->used))
+		if (!READ_ONCE(s->used) || READ_ONCE(s->is_usb))
 			continue;
 		if (!zx279133_np_wifi_port_setup(eth, s->vport,
 						 READ_ONCE(s->is_wan))) {
@@ -1085,7 +1123,7 @@ static void zx279133_wifi_sync_gro_rtnl(struct zx279133_eth *eth,
 		      !zte_woe_any_enabled() &&
 		      READ_ONCE(eth->woe_ops) == &zx279133_mtk_woe_ops;
 
-	for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
+	for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
 		struct zx279133_wifi_slot *sl = &eth->wifi_slots[i];
 		struct net_device *ndev = NULL;
 		netdev_features_t saved = 0;
@@ -1093,7 +1131,7 @@ static void zx279133_wifi_sync_gro_rtnl(struct zx279133_eth *eth,
 		bool do_restore = false;
 
 		mutex_lock(&zx279133_wifi_reg_lock);
-		if (sl->used) {
+		if (sl->used && !sl->is_usb) {
 			ndev = rcu_dereference_protected(
 				sl->ndev,
 				lockdep_is_held(&zx279133_wifi_reg_lock));
@@ -1195,16 +1233,20 @@ static int zx279133_wifi_bind_dev(struct zx279133_eth *eth,
 		}
 	}
 
+	if (slot && slot->is_usb) {
+		mutex_unlock(&zx279133_wifi_reg_lock);
+		return -EBUSY;
+	}
 	if (!slot) {
 		want_parity = band_idx & 1U;
-		for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
+		for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
 			if (!eth->wifi_slots[i].used && (i & 1U) == want_parity) {
 				slot = &eth->wifi_slots[i];
 				break;
 			}
 		}
 		if (!slot) {
-			for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
+			for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
 				if (!eth->wifi_slots[i].used) {
 					slot = &eth->wifi_slots[i];
 					break;
@@ -1248,7 +1290,7 @@ static int zx279133_wifi_bind_dev(struct zx279133_eth *eth,
 				struct zx279133_wifi_slot *ns = NULL;
 
 				want_parity = band_idx & 1U;
-				for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
+				for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
 					if (!eth->wifi_slots[i].used &&
 					    (i & 1U) == want_parity) {
 						ns = &eth->wifi_slots[i];
@@ -1322,7 +1364,7 @@ static void zx279133_wifi_unbind_dev(struct zx279133_eth *eth,
 			break;
 		}
 	}
-	if (!slot) {
+	if (!slot || slot->is_usb) {
 		mutex_unlock(&zx279133_wifi_reg_lock);
 		return;
 	}
@@ -1356,11 +1398,97 @@ static void zx279133_wifi_unbind_dev(struct zx279133_eth *eth,
 	queue_work(system_percpu_wq, &eth->wifi_sync_work);
 }
 
+int zx279133_wifi_bind_usb_vport(struct zx279133_eth *eth,
+				 struct net_device *ndev, u8 *vport)
+{
+	struct zx279133_wifi_slot *slot;
+	unsigned int idx = ZX279133_USB_WAN_VPORT - ZX279133_WIFI_VPORT_BASE;
+
+	lockdep_assert_held(&eth->datapath_lock);
+	mutex_lock(&zx279133_wifi_reg_lock);
+	slot = &eth->wifi_slots[idx];
+	if (slot->used) {
+		mutex_unlock(&zx279133_wifi_reg_lock);
+		return -ENOSPC;
+	}
+	memset(slot, 0, sizeof(*slot));
+	slot->vport = ZX279133_USB_WAN_VPORT;
+	slot->ifindex = ndev->ifindex;
+	slot->is_wan = true;
+	slot->is_usb = true;
+	slot->up = false;
+	strscpy(slot->ifname, ndev->name, sizeof(slot->ifname));
+	rcu_assign_pointer(slot->ndev, ndev);
+	WRITE_ONCE(slot->used, true);
+	*vport = ZX279133_USB_WAN_VPORT;
+	mutex_unlock(&zx279133_wifi_reg_lock);
+	return 0;
+}
+
+void zx279133_wifi_set_usb_slot_up(struct zx279133_eth *eth, bool up)
+{
+	struct zx279133_wifi_slot *slot =
+		&eth->wifi_slots[ZX279133_USB_WAN_VPORT - ZX279133_WIFI_VPORT_BASE];
+
+	lockdep_assert_held(&eth->datapath_lock);
+	mutex_lock(&zx279133_wifi_reg_lock);
+	if (slot->used && slot->is_usb && slot->up != up) {
+		WRITE_ONCE(slot->up, up);
+		WRITE_ONCE(slot->hw_programmed, up);
+		if (up) {
+			if (atomic_inc_return(&zx279133_wifi_static_key_refs) == 1)
+				static_branch_enable(&zte_wifi_offload_needed_key);
+		} else {
+			if (atomic_dec_and_test(&zx279133_wifi_static_key_refs))
+				static_branch_disable(&zte_wifi_offload_needed_key);
+		}
+	}
+	mutex_unlock(&zx279133_wifi_reg_lock);
+}
+
+void zx279133_wifi_sync_usb_ifname(struct zx279133_eth *eth,
+				   struct net_device *ndev)
+{
+	struct zx279133_wifi_slot *slot =
+		&eth->wifi_slots[ZX279133_USB_WAN_VPORT - ZX279133_WIFI_VPORT_BASE];
+
+	lockdep_assert_held(&eth->datapath_lock);
+	mutex_lock(&zx279133_wifi_reg_lock);
+	if (slot->used && slot->is_usb &&
+	    rcu_access_pointer(slot->ndev) == ndev)
+		strscpy(slot->ifname, ndev->name, sizeof(slot->ifname));
+	mutex_unlock(&zx279133_wifi_reg_lock);
+}
+
+void zx279133_wifi_unbind_usb_vport(struct zx279133_eth *eth,
+				    struct net_device *ndev)
+{
+	struct zx279133_wifi_slot *slot =
+		&eth->wifi_slots[ZX279133_USB_WAN_VPORT - ZX279133_WIFI_VPORT_BASE];
+
+	lockdep_assert_held(&eth->datapath_lock);
+	mutex_lock(&zx279133_wifi_reg_lock);
+	if (slot->used && slot->is_usb &&
+	    rcu_access_pointer(slot->ndev) == ndev) {
+		if (slot->up) {
+			WRITE_ONCE(slot->up, false);
+			if (atomic_dec_and_test(&zx279133_wifi_static_key_refs))
+				static_branch_disable(&zte_wifi_offload_needed_key);
+		}
+		WRITE_ONCE(slot->hw_programmed, false);
+		RCU_INIT_POINTER(slot->ndev, NULL);
+		synchronize_rcu();
+		WRITE_ONCE(slot->is_usb, false);
+		WRITE_ONCE(slot->used, false);
+	}
+	mutex_unlock(&zx279133_wifi_reg_lock);
+}
+
 int zte_wifi_vport_register(struct net_device *dev, u8 bss_idx, u8 band_idx)
 {
 	struct zx279133_eth *eth;
 
-	if (!dev)
+	if (!dev || zx279133_usb_is_candidate_dev(dev))
 		return -EINVAL;
 	rcu_read_lock();
 	eth = rcu_dereference(zx279133_wifi_primary_eth);
@@ -1546,10 +1674,10 @@ static int zx279133_wifi_vport_set_flag(struct net_device *dev, u32 flag_bit,
 	rcu_read_lock();
 	eth = rcu_dereference(zx279133_wifi_primary_eth);
 	if (eth) {
-		for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
+		for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
 			struct zx279133_wifi_slot *sl = &eth->wifi_slots[i];
 
-			if (!READ_ONCE(sl->used) ||
+			if (!READ_ONCE(sl->used) || READ_ONCE(sl->is_usb) ||
 			    rcu_dereference(sl->ndev) != dev)
 				continue;
 			ret = 0;
@@ -1675,7 +1803,8 @@ int zte_wltbl_bssid_update(u8 vport, const u8 *bssid, u8 band_idx, bool valid)
 	u32 extra_flags;
 	int ret = -ENODEV;
 
-	if (vport < ZX279133_WIFI_VPORT_BASE || vport > ZX279133_WIFI_VPORT_MAX)
+	if (vport < ZX279133_WIFI_VPORT_BASE ||
+	    vport > ZX279133_WIFI_DYN_VPORT_MAX)
 		return -EINVAL;
 	rcu_read_lock();
 	eth = rcu_dereference(zx279133_wifi_primary_eth);
@@ -1917,7 +2046,7 @@ static void zx279133_wifi_sta_work_fn(struct work_struct *work)
 				bool mul_ok = false;
 				bool want_mul =
 					snap.vport >= ZX279133_WIFI_VPORT_BASE &&
-					snap.vport <= ZX279133_WIFI_VPORT_MAX &&
+					snap.vport <= ZX279133_WIFI_DYN_VPORT_MAX &&
 					READ_ONCE(eth->wifi_slots[snap.vport -
 						ZX279133_WIFI_VPORT_BASE].mc2uc);
 
@@ -2587,6 +2716,9 @@ static int zx279133_wifi_netdev_event(struct notifier_block *nb,
 
 	if (!dev || !net_eq(dev_net(dev), &init_net))
 		return NOTIFY_DONE;
+	if (zx279133_usb_is_candidate_dev(dev) ||
+	    zx279133_usb_dev_owned(eth, dev))
+		return NOTIFY_DONE;
 	if (ops && ops->netdev_event)
 		ops->netdev_event(eth, event, dev);
 	return NOTIFY_DONE;
@@ -2738,10 +2870,10 @@ static void zx279133_mtk_woe_debugfs_show(struct seq_file *s,
 	seq_puts(s, "vport\tifname\tband\trole\tup\tflags\tbssid\tup_ppu_pkts\tup_ppu_bytes\tup_punt_pkts\tdn_xmit_pkts\tdn_xmit_bytes\tdn_drops\n");
 
 	mutex_lock(&zx279133_wifi_reg_lock);
-	for (i = 0; i < ZX279133_WIFI_VPORT_COUNT; i++) {
+	for (i = 0; i < ZX279133_WIFI_DYN_VPORT_COUNT; i++) {
 		const struct zx279133_wifi_slot *sl = &eth->wifi_slots[i];
 
-		if (!sl->used)
+		if (!sl->used || sl->is_usb)
 			continue;
 		seq_printf(s, "%u\t%s\t%s\t%s\t%u\t%c%c%c\t%pM\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\n",
 			   sl->vport, sl->ifname,

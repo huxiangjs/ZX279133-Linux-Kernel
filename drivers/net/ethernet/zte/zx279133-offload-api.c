@@ -56,6 +56,8 @@ struct zte_nppt {
 	struct device *dev;
 	const struct zte_nppt_client_ops *ops;
 	void *client;
+	atomic_t rx_flows;
+	bool rx_attached;
 	struct zx279133_host_manager *hosts;
 	struct zx279133_meter_pool *meters;
 	struct list_head vlans;
@@ -171,7 +173,9 @@ void zte_nppt_get_info(struct zte_nppt *np, struct zte_nppt_info *info)
 				 ZTE_NPPT_CAP_MULTI_PORT : 0) |
 				(np->eth && (np->eth->ppu_wifi_d15_loaded ||
 					     np->eth->ppu_wifi_d18_loaded) ?
-				 ZTE_NPPT_CAP_WIFI_OFFLOAD : 0),
+				 ZTE_NPPT_CAP_WIFI_OFFLOAD : 0) |
+				(np->eth && np->eth->ppu_usb_d22_loaded ?
+				 ZTE_NPPT_CAP_USB_OFFLOAD : 0),
 		.ppu_version_major = np->eth ? np->eth->ppu_version_major : 0,
 		.ppu_version_minor = np->eth ? np->eth->ppu_version_minor : 0,
 		.ppu_version_valid = np->eth && np->eth->ppu_mcode_prepared &&
@@ -198,6 +202,7 @@ static int zte_nppt_attach(struct zte_nppt *np,
 	if (!IS_ERR(client)) {
 		np->client = client;
 		np->ops = ops;
+		WRITE_ONCE(np->rx_attached, true);
 	}
 	up_write(&np->driver_lock);
 	return PTR_ERR_OR_ZERO(client);
@@ -209,6 +214,7 @@ static int zte_nppt_detach(struct zte_nppt *np)
 	int host_ret;
 
 	down_write(&np->driver_lock);
+	WRITE_ONCE(np->rx_attached, false);
 	if (np->ops)
 		ret = np->ops->detach(np->client);
 	if (!ret && !list_empty(&np->vlans))
@@ -342,6 +348,28 @@ bool zx279133_flow_offload_active(struct zx279133_eth *eth)
 	up_read(&np->driver_lock);
 	return active;
 }
+
+bool zx279133_flow_offload_rx_active(const struct zx279133_eth *eth)
+{
+	struct zte_nppt *np = eth ? READ_ONCE(eth->flow_offload) : NULL;
+
+	return np && READ_ONCE(np->rx_attached) &&
+	       atomic_read(&np->rx_flows) > 0;
+}
+
+void zte_nppt_rx_flow_get(struct zte_nppt *np)
+{
+	if (np)
+		atomic_inc(&np->rx_flows);
+}
+EXPORT_SYMBOL_GPL(zte_nppt_rx_flow_get);
+
+void zte_nppt_rx_flow_put(struct zte_nppt *np)
+{
+	if (np)
+		atomic_dec(&np->rx_flows);
+}
+EXPORT_SYMBOL_GPL(zte_nppt_rx_flow_put);
 
 int zx279133_flow_offload_reset(struct zx279133_eth *eth)
 {
@@ -556,6 +584,18 @@ bool zte_nppt_is_wifi_dev(struct zte_nppt *np, struct net_device *dev)
 }
 EXPORT_SYMBOL_GPL(zte_nppt_is_wifi_dev);
 
+bool zte_nppt_is_vport_dev(struct zte_nppt *np, struct net_device *dev)
+{
+	struct zx279133_eth *eth = np ? np->eth : NULL;
+
+	return eth && (zx279133_wifi_dev_owned(eth, dev) ||
+		zx279133_usb_dev_owned(eth, dev) ||
+		(zx279133_usb_is_candidate_dev(dev) &&
+		 !netif_is_bridge_port(dev) &&
+		 zx279133_usb_smac0_available(eth)));
+}
+EXPORT_SYMBOL_GPL(zte_nppt_is_vport_dev);
+
 bool zx279133_nppt_dev_owned(struct zte_nppt *np, struct net_device *dev)
 {
 	struct zx279133_eth *eth = np ? np->eth : NULL;
@@ -563,7 +603,8 @@ bool zx279133_nppt_dev_owned(struct zte_nppt *np, struct net_device *dev)
 
 	if (!eth || !dev)
 		return false;
-	if (zx279133_wifi_dev_owned(eth, dev))
+	if (zx279133_wifi_dev_owned(eth, dev) ||
+	    zx279133_usb_dev_owned(eth, dev))
 		return true;
 	if (eth->multi_port_mode) {
 		for (depth = 0; dev && is_vlan_dev(dev) && depth < 4; depth++)
@@ -587,7 +628,8 @@ bool zx279133_nppt_dev_owned(struct zte_nppt *np, struct net_device *dev)
  */
 static enum zx279133_flow_port
 zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
-			    u16 vlan_id, u8 pcp, u16 *gemport, u8 *pon_tcont,
+			    u16 vlan_id, u8 pcp, bool egress,
+			    u16 *gemport, u8 *pon_tcont,
 			    int *pon_rc)
 {
 	unsigned long wan_vports;
@@ -599,6 +641,26 @@ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
 		*pon_rc = 0;
 	if (!eth || !dev || !gemport)
 		return ZX279133_FLOW_PORT_NONE;
+	if (zx279133_usb_dev_owned(eth, dev)) {
+		struct net_device *usb_dev;
+		u16 usb_port;
+		bool ready;
+
+		rcu_read_lock();
+		usb_dev = rcu_dereference(eth->usb.usb_ndev);
+		usb_port = egress ? 1U : READ_ONCE(eth->usb.vport);
+		ready = READ_ONCE(eth->usb.smac0_active) && usb_dev &&
+			usb_port != 0U && netif_running(usb_dev) &&
+			!netif_is_bridge_port(usb_dev) &&
+			!netif_is_bridge_port(dev);
+		rcu_read_unlock();
+		if (!ready)
+			return ZX279133_FLOW_PORT_NONE;
+		*gemport = usb_port;
+		if (egress && pon_tcont)
+			*pon_tcont = ZX279133_PON_TCONT_SSCH_WAN;
+		return ZX279133_FLOW_PORT_WAN;
+	}
 	{
 		u8 wifi_vport = 0;
 		bool wifi_wan = false;
@@ -747,7 +809,8 @@ static enum zx279133_flow_port
 zx279133_flow_dev_port(struct zx279133_eth *eth, struct net_device *dev,
 		       u16 *gemport)
 {
-	return zx279133_flow_dev_vlan_port(eth, dev, 0, 0, gemport, NULL, NULL);
+	return zx279133_flow_dev_vlan_port(eth, dev, 0, 0, false,
+					   gemport, NULL, NULL);
 }
 
 enum zx279133_flow_port zte_nppt_dev_port(struct zte_nppt *np,
@@ -761,7 +824,7 @@ enum zx279133_flow_port zte_nppt_dev_vlan_port(struct zte_nppt *np,
 					       u16 vid, u16 *port)
 {
 	return zx279133_flow_dev_vlan_port(np ? np->eth : NULL, dev, vid, 0,
-					   port, NULL, NULL);
+					   false, port, NULL, NULL);
 }
 EXPORT_SYMBOL_GPL(zte_nppt_dev_vlan_port);
 
@@ -771,7 +834,7 @@ enum zx279133_flow_port zte_nppt_dev_vlan_port_pon(struct zte_nppt *np,
 						   u8 *pon_tcont, int *pon_rc)
 {
 	return zx279133_flow_dev_vlan_port(np ? np->eth : NULL, dev, vid, pcp,
-					   port, pon_tcont, pon_rc);
+					   true, port, pon_tcont, pon_rc);
 }
 EXPORT_SYMBOL_GPL(zte_nppt_dev_vlan_port_pon);
 EXPORT_SYMBOL_GPL(zte_nppt_dev_port);
@@ -3543,9 +3606,24 @@ static void zx279133_collect_active_wan_ports(struct zx279133_eth *eth,
 		unsigned long wan_mask = READ_ONCE(eth->multi_wan_ports);
 		u8 active_wan = zx279133_multi_active_wan_port(eth);
 		struct net_device *pon = READ_ONCE(eth->pon_ndev);
+		bool pon_online = pon && netif_running(pon) &&
+				  netif_carrier_ok(pon);
 		unsigned int pass, i;
 
-		if (eth->has_pon_port &&
+		if (pon_online && eth->has_pon_port &&
+		    (wan_mask & BIT(zx279133_pon_hw_port(eth))) &&
+		    req->active_count < ZTE_NPU_WAN_MAX_PORTS)
+			strscpy(req->active_ifnames[req->active_count++],
+				pon->name, sizeof(req->active_ifnames[0]));
+		rcu_read_lock();
+		ndev = rcu_dereference(eth->usb.usb_ndev);
+		if (ndev && zx279133_usb_dev_owned(eth, ndev) &&
+		    !netif_is_bridge_port(ndev) &&
+		    req->active_count < ZTE_NPU_WAN_MAX_PORTS)
+			strscpy(req->active_ifnames[req->active_count++],
+				ndev->name, sizeof(req->active_ifnames[0]));
+		rcu_read_unlock();
+		if (!pon_online && eth->has_pon_port &&
 		    (wan_mask & BIT(zx279133_pon_hw_port(eth))) &&
 		    req->active_count < ZTE_NPU_WAN_MAX_PORTS)
 			strscpy(req->active_ifnames[req->active_count++],
@@ -3654,6 +3732,22 @@ static int zx279133_wan_set_single_dev(struct zx279133_eth *eth,
 	if (eth->multi_port_mode) {
 		u8 hw_port = 0;
 
+		nlen = strnlen(raw_name, IFNAMSIZ);
+		if (!nlen || nlen >= sizeof(name))
+			return -EINVAL;
+		memcpy(name, raw_name, nlen);
+		name[nlen] = '\0';
+		ndev = dev_get_by_name(&init_net, name);
+		if (ndev) {
+			bool is_usb = zx279133_usb_dev_owned(eth, ndev) ||
+				      (zx279133_usb_is_candidate_dev(ndev) &&
+				       zx279133_usb_smac0_available(eth));
+			bool bridged = netif_is_bridge_port(ndev);
+
+			dev_put(ndev);
+			if (is_usb)
+				return (wan && bridged) ? -EBUSY : 0;
+		}
 		ret = zx279133_wan_resolve_hw_port(eth, raw_name, wan,
 						   &hw_port);
 		if (ret)
@@ -3712,12 +3806,38 @@ int zte_nppt_sync_wan_ports(struct zte_nppt *np,
 	case ZTE_NPU_WAN_OP_SYNC:
 		if (eth->multi_port_mode) {
 			unsigned long new_mask = 0;
+			bool saw_usb = false;
 			int first_err = 0;
 			unsigned int i;
 
 			for (i = 0; i < req->count; i++) {
+				struct net_device *ndev;
 				u8 hw_port = 0;
 				int r;
+
+				if (strnlen(req->ifnames[i], IFNAMSIZ) == IFNAMSIZ) {
+					if (!first_err)
+						first_err = -EINVAL;
+					continue;
+				}
+				ndev = dev_get_by_name(&init_net, req->ifnames[i]);
+				if (ndev) {
+					bool usb = zx279133_usb_dev_owned(eth, ndev) ||
+						   (zx279133_usb_is_candidate_dev(ndev) &&
+						    zx279133_usb_smac0_available(eth));
+					bool bridged = netif_is_bridge_port(ndev);
+
+					dev_put(ndev);
+					if (usb) {
+						if (bridged) {
+							if (!first_err)
+								first_err = -EBUSY;
+						} else {
+							saw_usb = true;
+						}
+						continue;
+					}
+				}
 
 				r = zx279133_wan_resolve_hw_port(
 					eth, req->ifnames[i], true, &hw_port);
@@ -3734,7 +3854,7 @@ int zte_nppt_sync_wan_ports(struct zte_nppt *np,
 			 * clearing existing WAN roles so the dataplane is not
 			 * dropped to an empty wan_mask.
 			 */
-			if (req->count > 0 && !new_mask && first_err) {
+			if (req->count > 0 && !new_mask && !saw_usb && first_err) {
 				ret = first_err;
 			} else {
 				ret = zx279133_multi_port_wan_sync_mask(
@@ -4037,6 +4157,12 @@ static ssize_t wan_ports_show(struct device *dev,
 		    (wan_mask & BIT(zx279133_pon_hw_port(eth))))
 			n += sysfs_emit_at(buf, n, "%s ",
 					   pon ? pon->name : "pon");
+		rcu_read_lock();
+		ndev = rcu_dereference(eth->usb.usb_ndev);
+		if (ndev && zx279133_usb_dev_owned(eth, ndev) &&
+		    !netif_is_bridge_port(ndev))
+			n += sysfs_emit_at(buf, n, "%s ", ndev->name);
+		rcu_read_unlock();
 		if (eth->ndev && (wan_mask & BIT(eth->primary_hw_port)))
 			n += sysfs_emit_at(buf, n, "%s ", eth->ndev->name);
 		for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
@@ -4091,6 +4217,14 @@ static ssize_t wan_ports_store(struct device *dev,
 		struct net_device *base_dev = NULL;
 		u8 hw_port = 0;
 
+		if (zx279133_usb_dev_owned(eth, ndev) ||
+		    (zx279133_usb_is_candidate_dev(ndev) &&
+		     zx279133_usb_smac0_available(eth))) {
+			bool bridged = netif_is_bridge_port(ndev);
+
+			dev_put(ndev);
+			return (wan && bridged) ? -EBUSY : count;
+		}
 		ret = zx279133_multi_dev_hw_port(eth, ndev, &hw_port, &base_dev);
 		if (!ret && wan && base_dev != READ_ONCE(eth->pon_ndev) &&
 		    (netif_is_bridge_port(ndev) ||

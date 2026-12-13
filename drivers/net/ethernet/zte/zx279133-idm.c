@@ -1097,6 +1097,7 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
 		bool lan_source;
 		bool valid_dma;
 		bool xdp_ran = false;
+		bool usb_frame;
 
 		desc = eth->rx_descs + queue * ZX279133_IDM_RX_RING_SIZE +
 			desc_index;
@@ -1108,6 +1109,9 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
 		eth->rx_cons[queue] = (eth->rx_cons[queue] + 1) &
 					      (ZX279133_IDM_RX_RING_SIZE - 1);
 		dma_rmb();
+		usb_frame = (le32_to_cpu(READ_ONCE(desc->metadata[3])) &
+			     ZX279133_PPU_META3_USB_MASK) ==
+			    ZX279133_PPU_META3_USB_MAGIC;
 		valid_dma = eth->xsk_pool ||
 			    (dma >= ZX279133_IDM_RX_PAYLOAD_OFFSET &&
 			     IS_ALIGNED(dma - ZX279133_IDM_RX_PAYLOAD_OFFSET,
@@ -1265,7 +1269,7 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
 			xsk_buff_set_size(xdp, len);
 			xsk_buff_dma_sync_for_cpu(xdp);
 			data = xdp->data;
-			if (!lan_source &&
+			if (!lan_source && !usb_frame &&
 			    ((word1 >> 16) & 0x3fU) < ZX279133_WIFI_VPORT_BASE)
 				xdp_prog = rcu_dereference_bh(eth->xdp_prog);
 			if (xdp_prog) {
@@ -1352,7 +1356,7 @@ xsk_recycle:
 		zx279133_idm_rx_prefetch_payload(page);
 		data = page_address(page) + ZX279133_IDM_RX_PAYLOAD_OFFSET;
 
-		if (!lan_source &&
+		if (!lan_source && !usb_frame &&
 		    ((word1 >> 16) & 0x3fU) < ZX279133_WIFI_VPORT_BASE) {
 			struct bpf_prog *xdp_prog =
 				rcu_dereference_bh(eth->xdp_prog);
@@ -1443,11 +1447,11 @@ xsk_recycle:
 				    (eth->woe_ext_desc_32b &&
 				     ((src_wifi >= 49U && src_wifi <= 54U) ||
 				      (src_wifi >= ZX279133_WIFI_VPORT_BASE &&
-				       src_wifi <= ZX279133_WIFI_VPORT_MAX))))
+				       src_wifi <= ZX279133_WIFI_DYN_VPORT_MAX))))
 					skip_tun_wifi = true;
 			}
 
-			if (!xdp_ran && tun_ctx && !skip_tun_wifi &&
+			if (!xdp_ran && tun_ctx && !skip_tun_wifi && !usb_frame &&
 			    zx279133_idm_rx_try_tun(eth, tun_ctx, secondary,
 						    queue, page, data, len,
 						    word1, desc, stats))
@@ -1493,6 +1497,16 @@ deliver_skb:
 				READ_ONCE(eth->wifi_woe_hw_active) ||
 				READ_ONCE(eth->wifi_woe_ppu_armed) ||
 				rcu_access_pointer(eth->woe_rx_client) != NULL);
+
+			if (unlikely(usb_frame)) {
+				if (READ_ONCE(eth->usb.smac0_active)) {
+					zx279133_usb_idm_egress_xmit(eth, skb);
+				} else {
+					atomic64_inc(&eth->usb.dn_drop);
+					dev_kfree_skb_any(skb);
+				}
+				goto release_desc;
+			}
 
 			if (static_branch_unlikely(&zte_wifi_offload_needed_key) ||
 			    woe_active) {
@@ -1610,8 +1624,21 @@ deliver_skb:
 				goto release_desc;
 			}
 
-			if (source_port >= ZX279133_WIFI_VPORT_BASE &&
-			    source_port <= ZX279133_WIFI_VPORT_MAX) {
+			if (source_port == ZX279133_USB_WAN_VPORT) {
+				struct zx279133_wifi_slot *uslot =
+					&eth->wifi_slots[ZX279133_USB_WAN_VPORT -
+							 ZX279133_WIFI_VPORT_BASE];
+
+				rx_ndev = rcu_dereference_bh(eth->usb.usb_ndev);
+				if (!rx_ndev || !netif_running(rx_ndev) ||
+				    !READ_ONCE(eth->usb.smac0_active)) {
+					dev_kfree_skb_any(skb);
+					goto release_desc;
+				}
+				skb->zte_wifi_punted = 1;
+				atomic64_inc(&uslot->up_punt_packets);
+			} else if (source_port >= ZX279133_WIFI_VPORT_BASE &&
+				   source_port <= ZX279133_WIFI_DYN_VPORT_MAX) {
 				if (eth->woe_ext_desc_32b) {
 					if (!zx279133_qca_woe_rx_copy(eth, napi,
 								      desc, skb))
@@ -1744,7 +1771,8 @@ deliver_skb:
 							       skb);
 			skb->protocol = eth_type_trans(skb, rx_ndev);
 			napi_gro_receive(napi, skb);
-			dev_sw_netstats_rx_add(rx_ndev, len);
+			if (source_port < ZX279133_WIFI_VPORT_BASE && rx_ndev->tstats)
+				dev_sw_netstats_rx_add(rx_ndev, len);
 		}
 		goto release_desc;
 
@@ -2934,6 +2962,96 @@ int zx279133_idm_omci_xmit_ppu(struct zx279133_eth *eth, const void *data,
 }
 EXPORT_SYMBOL_GPL(zx279133_idm_omci_xmit_ppu);
 
+int zx279133_idm_usb_smac0_xmit(struct zx279133_eth *eth,
+				struct sk_buff *skb, u8 hw_q)
+{
+	unsigned int queue = raw_smp_processor_id() % ZX279133_CPU_TX_QUEUES;
+	struct zx279133_tx_ring *tx;
+	struct zx279133_idm_desc *desc;
+	struct zx279133_tx_slot *slot;
+	bool arm_reclaim;
+	dma_addr_t dma;
+	u16 producer;
+	int ret;
+
+	if (!eth || !skb || skb->len < ETH_HLEN || skb_is_gso(skb))
+		return -EINVAL;
+	if (skb->len > ZX279133_IDM_RX_FRAME_LIMIT)
+		return -EMSGSIZE;
+	if (!READ_ONCE(eth->usb.smac0_active))
+		return -ENETDOWN;
+	ret = skb_linearize(skb);
+	if (ret)
+		return ret;
+	if (skb->ip_summed == CHECKSUM_PARTIAL) {
+		if (skb_cloned(skb)) {
+			ret = pskb_expand_head(skb, 0, 0, GFP_ATOMIC);
+			if (ret)
+				return ret;
+		}
+		ret = skb_checksum_help(skb);
+		if (ret)
+			return ret;
+	}
+	if (skb->len < ETH_ZLEN) {
+		unsigned int pad = ETH_ZLEN - skb->len;
+
+		if (skb_cloned(skb) || skb_tailroom(skb) < pad) {
+			ret = pskb_expand_head(skb, 0, pad, GFP_ATOMIC);
+			if (ret)
+				return ret;
+		}
+		memset(__skb_put(skb, pad), 0, pad);
+	}
+	dma = dma_map_single(eth->dev, skb->data, skb->len, DMA_TO_DEVICE);
+	if (dma_mapping_error(eth->dev, dma))
+		return -ENOMEM;
+
+	tx = &eth->tx[queue];
+	spin_lock_bh(&eth->tx_lock);
+	ret = -ENETDOWN;
+	if (!eth->tx_prepared || READ_ONCE(eth->tx_stopping) ||
+	    !READ_ONCE(eth->usb.smac0_active))
+		goto unmap;
+	if (tx->pending >= ZX279133_IDM_TX_DEPTH - 1)
+		zx279133_idm_tx_reclaim_queue_locked(eth, queue);
+	ret = -EBUSY;
+	if (tx->pending >= ZX279133_IDM_TX_DEPTH - 1) {
+		zx279133_idm_tx_flush_queue_locked(eth, queue);
+		goto unmap;
+	}
+	producer = tx->producer;
+	desc = eth->tx_descs + (ZX279133_IDM_CPU_TX_FIRST + queue) *
+	       ZX279133_IDM_TX_DEPTH + producer;
+	slot = &tx->slots[producer];
+	memset(desc, 0, sizeof(*desc));
+	desc->address = cpu_to_le32(lower_32_bits(dma));
+	desc->length_flags = cpu_to_le32((skb->len << 1) |
+					 ((zx279133_tx_selector & 0xffU) << 24));
+	desc->metadata[0] = cpu_to_le32(ZX279133_IDM_TX_CONTROL | (1U << 16));
+	desc->metadata[4] = cpu_to_le32(0x08000000U | ((u32)(hw_q & 7U) << 16));
+	slot->skb = skb;
+	slot->ndev = NULL;
+	slot->dma = dma;
+	slot->len = skb->len;
+	slot->dma_mapped = true;
+	arm_reclaim = !tx->pending;
+	tx->producer = (producer + 1) & (ZX279133_IDM_TX_DEPTH - 1);
+	tx->pending++;
+	tx->notify_pending++;
+	zx279133_idm_tx_flush_queue_locked(eth, queue);
+	spin_unlock_bh(&eth->tx_lock);
+	if (arm_reclaim)
+		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
+				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
+	return 0;
+
+unmap:
+	spin_unlock_bh(&eth->tx_lock);
+	dma_unmap_single(eth->dev, dma, skb->len, DMA_TO_DEVICE);
+	return ret;
+}
+
 int zx279133_idm_wifi_xmit_ppu(struct zx279133_eth *eth, struct sk_buff *skb,
 			       u8 vport)
 {
@@ -2980,7 +3098,12 @@ int zx279133_idm_wifi_xmit_ppu(struct zx279133_eth *eth, struct sk_buff *skb,
 	desc->metadata[0] = cpu_to_le32(ZX279133_IDM_TX_CONTROL);
 	desc->metadata[1] = cpu_to_le32(ZX279133_IDM_TX_META1_WIFI_UP |
 					((u32)(vport & 0x3fU) << 16));
-	desc->metadata[4] = cpu_to_le32(0x08000000U);
+	if (vport == ZX279133_USB_WAN_VPORT &&
+	    READ_ONCE(eth->usb.smac0_active))
+		desc->metadata[4] = cpu_to_le32(ZX279133_IDM_TX_META4_USB_DN |
+						((u32)vport << 16));
+	else
+		desc->metadata[4] = cpu_to_le32(0x08000000U);
 
 	slot->skb = skb;
 	slot->ndev = NULL;

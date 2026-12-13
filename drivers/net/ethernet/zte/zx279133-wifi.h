@@ -13,7 +13,10 @@ struct seq_file;
 
 /* Hardware SPA & SDT 6 WiFi logical ports: 16..47 (32 vports) */
 #define ZX279133_WIFI_VPORT_BASE	16U
+#define ZX279133_WIFI_DYN_VPORT_MAX	46U
+#define ZX279133_USB_WAN_VPORT		47U
 #define ZX279133_WIFI_VPORT_MAX		47U
+#define ZX279133_WIFI_DYN_VPORT_COUNT	31U
 #define ZX279133_WIFI_VPORT_COUNT	32U
 #define ZX279133_WIFI_MAX_WCIDS		1024U
 #define ZX279133_WIFI_MAX_STA_SLOTS	148U /* SDT 0x67: 1200/8 = 150 (148..149 MC/BC) */
@@ -115,6 +118,7 @@ struct zx279133_wifi_slot {
 	bool explicit_reg;
 	bool up;
 	bool is_wan;
+	bool is_usb;
 	bool hw_programmed;
 	bool isolate;
 	bool hairpin_cpu;
@@ -135,6 +139,13 @@ struct zx279133_wifi_slot {
 };
 
 int zx279133_wifi_init(struct zx279133_eth *eth);
+int zx279133_wifi_bind_usb_vport(struct zx279133_eth *eth,
+				 struct net_device *ndev, u8 *vport);
+void zx279133_wifi_unbind_usb_vport(struct zx279133_eth *eth,
+				    struct net_device *ndev);
+void zx279133_wifi_set_usb_slot_up(struct zx279133_eth *eth, bool up);
+void zx279133_wifi_sync_usb_ifname(struct zx279133_eth *eth,
+				   struct net_device *ndev);
 void zx279133_wifi_hw_reprogram_locked(struct zx279133_eth *eth);
 int zx279133_wifi_dev_vport(const struct zx279133_eth *eth,
 			    const struct net_device *dev,

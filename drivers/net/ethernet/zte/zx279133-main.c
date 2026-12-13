@@ -283,6 +283,9 @@ int zx279133_hardware_prepare(struct zx279133_eth *eth)
 	}
 	zx279133_xmac_stats_start(eth);
 	zx279133_ptp_start(eth);
+	ret = zx279133_usb_on_hw_prepare_locked(eth);
+	if (ret)
+		dev_warn(eth->dev, "USB SMAC0 resume failed: %d\n", ret);
 	if (eth->multi_port_mode)
 		zx279133_wan_port_schedule_sync(eth);
 
@@ -312,6 +315,7 @@ void zx279133_hardware_unprepare(struct zx279133_eth *eth)
 	zx279133_ptp_stop(eth);
 	zx279133_xmac_set_enabled(eth, false);
 	zx279133_flow_offload_flush(eth);
+	zx279133_usb_on_hw_unprepare_locked(eth);
 	if (READ_ONCE(eth->ppu_sqm_ext_active))
 		(void)zx279133_ppu_sqm_hooks_set(eth, false);
 	zx279133_qos_stop(eth);
@@ -961,7 +965,8 @@ static bool zx279133_netdev_is_owned_port_or_bridge(const struct zx279133_eth *e
 	if (netif_is_bridge_master(base))
 		return true;
 	if (base == eth->ndev || base == eth->lan_ndev ||
-	    base == READ_ONCE(eth->pon_ndev))
+	    base == READ_ONCE(eth->pon_ndev) ||
+	    zx279133_usb_dev_owned(eth, base))
 		return true;
 	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
 		if (READ_ONCE(eth->phys_ports[i].ndev) == base)
@@ -2133,6 +2138,10 @@ static int zx279133_eth_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "failed to register companion mini-OLT netdev\n");
+
+	ret = zx279133_usb_init(eth);
+	if (ret)
+		dev_warn(dev, "USB WAN offload init skipped: %d\n", ret);
 
 	/* An active child datapath owns its own independent clock reference. */
 	devm_release_action(dev, zx279133_probe_clocks_disable, eth);

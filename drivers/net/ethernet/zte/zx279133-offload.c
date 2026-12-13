@@ -248,6 +248,7 @@ struct zx279133_stat_group;
 
 struct zx279133_flow_entry {
 	struct zx279133_stat_group *stat_group;
+	bool rx_counted;
 #ifdef CONFIG_DEBUG_FS
 	unsigned long debug_cookie;
 	u64 debug_generation;
@@ -1472,7 +1473,7 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 		spec->wifi_sqm_qos = spec->multi_port &&
 				     (*egress == ZX279133_FLOW_PORT_LAN ||
 				      spec->wan_egress_ssch) &&
-				     *gemport >= 16U && *gemport <= 47U &&
+				     *gemport >= 16U && *gemport <= 46U &&
 				     zte_nppt_qos_split_enabled(offload->np);
 	}
 	if (*pppoe_sid && *ingress != ZX279133_FLOW_PORT_LAN) {
@@ -2366,6 +2367,8 @@ static int zx279133_flow_replace(struct zx279133_flow_offload *offload,
 			true);
 	__module_get(THIS_MODULE);
 	entry->module_pinned = true;
+	entry->rx_counted = true;
+	zte_nppt_rx_flow_get(offload->np);
 	zx279133_clients_sync(offload);
 	mutex_unlock(&offload->lock);
 	return 0;
@@ -2522,6 +2525,10 @@ static int zx279133_flow_entry_remove(struct zx279133_flow_offload *offload,
 	zte_nppt_wanid_put(offload->np, entry->wanid, entry->nat_users);
 	if (zte_nppt_host_put(offload->np, entry->host))
 		dev_warn(offload->dev, "Host deletion failed; npu retained the slot\n");
+	if (entry->rx_counted) {
+		entry->rx_counted = false;
+		zte_nppt_rx_flow_put(offload->np);
+	}
 	if (retire) {
 		/* Only cookie, identity and the final delta survive; no HW resources. */
 		entry->host = NULL;
@@ -2777,8 +2784,8 @@ static int zx279133_flow_setup_block_ext(struct zx279133_flow_offload *offload,
 	struct flow_block_cb *block_cb;
 	flow_setup_cb_t *cb = zx279133_flow_block_cb;
 
-	if ((!tc_can_offload(ndev) &&
-	     !zte_nppt_is_wifi_dev(offload->np, ndev)) ||
+	if ((f->command != FLOW_BLOCK_UNBIND && !tc_can_offload(ndev) &&
+	     !zte_nppt_is_vport_dev(offload->np, ndev)) ||
 	    f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
 		return -EOPNOTSUPP;
 	f->driver_block_list = &offload->block_cb_list;
@@ -2866,17 +2873,36 @@ static int zx279133_offload_indr_setup_cb(
 	void (*cleanup)(struct flow_block_cb *block_cb))
 {
 	struct zx279133_flow_offload *offload, *target = NULL;
+	struct flow_block_offload *block_offload = type_data;
+	struct flow_block_cb *block_cb;
+	bool bound;
 	int ret;
 
 	(void)sch;
 	(void)cb_priv;
-	if (!ndev || (type != TC_SETUP_FT && type != TC_SETUP_BLOCK))
+	if (!ndev || !block_offload ||
+	    (type != TC_SETUP_FT && type != TC_SETUP_BLOCK))
 		return -EOPNOTSUPP;
 
 	mutex_lock(&zx279133_offload_instances_lock);
 	list_for_each_entry(offload, &zx279133_offload_instances, instance_node) {
+		bound = false;
+		if (block_offload->command == FLOW_BLOCK_UNBIND) {
+			mutex_lock(&offload->lock);
+			list_for_each_entry(block_cb, &offload->block_cb_list,
+					    driver_list) {
+				struct zx279133_flow_block *block = block_cb->cb_priv;
+
+				if (block->ndev == ndev &&
+				    block->fblock == block_offload->block) {
+					bound = true;
+					break;
+				}
+			}
+			mutex_unlock(&offload->lock);
+		}
 		if (!READ_ONCE(offload->detached) &&
-		    zte_nppt_is_wifi_dev(offload->np, ndev)) {
+		    (bound || zte_nppt_is_vport_dev(offload->np, ndev))) {
 			kref_get(&offload->ref);
 			target = offload;
 			break;
@@ -3297,7 +3323,7 @@ static void zx279133_offload_recalc_queues_locked(
 					(new_spec.egress == ZX279133_FLOW_PORT_LAN ||
 					 new_spec.wan_egress_ssch) &&
 					new_spec.gemport >= 16U &&
-					new_spec.gemport <= 47U && split;
+					new_spec.gemport <= 46U && split;
 		if (!split || !entry->spec.data.prio_explicit) {
 			new_spec.data.prio_explicit = false;
 			new_spec.data.egress_queue = zx279133_sqm_queue(
