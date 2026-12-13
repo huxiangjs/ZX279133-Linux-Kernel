@@ -1023,6 +1023,7 @@ struct zx279133_eth {
 	bool zx201_tagging;
 	bool companion_miniolt;
 	struct net_device __rcu *miniolt_ndev;
+	struct net_device __rcu *companion_lan_ndev;
 	u8 primary_xmac_index;
 	u8 primary_hw_port;
 	struct zx279133_phys_port phys_ports[ZX279133_MAX_PHYS_PORTS];
@@ -1667,6 +1668,7 @@ void zx279133_hardware_unprepare(struct zx279133_eth *eth);
 void zx279133_shutdown(struct zx279133_eth *eth);
 void zx279133_miniolt_update_carrier(struct zx279133_eth *eth);
 int zx279133_miniolt_register(struct zx279133_eth *eth);
+int zx279133_companion_lan_register(struct zx279133_eth *eth);
 extern const struct ethtool_ops zx279133_ethtool_ops;
 extern const struct net_device_ops zx279133_netdev_ops;
 extern const struct zx279133_lan_service_ops zx279133_lan_service_ops;

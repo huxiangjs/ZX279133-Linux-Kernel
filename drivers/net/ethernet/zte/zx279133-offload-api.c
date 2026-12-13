@@ -542,7 +542,8 @@ static int zx279133_multi_dev_hw_port(struct zx279133_eth *eth,
 		return -ENODEV;
 	for (depth = 0; cur && is_vlan_dev(cur) && depth < 4; depth++)
 		cur = vlan_dev_real_dev(cur);
-	if (cur == eth->ndev) {
+	if (cur == eth->ndev ||
+	    cur == rcu_access_pointer(eth->companion_lan_ndev)) {
 		*hw_port = eth->primary_hw_port;
 		if (base_dev)
 			*base_dev = cur;
@@ -612,7 +613,9 @@ bool zx279133_nppt_dev_owned(struct zte_nppt *np, struct net_device *dev)
 	} else if (is_vlan_dev(dev)) {
 		dev = vlan_dev_real_dev(dev);
 	}
-	if (dev == eth->ndev || dev == eth->lan_ndev ||
+	if (dev == eth->ndev ||
+	    dev == rcu_access_pointer(eth->companion_lan_ndev) ||
+	    dev == eth->lan_ndev ||
 	    dev == READ_ONCE(eth->pon_ndev))
 		return true;
 	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++)
@@ -781,7 +784,9 @@ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
 			*gemport = 0;
 			return ZX279133_FLOW_PORT_NONE;
 		}
-		if (eth->zx201_tagging && base_dev == eth->ndev)
+		if (eth->zx201_tagging &&
+		    (base_dev == eth->ndev ||
+		     base_dev == rcu_access_pointer(eth->companion_lan_ndev)))
 			*gemport = ZX279133_ZX201_UNI_PORT;
 		/* All direct Ethernet WAN ports egress via SSCH (8 queues) */
 		if (role == ZX279133_FLOW_PORT_WAN && pon_tcont)
@@ -2966,7 +2971,9 @@ bool zx279133_nppt_l2br_resolve_port(struct zte_nppt *np, int br_ifindex,
 		   hw_port < ARRAY_SIZE(snap.lan_subif_idx) &&
 		   !snap.lan_subif_idx[hw_port] &&
 		   (snap.lan_port_mask & BIT(hw_port))) {
-		*npu_port = (eth->zx201_tagging && base_dev == eth->ndev) ?
+		*npu_port = (eth->zx201_tagging &&
+			     (base_dev == eth->ndev ||
+			      base_dev == rcu_access_pointer(eth->companion_lan_ndev))) ?
 			    ZX279133_ZX201_UNI_PORT : hw_port;
 		*br_bit = (u8)BIT(match_k);
 		ok = true;
@@ -2982,7 +2989,8 @@ bool zx279133_nppt_l2br_resolve_port(struct zte_nppt *np, int br_ifindex,
 		    (snap.lan_tag_mask & BIT(hw_port)) &&
 		    snap.lan_subif_idx[hw_port] == port_ifindex) {
 			*npu_port = (eth->zx201_tagging &&
-				     base_dev == eth->ndev) ?
+				     (base_dev == eth->ndev ||
+				      base_dev == rcu_access_pointer(eth->companion_lan_ndev))) ?
 				    ZX279133_ZX201_UNI_PORT : hw_port;
 			*br_bit = (u8)BIT(match_k);
 			ok = true;
@@ -3645,10 +3653,14 @@ static void zx279133_collect_active_wan_ports(struct zx279133_eth *eth,
 			if (eth->ndev &&
 			    (wan_mask & BIT(eth->primary_hw_port)) &&
 			    ((pass == 0) == (eth->primary_hw_port == active_wan)) &&
-			    req->active_count < ZTE_NPU_WAN_MAX_PORTS)
+			    req->active_count < ZTE_NPU_WAN_MAX_PORTS) {
+				rcu_read_lock();
+				ndev = rcu_dereference(eth->companion_lan_ndev);
 				strscpy(req->active_ifnames[req->active_count++],
-					eth->ndev->name,
+					ndev ? ndev->name : eth->ndev->name,
 					sizeof(req->active_ifnames[0]));
+				rcu_read_unlock();
+			}
 			for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
 				ndev = eth->phys_ports[i].ndev;
 				if (ndev &&
@@ -4175,8 +4187,13 @@ static ssize_t wan_ports_show(struct device *dev,
 		    !netif_is_bridge_port(ndev))
 			n += sysfs_emit_at(buf, n, "%s ", ndev->name);
 		rcu_read_unlock();
-		if (eth->ndev && (wan_mask & BIT(eth->primary_hw_port)))
-			n += sysfs_emit_at(buf, n, "%s ", eth->ndev->name);
+		if (eth->ndev && (wan_mask & BIT(eth->primary_hw_port))) {
+			rcu_read_lock();
+			ndev = rcu_dereference(eth->companion_lan_ndev);
+			n += sysfs_emit_at(buf, n, "%s ",
+					   ndev ? ndev->name : eth->ndev->name);
+			rcu_read_unlock();
+		}
 		for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
 			ndev = eth->phys_ports[i].ndev;
 			if (ndev && (wan_mask & BIT(eth->phys_ports[i].hw_port)))

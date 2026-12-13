@@ -1618,6 +1618,7 @@ deliver_skb:
 			}
 
 			bool zx201_sw_stripped = false;
+			bool companion_rcu_held = false;
 
 			if (source_port >= 49U && source_port <= 54U) {
 				dev_kfree_skb_any(skb);
@@ -1680,7 +1681,43 @@ deliver_skb:
 					rcu_read_unlock();
 					goto release_desc;
 				}
-				if (source_port == eth->primary_hw_port || zx201_rx) {
+				/* 57 = vendor UNI7 (2.5G RJ45), plus pre-D19 SPA traps on
+				 * primary_hw_port carrying 0x0703 VID 0. 58 is the 9132
+				 * peer-link port and must not be stolen here.
+				 */
+				if ((source_port == ZX279133_ZX201_UNI_PORT ||
+				     (eth->zx201_tagging &&
+				      source_port == eth->primary_hw_port &&
+				      skb->len >= VLAN_ETH_HLEN &&
+				      get_unaligned_be16(skb->data + 2 * ETH_ALEN) ==
+				      ZX279133_ZX201_TAG_TPID &&
+				      !(get_unaligned_be16(skb->data + 2 * ETH_ALEN + 2) &
+					VLAN_VID_MASK))) &&
+				    rcu_access_pointer(eth->companion_lan_ndev) &&
+				    !(skb->len >= VLAN_ETH_HLEN &&
+				      get_unaligned_be16(skb->data + 2 * ETH_ALEN) ==
+				      ZX279133_ZX201_OMCI_TPID)) {
+					struct net_device *cndev;
+
+					rcu_read_lock();
+					cndev = rcu_dereference(eth->companion_lan_ndev);
+					if (!cndev || !netif_running(cndev)) {
+						rcu_read_unlock();
+						dev_kfree_skb_any(skb);
+						goto release_desc;
+					}
+					if (skb->len >= VLAN_ETH_HLEN &&
+					    get_unaligned_be16(skb->data + 2 * ETH_ALEN) ==
+					    ZX279133_ZX201_TAG_TPID) {
+						memmove(skb->data + ZX279133_ZX201_TAG_LEN,
+							skb->data, 2 * ETH_ALEN);
+						skb_pull(skb, ZX279133_ZX201_TAG_LEN);
+						zx201_sw_stripped = true;
+					}
+					len = skb->len;
+					rx_ndev = cndev;
+					companion_rcu_held = true;
+				} else if (source_port == eth->primary_hw_port || zx201_rx) {
 					rx_ndev = eth->ndev;
 					if (zx201_rx && skb->len >= VLAN_ETH_HLEN &&
 					    get_unaligned_be16(skb->data + 2 * ETH_ALEN) ==
@@ -1716,6 +1753,8 @@ deliver_skb:
 				if (!rx_ndev || !netif_running(rx_ndev)) {
 					if (rx_ndev)
 						zx279133_stats_rx_dropped(eth, rx_ndev);
+					if (companion_rcu_held)
+						rcu_read_unlock();
 					dev_kfree_skb_any(skb);
 					goto release_desc;
 				}
@@ -1771,8 +1810,12 @@ deliver_skb:
 							       skb);
 			skb->protocol = eth_type_trans(skb, rx_ndev);
 			napi_gro_receive(napi, skb);
-			if (source_port < ZX279133_WIFI_VPORT_BASE && rx_ndev->tstats)
+			if ((source_port < ZX279133_WIFI_VPORT_BASE ||
+			     companion_rcu_held) &&
+			    rx_ndev->tstats)
 				dev_sw_netstats_rx_add(rx_ndev, len);
+			if (companion_rcu_held)
+				rcu_read_unlock();
 		}
 		goto release_desc;
 

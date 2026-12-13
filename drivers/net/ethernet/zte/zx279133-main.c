@@ -2137,10 +2137,25 @@ static int zx279133_eth_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret,
 				     "failed to populate LAN child devices\n");
 
+	ret = zx279133_companion_lan_register(eth);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "failed to register companion LAN netdev\n");
+
 	ret = zx279133_miniolt_register(eth);
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "failed to register companion mini-OLT netdev\n");
+
+	/* The companion LAN netdev carries the user traffic; the SoC XMAC0
+	 * conduit must stay up to keep the shared datapath rings alive.
+	 */
+	if (rcu_access_pointer(eth->companion_lan_ndev)) {
+		rtnl_lock();
+		if (dev_open(eth->ndev, NULL))
+			dev_warn(dev, "failed to bring up the LAN conduit\n");
+		rtnl_unlock();
+	}
 
 	ret = zx279133_usb_init(eth);
 	if (ret)
