@@ -256,6 +256,7 @@ int zx279133_hardware_prepare(struct zx279133_eth *eth)
 		goto err_route_off;
 	eth->serdes_powered = true;
 	eth->serdes_interface = eth->host_interface;
+	eth->serdes_rearm_needed = false;
 	usleep_range(2000, 2500);
 	eth->hardware_prepared = true;
 	zx279133_wifi_hw_reprogram_locked(eth);
@@ -327,6 +328,7 @@ void zx279133_hardware_unprepare(struct zx279133_eth *eth)
 	} else {
 		eth->serdes_powered = false;
 		eth->serdes_interface = PHY_INTERFACE_MODE_NA;
+		eth->serdes_rearm_needed = false;
 	}
 	zx279133_wifi_hw_quiesce_locked(eth);
 	zx279133_route_set(eth, false);

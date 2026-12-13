@@ -1226,6 +1226,7 @@ struct zx279133_eth {
 	bool epon_usch_quiesced;
 	bool epon_1g_cap_applied;
 	bool serdes_powered;
+	bool serdes_rearm_needed;
 	bool np_reset_prepared;
 	bool greg_prepared;
 	bool dma_prepared;
