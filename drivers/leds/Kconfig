@@ -1042,6 +1042,19 @@ config LEDS_ACER_A500
 	  This option enables support for the Power Button LED of
 	  Acer Iconia Tab A500.
 
+config LEDS_ZX279133_SR
+	tristate "ZTE ZX279133 front-panel shift-register LEDs"
+	depends on LEDS_CLASS && GPIOLIB
+	help
+	  Some ZTE ZX279133 boards drive their front-panel LEDs through a
+	  serial shift register rather than individual GPIOs.  This driver
+	  shifts the LED bitmap out over DATA/CLK/LATCH (plus optional OE)
+	  GPIOs and exposes each DT-declared bit as a standard LED class
+	  device.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called leds-zx279133-sr.
+
 source "drivers/leds/blink/Kconfig"
 
 comment "Flash and Torch LED drivers"
