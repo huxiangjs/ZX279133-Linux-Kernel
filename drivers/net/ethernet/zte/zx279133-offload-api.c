@@ -13,8 +13,10 @@
 #include <linux/debugfs.h>
 #include <linux/kref.h>
 #include <linux/ktime.h>
+#include <linux/rtnetlink.h>
 #include <linux/rwsem.h>
 #include <linux/zte_nppt_offload.h>
+#include <uapi/linux/zte_npu_ctl.h>
 #include <net/dsa.h>
 #include <net/dsa_zx279133_rtl8372n.h>
 #include "zx279133.h"
@@ -44,6 +46,8 @@ struct zte_nppt {
 	/* Serializes external transactions against supplier destruction. */
 	struct mutex access;
 	struct rw_semaphore driver_lock;
+	/* Serializes long-running unlocked-access operations against devm teardown. */
+	struct rw_semaphore eth_lock;
 	struct zx279133_eth *eth;
 	struct device *dev;
 	const struct zte_nppt_client_ops *ops;
@@ -3192,6 +3196,456 @@ int zte_nppt_native_invlan_set(struct zte_nppt *np,
 }
 EXPORT_SYMBOL_GPL(zte_nppt_native_invlan_set);
 
+static void zx279133_collect_active_wan_ports(struct zx279133_eth *eth,
+					      struct zte_npu_wan_ports_req *req)
+{
+	unsigned long wan_vports;
+	struct net_device *ndev;
+	u16 vid;
+
+	req->active_count = 0;
+	memset(req->active_ifnames, 0, sizeof(req->active_ifnames));
+	req->has_pon_port = eth->has_pon_port ? 1U : 0U;
+
+	if (eth->multi_port_mode) {
+		unsigned long wan_mask = READ_ONCE(eth->multi_wan_ports);
+		u8 active_wan = zx279133_multi_active_wan_port(eth);
+		struct net_device *pon = READ_ONCE(eth->pon_ndev);
+		unsigned int pass, i;
+
+		if (eth->has_pon_port &&
+		    (wan_mask & BIT(zx279133_pon_hw_port(eth))) &&
+		    req->active_count < ZTE_NPU_WAN_MAX_PORTS)
+			strscpy(req->active_ifnames[req->active_count++],
+				pon ? pon->name : "pon",
+				sizeof(req->active_ifnames[0]));
+		for (pass = 0; pass < 2; pass++) {
+			if (eth->ndev &&
+			    (wan_mask & BIT(eth->primary_hw_port)) &&
+			    ((pass == 0) == (eth->primary_hw_port == active_wan)) &&
+			    req->active_count < ZTE_NPU_WAN_MAX_PORTS)
+				strscpy(req->active_ifnames[req->active_count++],
+					eth->ndev->name,
+					sizeof(req->active_ifnames[0]));
+			for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
+				ndev = eth->phys_ports[i].ndev;
+				if (ndev &&
+				    (wan_mask & BIT(eth->phys_ports[i].hw_port)) &&
+				    ((pass == 0) == (eth->phys_ports[i].hw_port == active_wan)) &&
+				    req->active_count < ZTE_NPU_WAN_MAX_PORTS)
+					strscpy(req->active_ifnames[req->active_count++],
+						ndev->name,
+						sizeof(req->active_ifnames[0]));
+			}
+		}
+		return;
+	}
+
+	wan_vports = READ_ONCE(eth->lan_wan_vports);
+	rcu_read_lock();
+	for_each_netdev_rcu(&init_net, ndev) {
+		if (!zx279133_flow_lan_vid(eth, ndev, &vid) &&
+		    (wan_vports & BIT(vid - ZX279133_LAN_TRANSPORT_VID_MIN)) &&
+		    req->active_count < ZTE_NPU_WAN_MAX_PORTS)
+			strscpy(req->active_ifnames[req->active_count++],
+				ndev->name, sizeof(req->active_ifnames[0]));
+	}
+	rcu_read_unlock();
+}
+
+static bool zx279133_wan_req_has_name(const struct zte_npu_wan_ports_req *req,
+				      const char *name)
+{
+	u32 i;
+
+	for (i = 0; i < req->count && i < ZTE_NPU_WAN_MAX_PORTS; i++) {
+		if (!strncmp(req->ifnames[i], name, sizeof(req->ifnames[i])))
+			return true;
+	}
+	return false;
+}
+
+static int zx279133_wan_resolve_hw_port(struct zx279133_eth *eth,
+					const char *raw_name, bool wan,
+					u8 *hw_port_out)
+{
+	struct net_device *ndev, *base_dev = NULL;
+	char name[IFNAMSIZ];
+	size_t nlen;
+	u8 hw_port = 0;
+	int ret;
+
+	nlen = strnlen(raw_name, IFNAMSIZ);
+	if (!nlen || nlen >= sizeof(name))
+		return -EINVAL;
+	memcpy(name, raw_name, nlen);
+	name[nlen] = '\0';
+
+	if (eth->has_pon_port) {
+		char pon_name[IFNAMSIZ];
+		struct net_device *pon;
+
+		rcu_read_lock();
+		pon = READ_ONCE(eth->pon_ndev);
+		strscpy(pon_name, pon ? pon->name : "pon", sizeof(pon_name));
+		rcu_read_unlock();
+
+		if (!strcmp(name, pon_name)) {
+			*hw_port_out = zx279133_pon_hw_port(eth);
+			return 0;
+		}
+	}
+	ndev = dev_get_by_name(&init_net, name);
+	if (!ndev)
+		return -ENODEV;
+	ret = zx279133_multi_dev_hw_port(eth, ndev, &hw_port, &base_dev);
+	if (!ret && wan && base_dev != READ_ONCE(eth->pon_ndev) &&
+	    (netif_is_bridge_port(ndev) ||
+	     (base_dev && netif_is_bridge_port(base_dev))))
+		ret = -EBUSY;
+	dev_put(ndev);
+	if (ret)
+		return ret == -EBUSY ? ret : -EINVAL;
+	*hw_port_out = hw_port;
+	return 0;
+}
+
+static int zx279133_wan_set_single_dev(struct zx279133_eth *eth,
+				       const char *raw_name, bool wan)
+{
+	struct net_device *ndev;
+	char name[IFNAMSIZ];
+	size_t nlen;
+	u16 vid;
+	int ret;
+
+	if (eth->multi_port_mode) {
+		u8 hw_port = 0;
+
+		ret = zx279133_wan_resolve_hw_port(eth, raw_name, wan,
+						   &hw_port);
+		if (ret)
+			return ret;
+		return zx279133_multi_port_wan_set(eth, hw_port, wan);
+	}
+
+	nlen = strnlen(raw_name, IFNAMSIZ);
+	if (!nlen || nlen >= sizeof(name))
+		return -EINVAL;
+	memcpy(name, raw_name, nlen);
+	name[nlen] = '\0';
+
+	ndev = dev_get_by_name(&init_net, name);
+	if (!ndev)
+		return -ENODEV;
+	ret = zx279133_flow_lan_vid(eth, ndev, &vid);
+	if (!ret && wan && netif_is_bridge_port(ndev))
+		ret = -EBUSY;
+	dev_put(ndev);
+	if (ret)
+		return ret == -EBUSY ? ret : -EINVAL;
+	return zx279133_lan_vport_wan_set(eth, vid, wan);
+}
+
+int zte_nppt_sync_wan_ports(struct zte_nppt *np,
+			    struct zte_npu_wan_ports_req *req)
+{
+	struct zx279133_eth *eth;
+	int ret = 0;
+
+	if (!np || !req || req->count > ZTE_NPU_WAN_MAX_PORTS)
+		return -EINVAL;
+	down_read(&np->eth_lock);
+	mutex_lock(&np->access);
+	eth = np->eth;
+	if (!eth || !eth->dev) {
+		mutex_unlock(&np->access);
+		up_read(&np->eth_lock);
+		return -ENODEV;
+	}
+	/*
+	 * Release np->access around netdev lookup and port switching;
+	 * holding np->eth_lock prevents devm teardown from running while
+	 * eth and its netdevs are accessed.
+	 */
+	mutex_unlock(&np->access);
+
+	switch (req->op) {
+	case ZTE_NPU_WAN_OP_GET:
+		break;
+	case ZTE_NPU_WAN_OP_SET_ONE:
+		ret = zx279133_wan_set_single_dev(eth, req->ifnames[0],
+						  !!req->wan_enable);
+		break;
+	case ZTE_NPU_WAN_OP_SYNC:
+		if (eth->multi_port_mode) {
+			unsigned long new_mask = 0;
+			int first_err = 0;
+			unsigned int i;
+
+			for (i = 0; i < req->count; i++) {
+				u8 hw_port = 0;
+				int r;
+
+				r = zx279133_wan_resolve_hw_port(
+					eth, req->ifnames[i], true, &hw_port);
+				if (r) {
+					if (!first_err)
+						first_err = r;
+					continue;
+				}
+				new_mask |= BIT(hw_port);
+			}
+			/*
+			 * If every requested WAN port failed to resolve (e.g.
+			 * transient -EBUSY while leaving br-lan), abort before
+			 * clearing existing WAN roles so the dataplane is not
+			 * dropped to an empty wan_mask.
+			 */
+			if (req->count > 0 && !new_mask && first_err) {
+				ret = first_err;
+			} else {
+				ret = zx279133_multi_port_wan_sync_mask(
+					eth, new_mask);
+				if (!ret && first_err)
+					ret = first_err;
+			}
+		} else {
+			struct {
+				char name[IFNAMSIZ];
+				u16 vid;
+				bool bridged;
+			} dsa_ports[16];
+			unsigned int n = 0, i;
+			struct net_device *ndev;
+			u16 vid;
+
+			rcu_read_lock();
+			for_each_netdev_rcu(&init_net, ndev) {
+				if (!zx279133_flow_lan_vid(eth, ndev, &vid) &&
+				    n < ARRAY_SIZE(dsa_ports)) {
+					strscpy(dsa_ports[n].name, ndev->name,
+						sizeof(dsa_ports[n].name));
+					dsa_ports[n].vid = vid;
+					dsa_ports[n].bridged = netif_is_bridge_port(ndev);
+					n++;
+				}
+			}
+			rcu_read_unlock();
+
+			for (i = 0; i < n; i++) {
+				if (!zx279133_wan_req_has_name(req, dsa_ports[i].name))
+					continue;
+				if (dsa_ports[i].bridged) {
+					if (!ret)
+						ret = -EBUSY;
+					continue;
+				}
+				{
+					int r = zx279133_lan_vport_wan_set(
+						eth, dsa_ports[i].vid, true);
+					if (r && !ret)
+						ret = r;
+				}
+			}
+			for (i = 0; i < n; i++) {
+				if (!zx279133_wan_req_has_name(req, dsa_ports[i].name)) {
+					int r = zx279133_lan_vport_wan_set(
+						eth, dsa_ports[i].vid, false);
+					if (r && !ret)
+						ret = r;
+				}
+			}
+		}
+		break;
+	default:
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	mutex_lock(&np->access);
+	if (np->eth) {
+		req->version = ZTE_NPU_CTL_VERSION;
+		zx279133_collect_active_wan_ports(np->eth, req);
+	} else {
+		ret = -ENODEV;
+	}
+	mutex_unlock(&np->access);
+out_unlock:
+	up_read(&np->eth_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(zte_nppt_sync_wan_ports);
+
+int zte_nppt_tun_op(struct zte_nppt *np, struct zte_npu_tun_op_req *req)
+{
+	struct zx279133_eth *eth;
+	struct zx279133_tun_ctx *ctx;
+	unsigned int g, start;
+	u64 xmit_pkts = 0, xmit_bytes = 0, csum_valid = 0;
+	u64 route_hits = 0, bypass_hits = 0, ring_drops = 0, fallbacks = 0;
+	int ret = 0;
+
+	if (!np || !req)
+		return -EINVAL;
+	if (req->version && req->version != ZTE_NPU_CTL_VERSION)
+		return -EINVAL;
+
+	if (req->op == ZTE_NPU_TUN_OP_SET_CMD) {
+		u32 clen = req->cmd_len;
+		char *kcmd;
+
+		if (req->flags != 0U || req->reserved0 != 0U ||
+		    !clen || clen > ZTE_NPU_TUN_CMD_MAX)
+			return -EINVAL;
+		kcmd = kmalloc(clen, GFP_KERNEL);
+		if (!kcmd)
+			return -ENOMEM;
+		memcpy(kcmd, req->cmd, clen);
+
+		/* Keep rtnl_lock -> np->access -> datapath_lock lock order. */
+		rtnl_lock();
+		mutex_lock(&np->access);
+		eth = np->eth;
+		if (!eth) {
+			mutex_unlock(&np->access);
+			rtnl_unlock();
+			memzero_explicit(kcmd, clen);
+			kfree(kcmd);
+			return -ENODEV;
+		}
+		ret = zx279133_tun_apply_cmd_rtnl(eth, kcmd, clen);
+		rtnl_unlock();
+		memzero_explicit(kcmd, clen);
+		kfree(kcmd);
+		if (ret) {
+			mutex_unlock(&np->access);
+			return ret;
+		}
+	} else if (req->op == ZTE_NPU_TUN_OP_GET) {
+		mutex_lock(&np->access);
+		eth = np->eth;
+		if (!eth) {
+			mutex_unlock(&np->access);
+			return -ENODEV;
+		}
+	} else {
+		return -EINVAL;
+	}
+
+	for (g = 0; g < 2; g++) {
+		struct zx279133_rx_stats *st = &eth->rx_stats[g];
+		u64 p, b, c, r, y, d, f;
+
+		do {
+			start = u64_stats_fetch_begin(&st->syncp);
+			p = u64_stats_read(&st->rx_tun_xmit_packets);
+			b = u64_stats_read(&st->rx_tun_xmit_bytes);
+			c = u64_stats_read(&st->rx_tun_csum_valid);
+			r = u64_stats_read(&st->rx_tun_route_hits);
+			y = u64_stats_read(&st->rx_tun_bypass_hits);
+			d = u64_stats_read(&st->rx_tun_ring_drops);
+			f = u64_stats_read(&st->rx_tun_fallbacks);
+		} while (u64_stats_fetch_retry(&st->syncp, start));
+		xmit_pkts += p;
+		xmit_bytes += b;
+		csum_valid += c;
+		route_hits += r;
+		bypass_hits += y;
+		ring_drops += d;
+		fallbacks += f;
+	}
+
+	mutex_lock(&eth->datapath_lock);
+	rcu_read_lock();
+	ctx = rcu_dereference(eth->tun_ctx);
+	req->version = ZTE_NPU_CTL_VERSION;
+	req->enabled = eth->tun_cfg.enabled ? 1U : 0U;
+	req->active = ctx ? 1U : 0U;
+	req->auto_discover = eth->tun_cfg.auto_discover ? 1U : 0U;
+	req->route_fib = eth->tun_cfg.route_fib ? 1U : 0U;
+	req->ppu_armed = READ_ONCE(eth->ppu_tun_ext_active) ? 1U : 0U;
+	req->rss_isolated = eth->tun_rss_isolated ? 1U : 0U;
+	req->esp_rss_active = READ_ONCE(eth->rx_hash_esp_active) ? 1U : 0U;
+	req->dev_count = ctx ? ctx->dev_count : 0U;
+	req->rx_xmit_packets = xmit_pkts;
+	req->rx_xmit_bytes = xmit_bytes;
+	req->rx_csum_valid = csum_valid;
+	req->rx_route_hits = route_hits;
+	req->rx_bypass_hits = bypass_hits;
+	req->rx_ring_drops = ring_drops;
+	req->rx_fallbacks = fallbacks;
+	req->rx_esp_hash_packets = (u64)atomic64_read(&eth->rx_esp_hash_packets);
+	rcu_read_unlock();
+	mutex_unlock(&eth->datapath_lock);
+	mutex_unlock(&np->access);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(zte_nppt_tun_op);
+
+int zte_nppt_qos_status(struct zte_nppt *np, struct zte_npu_qos_status *st)
+{
+	if (!np || !st)
+		return -EINVAL;
+	mutex_lock(&np->access);
+	if (!np->eth) {
+		mutex_unlock(&np->access);
+		return -ENODEV;
+	}
+	mutex_lock(&np->eth->datapath_lock);
+	zx279133_qos_fill_status(np->eth, st);
+	mutex_unlock(&np->eth->datapath_lock);
+	mutex_unlock(&np->access);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(zte_nppt_qos_status);
+
+int zte_nppt_qos_op(struct zte_nppt *np, const struct zte_npu_qos_op_req *req)
+{
+	struct zx279133_eth *eth;
+	int ret;
+
+	if (!np || !req)
+		return -EINVAL;
+	if (req->op == ZTE_NPU_QOS_OP_SET_FLAGS) {
+		ret = 0;
+		mutex_lock(&np->access);
+		if (!np->eth) {
+			mutex_unlock(&np->access);
+			return -ENODEV;
+		}
+		mutex_unlock(&np->access);
+		if (req->flags_mask & ZTE_NPU_QOS_F_SQM_ENABLED) {
+			ret = zx279133_qos_set_enabled(
+				!!(req->flags_val & ZTE_NPU_QOS_F_SQM_ENABLED));
+			if (ret)
+				return ret;
+		}
+		if (req->flags_mask & ZTE_NPU_QOS_F_QUEUE_SPLIT) {
+			mutex_lock(&np->access);
+			eth = np->eth;
+			if (!eth) {
+				mutex_unlock(&np->access);
+				return -ENODEV;
+			}
+			ret = zx279133_qos_set_split_enabled(
+				eth, !!(req->flags_val & ZTE_NPU_QOS_F_QUEUE_SPLIT));
+			mutex_unlock(&np->access);
+		}
+		return ret;
+	}
+	mutex_lock(&np->access);
+	eth = np->eth;
+	if (!eth) {
+		mutex_unlock(&np->access);
+		return -ENODEV;
+	}
+	ret = zx279133_qos_ctl_op(eth, req);
+	mutex_unlock(&np->access);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(zte_nppt_qos_op);
+
 static struct zx279133_eth *zx279133_wan_ports_eth(struct device *dev)
 {
 	struct zx279133_lan_service *service = dev_get_drvdata(dev);
@@ -3348,6 +3802,7 @@ static void zx279133_nppt_endpoint_cleanup(void *data)
 
 	/* Stop event producers before taking locks needed by the event worker. */
 	zx279133_hosts_quiesce(np->hosts);
+	down_write(&np->eth_lock);
 	mutex_lock(&zte_nppt_devices_lock);
 	list_del(&np->list);
 	mutex_lock(&np->access);
@@ -3367,6 +3822,7 @@ static void zx279133_nppt_endpoint_cleanup(void *data)
 	if (ret)
 		list_add_tail(&np->list, &zte_nppt_quarantined);
 	mutex_unlock(&zte_nppt_devices_lock);
+	up_write(&np->eth_lock);
 	synchronize_rcu();
 	if (!ret)
 		zte_nppt_put(np);
@@ -3385,6 +3841,7 @@ int zx279133_flow_offload_init(struct zx279133_eth *eth)
 	INIT_LIST_HEAD(&np->vlans);
 	mutex_init(&np->access);
 	init_rwsem(&np->driver_lock);
+	init_rwsem(&np->eth_lock);
 	np->eth = eth;
 	np->dev = get_device(eth->dev);
 	eth->flow_offload = np;
@@ -3655,9 +4112,24 @@ EXPORT_SYMBOL_GPL(zte_nppt_meter_flow_capacity);
 
 bool zte_nppt_sqm_enabled(struct zte_nppt *np)
 {
+	(void)np;
 	return zx279133_qos_enabled();
 }
 EXPORT_SYMBOL_GPL(zte_nppt_sqm_enabled);
+
+bool zte_nppt_qos_split_enabled(struct zte_nppt *np)
+{
+	(void)np;
+	return zx279133_qos_split_enabled();
+}
+EXPORT_SYMBOL_GPL(zte_nppt_qos_split_enabled);
+
+u8 zte_nppt_qos_default_qmask(struct zte_nppt *np)
+{
+	(void)np;
+	return zx279133_qos_live_qmask();
+}
+EXPORT_SYMBOL_GPL(zte_nppt_qos_default_qmask);
 
 u32 zte_nppt_seddr_mb(struct zte_nppt *np)
 {

@@ -14,20 +14,128 @@
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/sysfs.h>
+#include <uapi/linux/zte_npu_ctl.h>
 
 #include "zx279133.h"
 #include "zx279133-native.h"
 
 static bool experimental_sqm;
+static bool qos_split_enabled;
+static u8 qos_live_default_qmask = 0xffU;
+static DEFINE_MUTEX(zx279133_sqm_flag_lock);
+
+static bool zx279133_qos_recalc_qmask_locked(struct zx279133_eth *eth)
+{
+	u8 mask = 0xffU, prev;
+	unsigned int p, q;
+
+	lockdep_assert_held(&eth->datapath_lock);
+	if (READ_ONCE(experimental_sqm) && READ_ONCE(qos_split_enabled)) {
+		const struct zx279133_scheduler_policy *sp = NULL;
+		unsigned int chosen_p = 0;
+
+		/* Prefer WAN / PON scheduler policy, fallback to first applied port */
+		if (eth->has_pon_port &&
+		    eth->qos.scheduler[ZX279133_QOS_PORT_PON].applied) {
+			sp = &eth->qos.scheduler[ZX279133_QOS_PORT_PON];
+			chosen_p = ZX279133_QOS_PORT_PON;
+		} else {
+			for (p = 0; p < ARRAY_SIZE(eth->qos.scheduler); p++) {
+				if (eth->qos.scheduler[p].applied) {
+					sp = &eth->qos.scheduler[p];
+					chosen_p = p;
+					break;
+				}
+			}
+		}
+		if (sp) {
+			u32 w_def = sp->weight[4];
+
+			mask = 0U;
+			for (q = 0; q < 8U; q++) {
+				if (q == sp->strict_queue)
+					continue;
+				if (eth->qos.policy[chosen_p][q].status.configured)
+					continue;
+				if (sp->weight[q] == w_def)
+					mask |= BIT(q);
+			}
+			if (!mask)
+				mask = BIT(4);
+		}
+	}
+	prev = READ_ONCE(qos_live_default_qmask);
+	WRITE_ONCE(qos_live_default_qmask, mask);
+	return prev != mask;
+}
+
+int zx279133_qos_set_enabled(bool val)
+{
+	bool prev, prev_split;
+	int ret = 0;
+
+	mutex_lock(&zx279133_sqm_flag_lock);
+	prev = READ_ONCE(experimental_sqm);
+	prev_split = READ_ONCE(qos_split_enabled);
+	if (!val && prev_split) {
+		WRITE_ONCE(qos_split_enabled, false);
+		WRITE_ONCE(qos_live_default_qmask, 0xffU);
+	}
+	if (prev != val) {
+		WRITE_ONCE(experimental_sqm, val);
+		ret = zx279133_sqm_global_sync(val);
+		if (ret) {
+			WRITE_ONCE(experimental_sqm, prev);
+			WRITE_ONCE(qos_split_enabled, prev_split);
+		}
+	}
+	mutex_unlock(&zx279133_sqm_flag_lock);
+	return ret;
+}
+
+bool zx279133_qos_split_enabled(void)
+{
+	return READ_ONCE(experimental_sqm) && READ_ONCE(qos_split_enabled);
+}
+EXPORT_SYMBOL_GPL(zx279133_qos_split_enabled);
+
+u8 zx279133_qos_live_qmask(void)
+{
+	return zx279133_qos_split_enabled() ?
+	       READ_ONCE(qos_live_default_qmask) : 0xffU;
+}
+EXPORT_SYMBOL_GPL(zx279133_qos_live_qmask);
+
+int zx279133_qos_set_split_enabled(struct zx279133_eth *eth, bool val)
+{
+	bool eff_val, changed = false;
+
+	if (!eth)
+		return -ENODEV;
+	mutex_lock(&zx279133_sqm_flag_lock);
+	eff_val = val && READ_ONCE(experimental_sqm);
+	mutex_lock(&eth->datapath_lock);
+	if (READ_ONCE(qos_split_enabled) != eff_val) {
+		WRITE_ONCE(qos_split_enabled, eff_val);
+		changed = true;
+	}
+	if (zx279133_qos_recalc_qmask_locked(eth))
+		changed = true;
+	if (changed && eth->hardware_prepared)
+		zx279133_flow_offload_sqm_sync(eth, READ_ONCE(experimental_sqm));
+	mutex_unlock(&eth->datapath_lock);
+	mutex_unlock(&zx279133_sqm_flag_lock);
+	return 0;
+}
 
 static int zx279133_experimental_sqm_set(const char *val,
 					 const struct kernel_param *kp)
 {
-	bool prev = READ_ONCE(experimental_sqm);
-	int ret = param_set_bool(val, kp);
+	bool parsed = false;
+	int ret = kstrtobool(val, &parsed);
 
-	if (!ret && READ_ONCE(experimental_sqm) != prev)
-		zx279133_sqm_global_sync(READ_ONCE(experimental_sqm));
+	if (!ret)
+		ret = zx279133_qos_set_enabled(parsed);
 	return ret;
 }
 
@@ -113,7 +221,26 @@ static inline bool zx279133_qos_is_epon(const struct zx279133_eth *eth)
 {
 	u8 mode = READ_ONCE(eth->pon_mode);
 
-	return mode == 0 || mode == 1 || mode == 4;
+	return eth->has_pon_port && (mode == 0 || mode == 1 || mode == 4);
+}
+
+static int zx279133_qos_plan(struct zx279133_eth *eth, u8 port,
+			     const struct zte_nppt_shaper_request *request,
+			     struct zte_nppt_shaper_status *status,
+			     bool require_shaping);
+static int zx279133_qos_write(struct zx279133_eth *eth, u8 port, u8 queue,
+			      const struct zte_nppt_ssch_shaper *value);
+
+static u32 zx279133_qos_red_in_max(u8 port)
+{
+	/* Match per-queue RAM2 in_max limits from zx279133_red_buffer_prepare()
+	 * so WRED thresholds never exceed the queue hard admission ceiling.
+	 */
+	if (port == ZX279133_QOS_PORT_PON)
+		return 0x0834U;
+	if (port < 5U)
+		return 0x0200U;
+	return 0x0400U;
 }
 
 static void zx279133_qos_red_apply(struct zx279133_eth *eth,
@@ -121,6 +248,7 @@ static void zx279133_qos_red_apply(struct zx279133_eth *eth,
 				   u8 port, u32 rate_kbps)
 {
 	static const u32 target_ms[8] = { 4, 5, 6, 12, 12, 15, 25, 25 };
+	u32 in_max = zx279133_qos_red_in_max(port);
 	unsigned int q;
 
 	if (!eth->red_prepared)
@@ -129,7 +257,7 @@ static void zx279133_qos_red_apply(struct zx279133_eth *eth,
 	if (!policy->red_saved) {
 		for (q = 0; q < 8; q++) {
 			u16 rqid = (port == ZX279133_QOS_PORT_PON) ?
-				   (8U + q) : (320U + port * 8U + q);
+				   (16U + q) : (320U + port * 8U + q);
 
 			if (zx279133_native_red_buffer_get(
 				    eth, rqid, &policy->red_original[q]))
@@ -141,22 +269,34 @@ static void zx279133_qos_red_apply(struct zx279133_eth *eth,
 	for (q = 0; q < 8; q++) {
 		struct zte_nppt_red_buffer cfg = policy->red_original[q];
 		u64 bdp_bytes = div_u64((u64)rate_kbps * target_ms[q], 8U);
-		u32 blocks = clamp_t(u32, div_u64(bdp_bytes + 255U, 256U),
-				     64U, cfg.max_space ?: 0x0e00U);
+		u64 raw_blocks = div_u64(bdp_bytes + 255U, 256U);
+		u32 max_blocks = min_t(u32, cfg.max_space ?: 0x0e00U, in_max);
+		u32 min_blocks = min_t(u32, 64U, max_blocks);
+		u32 blocks = (u32)clamp_t(u64, raw_blocks, min_blocks, max_blocks);
 
-		cfg.green_th0 = max_t(u32, (blocks * 3U) / 4U, 32U);
+		cfg.green_th0 = clamp_t(u32, (blocks * 3U) / 4U,
+					min_t(u32, 32U, blocks), blocks);
 		cfg.green_th1 = blocks;
 		cfg.yellow_th0 = cfg.green_th0;
 		cfg.yellow_th1 = cfg.green_th1;
 
 		if (port == ZX279133_QOS_PORT_PON) {
-			unsigned int first = zx279133_qos_is_epon(eth) ? 0U : 1U;
+			bool is_epon = zx279133_qos_is_epon(eth);
 			unsigned int t;
 
-			policy->red_tcont0 = (first == 0U);
-			for (t = first; t <= 15; t++)
+			policy->red_tcont0 = is_epon;
+			/*
+			 * Protect control T-CONTs from RED tightening:
+			 *  - EPON/10G-EPON: odd T-CONTs (esp. T-CONT 1 Q0 = OAM Q8)
+			 *  - GPON/XG(S)-PON: T-CONT 0 (OMCI)
+			 */
+			for (t = 0; t <= 15; t++) {
+				bool data = is_epon ? ((t & 1U) == 0U) : (t >= 1U);
+
 				(void)zx279133_native_red_buffer_set(
-					eth, t * 8U + q, &cfg);
+					eth, t * 8U + q,
+					data ? &cfg : &policy->red_original[q]);
+			}
 		} else if (port < ZX279133_QOS_SSCH_PORTS) {
 			(void)zx279133_native_red_buffer_set(
 				eth, 320U + port * 8U + q, &cfg);
@@ -174,9 +314,7 @@ static void zx279133_qos_red_restore(struct zx279133_eth *eth,
 		return;
 	for (q = 0; q < 8; q++) {
 		if (port == ZX279133_QOS_PORT_PON) {
-			unsigned int first = policy->red_tcont0 ? 0U : 1U;
-
-			for (t = first; t <= 15; t++)
+			for (t = 0; t <= 15; t++)
 				(void)zx279133_native_red_buffer_set(
 					eth, t * 8U + q,
 					&policy->red_original[q]);
@@ -189,16 +327,60 @@ static void zx279133_qos_red_restore(struct zx279133_eth *eth,
 	policy->red_tcont0 = false;
 }
 
+static void zx279133_qos_sync_epon_1g_cap(struct zx279133_eth *eth)
+{
+	struct zx279133_shaper_policy *policy;
+	u8 mode;
+	bool want_cap;
+
+	if (!eth || !eth->has_pon_port || !eth->hardware_prepared ||
+	    !eth->usch_prepared)
+		return;
+
+	lockdep_assert_held(&eth->datapath_lock);
+	policy = &eth->qos.policy[ZX279133_QOS_PORT_PON][ZTE_NPPT_SHAPER_PORT];
+	if (policy->status.configured && policy->status.applied) {
+		WRITE_ONCE(eth->epon_1g_cap_applied, false);
+		return;
+	}
+
+	mode = READ_ONCE(eth->pon_mode);
+	/*
+	 * OEM switch.ko:sw_qos_set_overall_bandwidth caps 1G-US EPON modes
+	 * (10G-EPON Asym mode 1 & 1G-EPON mode 0) to 1,000,000 kbps on even
+	 * data T-CONTs while odd OAM T-CONTs (Q8) stay unshaped, preventing
+	 * 2.5G LAN bursts from overrunning the 1G EMAC and causing EOP ERR.
+	 */
+	want_cap = (mode == 0 || mode == 1);
+	if (want_cap) {
+		struct zte_nppt_shaper_request req = { .rate_kbps = 1000000U };
+		struct zte_nppt_shaper_status plan = {};
+
+		if (!zx279133_qos_plan(eth, ZX279133_QOS_PORT_PON, &req,
+				       &plan, true) &&
+		    !zx279133_qos_write(eth, ZX279133_QOS_PORT_PON,
+					ZTE_NPPT_SHAPER_PORT, &plan.hardware))
+			WRITE_ONCE(eth->epon_1g_cap_applied, true);
+	} else if (READ_ONCE(eth->epon_1g_cap_applied)) {
+		zx279133_native_usch_disable(eth, ZTE_NPPT_SHAPER_PORT);
+		WRITE_ONCE(eth->epon_1g_cap_applied, false);
+	}
+}
+
 void zx279133_qos_sync_pon_mode(struct zx279133_eth *eth)
 {
 	struct zx279133_shaper_policy *policy;
 	bool want_tcont0;
 
-	if (!eth || !eth->has_pon_port || !eth->hardware_prepared ||
-	    !eth->red_prepared || !zx279133_qos_enabled())
+	if (!eth || !eth->has_pon_port || !eth->hardware_prepared)
 		return;
 
 	lockdep_assert_held(&eth->datapath_lock);
+	zx279133_qos_sync_epon_1g_cap(eth);
+
+	if (!eth->red_prepared || !zx279133_qos_enabled())
+		return;
+
 	policy = &eth->qos.policy[ZX279133_QOS_PORT_PON][ZTE_NPPT_SHAPER_PORT];
 	if (!policy->status.configured || !policy->status.applied ||
 	    !policy->status.rate_kbps)
@@ -208,23 +390,14 @@ void zx279133_qos_sync_pon_mode(struct zx279133_eth *eth)
 	if (policy->red_saved && policy->red_tcont0 == want_tcont0)
 		return;
 
-	if (!want_tcont0 && policy->red_saved && policy->red_tcont0) {
-		unsigned int q;
-
-		for (q = 0; q < 8; q++)
-			(void)zx279133_native_red_buffer_set(
-				eth, q, &policy->red_original[q]);
-		policy->red_tcont0 = false;
-		return;
-	}
-
 	zx279133_qos_red_apply(eth, policy, ZX279133_QOS_PORT_PON,
 			       policy->status.rate_kbps);
 }
 
 static int zx279133_qos_plan(struct zx279133_eth *eth, u8 port,
 			     const struct zte_nppt_shaper_request *request,
-			     struct zte_nppt_shaper_status *status)
+			     struct zte_nppt_shaper_status *status,
+			     bool require_shaping)
 {
 	struct zte_nppt_ssch_global global;
 	u64 clock = 0, interval, fill;
@@ -249,20 +422,13 @@ static int zx279133_qos_plan(struct zx279133_eth *eth, u8 port,
 	if (!clock)
 		return -ERANGE;
 
-	if (port == ZX279133_QOS_PORT_PON) {
+	if (port == ZX279133_QOS_PORT_PON)
 		ret = zx279133_native_usch_global_get(eth, &global);
-	} else {
-		if (eth->ssch_prepared) {
-			u32 cfg = readl(eth->base + ZX279133_SSCH_CFG);
-
-			if (!(cfg & BIT(0)))
-				writel(cfg | BIT(0), eth->base + ZX279133_SSCH_CFG);
-		}
+	else
 		ret = zx279133_native_ssch_global_get(eth, &global);
-	}
 	if (ret)
 		return ret;
-	if (!global.shaping)
+	if (require_shaping && !global.shaping)
 		return -EOPNOTSUPP;
 
 	interval = 32000ULL * (global.fill_time + 1);
@@ -337,7 +503,8 @@ static int zx279133_qos_apply(struct zx279133_eth *eth,
 		       ZX279133_USCH_SHARP_MAX_MASK : GENMASK(20, 0);
 	int ret;
 
-	ret = zx279133_qos_plan(eth, port, request, &next);
+	ret = zx279133_qos_plan(eth, port, request, &next,
+				port == ZX279133_QOS_PORT_PON);
 	if (ret)
 		return ret;
 	ret = zx279133_qos_read(eth, port, queue, &before);
@@ -347,6 +514,18 @@ static int zx279133_qos_apply(struct zx279133_eth *eth,
 	    !zx279133_qos_equal(&before, &policy->status.hardware)) {
 		policy->status.uncertain = true;
 		return -ESTALE;
+	}
+	if (port != ZX279133_QOS_PORT_PON) {
+		u32 cfg;
+
+		if (!eth->ssch_prepared)
+			return -EOPNOTSUPP;
+		mutex_lock(&eth->np_ind_lock);
+		cfg = readl(eth->base + ZX279133_SSCH_CFG);
+		if ((cfg & GENMASK(1, 0)) != GENMASK(1, 0))
+			writel(cfg | GENMASK(1, 0),
+			       eth->base + ZX279133_SSCH_CFG);
+		mutex_unlock(&eth->np_ind_lock);
 	}
 	next.hardware.fill |= before.fill & ~fill_mask;
 	next.hardware.cap |= before.cap & ~cap_mask;
@@ -368,6 +547,8 @@ static int zx279133_qos_apply(struct zx279133_eth *eth,
 		policy->original = before;
 	policy->request = *request;
 	policy->status = next;
+	if (port == ZX279133_QOS_PORT_PON && queue == ZTE_NPPT_SHAPER_PORT)
+		WRITE_ONCE(eth->epon_1g_cap_applied, false);
 	if (queue == ZTE_NPPT_SHAPER_PORT)
 		zx279133_qos_red_apply(eth, policy, port, request->rate_kbps);
 	return 0;
@@ -601,7 +782,7 @@ int zx279133_qos_set(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
 			.applied = false,
 		};
 		int ret = zx279133_qos_plan(eth, zx279133_qos_ports[slot],
-					    request, &staged);
+					    request, &staged, false);
 		if (ret)
 			return ret;
 		policy = &eth->qos.policy[slot][queue];
@@ -609,8 +790,16 @@ int zx279133_qos_set(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
 		policy->status = staged;
 		return 0;
 	}
-	return zx279133_qos_apply(eth, &eth->qos.policy[slot][queue], request,
-				  owner, zx279133_qos_ports[slot], queue);
+	{
+		int ret = zx279133_qos_apply(eth, &eth->qos.policy[slot][queue],
+					     request, owner,
+					     zx279133_qos_ports[slot], queue);
+
+		if (!ret && queue < ZTE_NPPT_SHAPER_PORT &&
+		    zx279133_qos_recalc_qmask_locked(eth))
+			zx279133_flow_offload_sqm_sync(eth, true);
+		return ret;
+	}
 }
 
 int zx279133_qos_clear(struct zx279133_eth *eth, struct net_device *dev, u8 queue,
@@ -643,6 +832,13 @@ int zx279133_qos_clear(struct zx279133_eth *eth, struct net_device *dev, u8 queu
 		}
 	}
 	memset(policy, 0, sizeof(*policy));
+	if (zx279133_qos_ports[slot] == ZX279133_QOS_PORT_PON &&
+	    queue == ZTE_NPPT_SHAPER_PORT && eth->hardware_prepared)
+		zx279133_qos_sync_pon_mode(eth);
+	if (queue < ZTE_NPPT_SHAPER_PORT &&
+	    zx279133_qos_recalc_qmask_locked(eth) &&
+	    READ_ONCE(experimental_sqm))
+		zx279133_flow_offload_sqm_sync(eth, true);
 	return 0;
 }
 
@@ -697,8 +893,11 @@ int zx279133_qos_scheduler_set(struct zx279133_eth *eth,
 					   strict_queue, weight);
 	if (policy->configured && policy->uncertain)
 		policy->owner = owner;
-	if (!ret)
+	if (!ret) {
 		policy->owner = owner;
+		if (zx279133_qos_recalc_qmask_locked(eth))
+			zx279133_flow_offload_sqm_sync(eth, true);
+	}
 	return ret;
 }
 
@@ -732,6 +931,9 @@ int zx279133_qos_scheduler_clear(struct zx279133_eth *eth,
 		}
 	}
 	memset(policy, 0, sizeof(*policy));
+	if (zx279133_qos_recalc_qmask_locked(eth) &&
+	    READ_ONCE(experimental_sqm))
+		zx279133_flow_offload_sqm_sync(eth, true);
 	return 0;
 }
 
@@ -774,6 +976,7 @@ void zx279133_qos_stop(struct zx279133_eth *eth)
 	unsigned int p, q;
 
 	lockdep_assert_held(&eth->datapath_lock);
+	WRITE_ONCE(qos_live_default_qmask, 0xffU);
 	for (p = 0; p < ARRAY_SIZE(eth->qos.scheduler); p++) {
 		scheduler = &eth->qos.scheduler[p];
 		if (!scheduler->applied && !scheduler->uncertain)
@@ -809,6 +1012,8 @@ void zx279133_qos_stop(struct zx279133_eth *eth)
 			policy->status.applied = false;
 		}
 	}
+	if (eth->hardware_prepared)
+		zx279133_qos_sync_pon_mode(eth);
 }
 
 int zx279133_qos_resume(struct zx279133_eth *eth)
@@ -847,7 +1052,160 @@ int zx279133_qos_resume(struct zx279133_eth *eth)
 				return ret;
 			}
 		}
+	(void)zx279133_qos_recalc_qmask_locked(eth);
 	return 0;
+}
+
+static struct net_device *zx279133_qos_resolve_dev(struct zx279133_eth *eth,
+						   const char *name)
+{
+	struct net_device *ndev = dev_get_by_name(&init_net, name);
+
+	if (ndev)
+		return ndev;
+	if (eth->has_pon_port) {
+		mutex_lock(&eth->datapath_lock);
+		if (eth->pon_ndev &&
+		    READ_ONCE(eth->pon_ndev->reg_state) == NETREG_REGISTERED &&
+		    !strcmp(name, eth->pon_ndev->name)) {
+			ndev = eth->pon_ndev;
+			dev_hold(ndev);
+		}
+		mutex_unlock(&eth->datapath_lock);
+	}
+	return ndev;
+}
+
+void zx279133_qos_fill_status(struct zx279133_eth *eth,
+			      struct zte_npu_qos_status *st)
+{
+	struct net_device *ndev;
+	unsigned int p, q;
+
+	lockdep_assert_held(&eth->datapath_lock);
+	st->version = ZTE_NPU_CTL_VERSION;
+	if (READ_ONCE(experimental_sqm)) {
+		st->flags |= ZTE_NPU_QOS_F_SQM_ENABLED;
+		if (READ_ONCE(qos_split_enabled))
+			st->flags |= ZTE_NPU_QOS_F_QUEUE_SPLIT;
+	}
+	st->seddr_mb = (u32)(eth->se_ddr_size >> 20);
+	st->plcr_buckets = eth->ppu_sqm_ext_active ? 2028U : 32U;
+	st->shaper_count = 0;
+	st->sched_count = 0;
+
+	for (p = 0; p < ARRAY_SIZE(eth->qos.policy); p++) {
+		ndev = zx279133_qos_slot_ndev(eth, p);
+		for (q = 0; q <= ZTE_NPPT_SHAPER_PORT; q++) {
+			struct zte_nppt_shaper_status *s =
+				&eth->qos.policy[p][q].status;
+			struct zte_npu_qos_shaper_entry *dst;
+
+			if (!s->configured ||
+			    st->shaper_count >= ZTE_NPU_QOS_MAX_SHAPERS)
+				continue;
+			dst = &st->shapers[st->shaper_count++];
+			memset(dst, 0, sizeof(*dst));
+			strscpy(dst->ifname, ndev ? ndev->name : "detached",
+				sizeof(dst->ifname));
+			dst->port = s->port;
+			dst->queue = s->queue;
+			dst->applied = s->applied ? 1U : 0U;
+			dst->uncertain = s->uncertain ? 1U : 0U;
+			dst->bdp_red = eth->qos.policy[p][q].red_saved ? 1U : 0U;
+			dst->rate_kbps = s->rate_kbps;
+			dst->nominal_kbps = s->nominal_kbps;
+			dst->fill_time = s->fill_time;
+			dst->fill = (u32)(s->hardware.fill & GENMASK(28, 0));
+			dst->cap_raw = (u32)(s->hardware.cap &
+					     (s->port == ZX279133_QOS_PORT_PON ?
+					      ZX279133_USCH_SHARP_MAX_MASK :
+					      GENMASK(20, 0)));
+			dst->owner = s->owner;
+			dst->clock_hz = s->clock_hz;
+		}
+		if (eth->qos.scheduler[p].configured &&
+		    st->sched_count < ZTE_NPU_QOS_MAX_SCHEDS) {
+			struct zx279133_scheduler_policy *sp =
+				&eth->qos.scheduler[p];
+			struct zte_npu_qos_sched_entry *dst =
+				&st->scheds[st->sched_count++];
+
+			memset(dst, 0, sizeof(*dst));
+			strscpy(dst->ifname, ndev ? ndev->name : "detached",
+				sizeof(dst->ifname));
+			dst->port = zx279133_qos_ports[p];
+			dst->strict_queue = sp->strict_queue;
+			dst->applied = sp->applied ? 1U : 0U;
+			dst->uncertain = sp->uncertain ? 1U : 0U;
+			dst->owner = sp->owner;
+			memcpy(dst->weights, sp->weight, sizeof(dst->weights));
+		}
+	}
+}
+
+int zx279133_qos_ctl_op(struct zx279133_eth *eth,
+			const struct zte_npu_qos_op_req *req)
+{
+	struct zte_nppt_shaper_request sreq = {};
+	struct net_device *ndev;
+	char name[IFNAMSIZ];
+	size_t nlen;
+	int ret;
+
+	if (!eth || !req)
+		return -EINVAL;
+
+	nlen = strnlen(req->ifname, sizeof(req->ifname));
+	if (!nlen || nlen >= sizeof(name))
+		return -EINVAL;
+	memcpy(name, req->ifname, nlen);
+	name[nlen] = '\0';
+
+	ndev = zx279133_qos_resolve_dev(eth, name);
+	if (!ndev)
+		return -ENODEV;
+
+	mutex_lock(&eth->datapath_lock);
+	switch (req->op) {
+	case ZTE_NPU_QOS_OP_SET_SHAPER:
+		if (req->queue > ZTE_NPPT_SHAPER_PORT) {
+			ret = -EINVAL;
+			break;
+		}
+		sreq.rate_kbps = req->rate_kbps;
+		sreq.cap_raw = req->cap_raw;
+		ret = zx279133_qos_set(eth, ndev, req->queue,
+				       ZTE_NPPT_SHAPER_CONTROL_OWNER, &sreq);
+		break;
+	case ZTE_NPU_QOS_OP_CLEAR_SHAPER:
+		if (req->queue > ZTE_NPPT_SHAPER_PORT) {
+			ret = -EINVAL;
+			break;
+		}
+		ret = zx279133_qos_clear(eth, ndev, req->queue,
+					 ZTE_NPPT_SHAPER_CONTROL_OWNER);
+		break;
+	case ZTE_NPU_QOS_OP_SET_SCHED:
+		if (req->strict_queue > ZTE_NPPT_SHAPER_PORT) {
+			ret = -EINVAL;
+			break;
+		}
+		ret = zx279133_qos_scheduler_set(eth, ndev, req->strict_queue,
+						 req->weights,
+						 ZTE_NPPT_SHAPER_CONTROL_OWNER);
+		break;
+	case ZTE_NPU_QOS_OP_CLEAR_SCHED:
+		ret = zx279133_qos_scheduler_clear(eth, ndev,
+						   ZTE_NPPT_SHAPER_CONTROL_OWNER);
+		break;
+	default:
+		ret = -EINVAL;
+		break;
+	}
+	mutex_unlock(&eth->datapath_lock);
+	dev_put(ndev);
+	return ret;
 }
 
 static struct zx279133_eth *zx279133_qos_device(struct device *dev)
@@ -913,16 +1271,6 @@ static ssize_t npu_qos_show(struct device *dev, struct device_attribute *attr,
 	}
 	mutex_unlock(&eth->datapath_lock);
 	return len;
-}
-
-static struct net_device *zx279133_qos_resolve_dev(struct zx279133_eth *eth,
-						   const char *name)
-{
-	if (eth->has_pon_port && eth->pon_ndev && !strcmp(name, eth->pon_ndev->name)) {
-		dev_hold(eth->pon_ndev);
-		return eth->pon_ndev;
-	}
-	return dev_get_by_name(&init_net, name);
 }
 
 static ssize_t npu_qos_store(struct device *dev, struct device_attribute *attr,

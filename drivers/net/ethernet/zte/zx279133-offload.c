@@ -20,6 +20,8 @@
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
 #include <linux/xarray.h>
+#include <linux/miscdevice.h>
+#include <linux/mm.h>
 
 #include <linux/inetdevice.h>
 #include <linux/workqueue.h>
@@ -35,6 +37,7 @@
 #include <linux/hex.h>
 #include <linux/zte_nppt_offload.h>
 #include <linux/zte_nppt_native.h>
+#include <uapi/linux/zte_npu_ctl.h>
 #include "zx279133-policy.h"
 
 /* Admission and the NPU cold-load key layout are enabled together by the
@@ -170,11 +173,12 @@ struct zx279133_flow_data {
 	bool vlan_push;
 	bool traffic_class_set;
 	bool egress_queue_set;
+	bool prio_explicit;
 };
 
-/* Choose a queue once for each directional hardware flow rule. */
+/* Choose a deterministic queue across active qmask (0xff = uniform Q0..Q7). */
 static u8 zx279133_sqm_queue(const struct zx279133_flow_data *data,
-			     bool ipv6, u8 ip_proto)
+			     bool ipv6, u8 ip_proto, u8 qmask)
 {
 	struct {
 		union {
@@ -185,6 +189,7 @@ static u8 zx279133_sqm_queue(const struct zx279133_flow_data *data,
 		u8 ip_proto, ipv6;
 	} key = {};
 	u32 hash;
+	unsigned int cnt, idx, q;
 
 	key.ip_proto = ip_proto;
 	key.ipv6 = ipv6;
@@ -198,9 +203,20 @@ static u8 zx279133_sqm_queue(const struct zx279133_flow_data *data,
 		key.dst.v4 = data->tuple.dst_addr;
 	}
 
-	/* flow_cls_offload carries one directed tuple per flowtable callback. */
 	hash = jhash(&key, sizeof(key), 0x53514d31);
-	return 1 + hash % 7;
+	if (qmask == 0xffU || !qmask)
+		return (u8)(hash & 7U);
+	cnt = hweight8(qmask);
+	if (cnt <= 1U)
+		return (u8)__ffs(qmask);
+	idx = hash % cnt;
+	for (q = 0; q < 8U; q++) {
+		if (!(qmask & BIT(q)))
+			continue;
+		if (!idx--)
+			return (u8)q;
+	}
+	return 4U;
 }
 
 /* Parsed rule identity; compare fields, never structure padding. */
@@ -1373,10 +1389,11 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 						   "NPPT egress queue priority must be 0..7");
 				return -EOPNOTSUPP;
 			}
-			data->egress_queue =
-				!zte_nppt_sqm_enabled(offload->np) ?
-				0 : act->priority;
-			data->egress_queue_set = true;
+			if (zte_nppt_qos_split_enabled(offload->np)) {
+				data->egress_queue = act->priority;
+				data->prio_explicit = true;
+				data->egress_queue_set = true;
+			}
 			break;
 		default:
 			NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported flow action");
@@ -1386,9 +1403,10 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 
 	/* TCP/UDP flowtable callbacks arrive as independent direction rules. */
 	if (!data->egress_queue_set) {
-		data->egress_queue =
-			!zte_nppt_sqm_enabled(offload->np) ?
-			0 : zx279133_sqm_queue(data, *ipv6, *ip_proto);
+		u8 qmask = zte_nppt_qos_default_qmask(offload->np);
+
+		data->egress_queue = zx279133_sqm_queue(data, *ipv6, *ip_proto,
+							qmask);
 		data->egress_queue_set = true;
 	}
 
@@ -1638,6 +1656,7 @@ static bool zx279133_flow_spec_equal(const struct zx279133_flow_spec *a,
 	       a->data.traffic_class == b->data.traffic_class &&
 	       a->data.traffic_class_set == b->data.traffic_class_set &&
 	       a->data.egress_queue == b->data.egress_queue &&
+	       a->data.prio_explicit == b->data.prio_explicit &&
 	       a->data.pon_tcont == b->data.pon_tcont &&
 	       a->data.egress_queue_set == b->data.egress_queue_set &&
 	       !memcmp(&a->xlate, &b->xlate, sizeof(a->xlate)) &&
@@ -3160,26 +3179,58 @@ static int zx279133_offload_setup_tc(void *priv, struct net_device *dev,
 	return zx279133_flow_setup_block(priv, dev, data, type == TC_SETUP_FT);
 }
 
+static void zx279133_offload_recalc_queues_locked(
+	struct zx279133_flow_offload *offload, bool evict_ext_police)
+{
+	struct zx279133_flow_entry *entry;
+	unsigned long index;
+	bool split = !evict_ext_police &&
+		     zte_nppt_qos_split_enabled(offload->np);
+	u8 qmask = evict_ext_police ?
+		   0xffU : zte_nppt_qos_default_qmask(offload->np);
+
+	xa_for_each(&offload->flows, index, entry) {
+		struct zx279133_flow_spec new_spec;
+
+		if (entry->retired || entry->refused || entry->stale)
+			continue;
+		new_spec = entry->spec;
+		if (evict_ext_police && new_spec.data.police_set &&
+		    ((new_spec.data.police_index & 0xffff0000U) == 0x53510000U ||
+		     (new_spec.data.police_index & 0xffff0000U) == 0x53520000U)) {
+			memset(&new_spec.data.police, 0,
+			       sizeof(new_spec.data.police));
+			new_spec.data.police_index = 0U;
+			new_spec.data.police_set = false;
+			new_spec.data.meter_bucket = 0U;
+			new_spec.data.meter_flow_id = 0U;
+		}
+		if (!split || !entry->spec.data.prio_explicit) {
+			new_spec.data.prio_explicit = false;
+			new_spec.data.egress_queue = zx279133_sqm_queue(
+				&new_spec.data, new_spec.ipv6,
+				new_spec.ip_proto, qmask);
+		}
+		if (zx279133_flow_spec_equal(&entry->spec, &new_spec))
+			continue;
+		if (zx279133_flow_update_qos_inplace(offload, NULL, entry,
+						     &new_spec, NULL)) {
+			if (zx279133_flow_entry_remove(offload, entry, index,
+						       NULL, true))
+				dev_warn(offload->dev,
+					 "quarantined SQM flow %lu after QoS resync\n",
+					 index);
+		}
+	}
+}
+
 static void zx279133_offload_evict_ext_meters(void *priv)
 {
 	struct zx279133_flow_offload *offload = priv;
-	struct zx279133_flow_entry *entry;
-	unsigned long index;
 
 	mutex_lock(&offload->lock);
-	xa_for_each(&offload->flows, index, entry) {
-		if (entry->retired || entry->refused)
-			continue;
-		if (!entry->spec.data.police_set &&
-		    entry->spec.data.egress_queue == 0 &&
-		    !entry->spec.data.traffic_class_set)
-			continue;
-		if (zx279133_flow_entry_remove(offload, entry, index,
-					       NULL, true))
-			dev_warn(offload->dev,
-				 "quarantined SQM flow %lu after SQM disable\n",
-				 index);
-	}
+	if (!offload->detached)
+		zx279133_offload_recalc_queues_locked(offload, true);
 	mutex_unlock(&offload->lock);
 	schedule_work(&zx279133_ft_resync_work);
 }
@@ -3191,6 +3242,7 @@ static void zx279133_offload_resync(void *priv)
 
 	mutex_lock(&offload->lock);
 	if (!offload->detached) {
+		zx279133_offload_recalc_queues_locked(offload, false);
 		zx279133_clients_sync(offload);
 		active = true;
 	}
@@ -3209,21 +3261,690 @@ static const struct zte_nppt_client_ops zx279133_offload_ops = {
 	.resync = zx279133_offload_resync,
 };
 
+static struct zx279133_flow_offload *zx279133_ctl_acquire_offload(void)
+{
+	struct zx279133_flow_offload *o = NULL;
+
+	mutex_lock(&zx279133_offload_instances_lock);
+	if (!list_empty(&zx279133_offload_instances)) {
+		o = list_first_entry(&zx279133_offload_instances,
+				     struct zx279133_flow_offload,
+				     instance_node);
+		kref_get(&o->ref);
+	}
+	mutex_unlock(&zx279133_offload_instances_lock);
+	return o;
+}
+
+static long zx279133_ctl_ioctl(struct file *file, unsigned int cmd,
+			       unsigned long arg)
+{
+	struct zx279133_flow_offload *o;
+	void __user *uarg = (void __user *)arg;
+	int ret = 0;
+
+	if (!capable(CAP_NET_ADMIN))
+		return -EPERM;
+
+	o = zx279133_ctl_acquire_offload();
+	if (!o)
+		return -ENODEV;
+
+	switch (cmd) {
+	case ZTE_NPU_CTL_IOC_GET_CLIENTS: {
+		struct zte_npu_clients_resp *resp;
+		unsigned int i;
+
+		resp = kzalloc(sizeof(*resp), GFP_KERNEL);
+		if (!resp) {
+			ret = -ENOMEM;
+			break;
+		}
+		mutex_lock(&o->lock);
+		if (READ_ONCE(o->detached)) {
+			ret = -ENODEV;
+		} else {
+			resp->version = ZTE_NPU_CTL_VERSION;
+			resp->capacity = ZX279133_CLIENT_LIMITS;
+			resp->experimental_enabled =
+				READ_ONCE(experimental_mac_limits) ? 1U : 0U;
+			for (i = 0; i < ZX279133_CLIENT_LIMITS &&
+				    resp->count < ZTE_NPU_CTL_MAX_CLIENTS; i++) {
+				struct zx279133_client_limit *c = &o->clients[i];
+				struct zte_npu_client_entry *e;
+
+				if (!c->used)
+					continue;
+				e = &resp->entries[resp->count++];
+				memcpy(e->mac, c->mac, sizeof(e->mac));
+				e->slot = (u8)i;
+				e->programmed = c->programmed ? 1U : 0U;
+				e->error = c->error;
+				e->burst_bytes = c->burst_bytes;
+				e->upload_bps = c->upload;
+				e->download_bps = c->download;
+			}
+		}
+		mutex_unlock(&o->lock);
+		if (!ret && copy_to_user(uarg, resp, sizeof(*resp)))
+			ret = -EFAULT;
+		kfree(resp);
+		break;
+	}
+	case ZTE_NPU_CTL_IOC_SET_CLIENT: {
+		struct zte_npu_client_req req;
+
+		if (copy_from_user(&req, uarg, sizeof(req))) {
+			ret = -EFAULT;
+			break;
+		}
+		if (req.reserved != 0U || req.reserved2 != 0U) {
+			ret = -EINVAL;
+			break;
+		}
+		ret = zte_nppt_begin(o->np);
+		if (ret)
+			break;
+		mutex_lock(&o->lock);
+		if (READ_ONCE(o->detached))
+			ret = -ENODEV;
+		else
+			ret = zx279133_client_set(o, req.mac, req.upload_bps,
+						  req.download_bps,
+						  req.burst_bytes);
+		mutex_unlock(&o->lock);
+		zte_nppt_end(o->np);
+		break;
+	}
+	case ZTE_NPU_CTL_IOC_DUMP_FLOWS: {
+		struct zte_npu_flows_req freq;
+		struct zte_npu_flow_record *recs = NULL;
+		struct zx279133_flow_entry *entry;
+		unsigned long index;
+		u32 cap, out_cnt = 0, total_zcam = 0, total_ddr = 0;
+
+		if (copy_from_user(&freq, uarg, sizeof(freq))) {
+			ret = -EFAULT;
+			break;
+		}
+		if (freq.version != ZTE_NPU_CTL_VERSION || freq.reserved != 0U) {
+			ret = -EINVAL;
+			break;
+		}
+		cap = min_t(u32, freq.max_records, ZTE_NPU_CTL_MAX_FLOWS_BATCH);
+		if (cap && !freq.records_ptr) {
+			ret = -EINVAL;
+			break;
+		}
+		if (cap) {
+			recs = kvcalloc(cap, sizeof(*recs), GFP_KERNEL);
+			if (!recs) {
+				ret = -ENOMEM;
+				break;
+			}
+		}
+		ret = zte_nppt_begin(o->np);
+		if (ret) {
+			kvfree(recs);
+			break;
+		}
+		mutex_lock(&o->lock);
+		if (READ_ONCE(o->detached)) {
+			ret = -ENODEV;
+		} else {
+			xa_for_each(&o->flows, index, entry) {
+				u64 packets = 0, bytes = 0;
+				struct zte_npu_flow_record *r;
+
+				if (entry->retired || entry->refused)
+					continue;
+				if (entry->in_ddr)
+					total_ddr++;
+				else
+					total_zcam++;
+				if (!recs || out_cnt >= cap)
+					continue;
+				r = &recs[out_cnt++];
+				memcpy(r->key, entry->key, sizeof(r->key));
+				if (entry->upstream)
+					r->flags |= ZTE_NPU_FLOW_F_UPSTREAM;
+				if (entry->lan_routed)
+					r->flags |= ZTE_NPU_FLOW_F_LAN_ROUTED;
+				if (entry->in_ddr)
+					r->flags |= ZTE_NPU_FLOW_F_IN_DDR;
+				r->queue = entry->spec.data.egress_queue;
+				if (entry->spec.data.police_set) {
+					r->flags |= ZTE_NPU_FLOW_F_POLICE_SET;
+					r->meter_bucket = entry->spec.data.meter_bucket;
+				}
+				if (entry->has_stat &&
+				    !zte_nppt_stats_read(o->np, entry->stat,
+							 &packets, &bytes)) {
+					r->flags |= ZTE_NPU_FLOW_F_HAS_STAT;
+					if (entry->stat_group)
+						r->flags |= ZTE_NPU_FLOW_F_STAT_SHARED;
+					r->packets = packets;
+					r->bytes = bytes;
+				}
+			}
+		}
+		mutex_unlock(&o->lock);
+		zte_nppt_end(o->np);
+		if (!ret && out_cnt &&
+		    copy_to_user(u64_to_user_ptr(freq.records_ptr), recs,
+				 (size_t)out_cnt * sizeof(*recs)))
+			ret = -EFAULT;
+		kvfree(recs);
+		if (!ret) {
+			freq.version = ZTE_NPU_CTL_VERSION;
+			freq.count = out_cnt;
+			freq.total_zcam = total_zcam;
+			freq.total_ddr = total_ddr;
+			if (copy_to_user(uarg, &freq, sizeof(freq)))
+				ret = -EFAULT;
+		}
+		break;
+	}
+	case ZTE_NPU_CTL_IOC_GET_QOS_STATUS: {
+		struct zte_npu_qos_status *qst;
+
+		qst = kzalloc(sizeof(*qst), GFP_KERNEL);
+		if (!qst) {
+			ret = -ENOMEM;
+			break;
+		}
+		ret = zte_nppt_qos_status(o->np, qst);
+		if (!ret) {
+			if (READ_ONCE(experimental_police))
+				qst->flags |= ZTE_NPU_QOS_F_POLICE_ENABLED;
+			if (READ_ONCE(experimental_mac_limits))
+				qst->flags |= ZTE_NPU_QOS_F_MAC_LIMIT_ENABLED;
+			if (READ_ONCE(experimental_nat66))
+				qst->flags |= ZTE_NPU_QOS_F_NAT66_ENABLED;
+			if (READ_ONCE(experimental_4in6_pppoe))
+				qst->flags |= ZTE_NPU_QOS_F_4IN6_PPPOE_ENABLED;
+			if (copy_to_user(uarg, qst, sizeof(*qst)))
+				ret = -EFAULT;
+		}
+		kfree(qst);
+		break;
+	}
+	case ZTE_NPU_CTL_IOC_QOS_OP: {
+		struct zte_npu_qos_op_req qreq;
+
+		if (copy_from_user(&qreq, uarg, sizeof(qreq))) {
+			ret = -EFAULT;
+			break;
+		}
+		if (qreq.version != ZTE_NPU_CTL_VERSION ||
+		    qreq.reserved != 0U || qreq.reserved2 != 0U) {
+			ret = -EINVAL;
+			break;
+		}
+		if (READ_ONCE(o->detached)) {
+			ret = -ENODEV;
+			break;
+		}
+		if (qreq.op == ZTE_NPU_QOS_OP_SET_FLAGS &&
+		    ((qreq.flags_mask & ~ZTE_NPU_QOS_F_ALL_MASK) ||
+		     (qreq.flags_val & ~ZTE_NPU_QOS_F_ALL_MASK))) {
+			ret = -EINVAL;
+			break;
+		}
+		ret = zte_nppt_qos_op(o->np, &qreq);
+		if (!ret && qreq.op == ZTE_NPU_QOS_OP_SET_FLAGS) {
+			if (qreq.flags_mask & ZTE_NPU_QOS_F_POLICE_ENABLED)
+				WRITE_ONCE(experimental_police,
+					   !!(qreq.flags_val &
+					      ZTE_NPU_QOS_F_POLICE_ENABLED));
+			if (qreq.flags_mask & ZTE_NPU_QOS_F_MAC_LIMIT_ENABLED)
+				WRITE_ONCE(experimental_mac_limits,
+					   !!(qreq.flags_val &
+					      ZTE_NPU_QOS_F_MAC_LIMIT_ENABLED));
+			if (qreq.flags_mask & ZTE_NPU_QOS_F_NAT66_ENABLED)
+				WRITE_ONCE(experimental_nat66,
+					   !!(qreq.flags_val &
+					      ZTE_NPU_QOS_F_NAT66_ENABLED));
+			if (qreq.flags_mask & ZTE_NPU_QOS_F_4IN6_PPPOE_ENABLED)
+				WRITE_ONCE(experimental_4in6_pppoe,
+					   !!(qreq.flags_val &
+					      ZTE_NPU_QOS_F_4IN6_PPPOE_ENABLED));
+		}
+		break;
+	}
+	case ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS: {
+		struct zte_npu_wan_ports_req *wreq;
+
+		wreq = kzalloc(sizeof(*wreq), GFP_KERNEL);
+		if (!wreq) {
+			ret = -ENOMEM;
+			break;
+		}
+		if (copy_from_user(wreq, uarg, sizeof(*wreq))) {
+			kfree(wreq);
+			ret = -EFAULT;
+			break;
+		}
+		if (wreq->version != ZTE_NPU_CTL_VERSION) {
+			kfree(wreq);
+			ret = -EINVAL;
+			break;
+		}
+		if (READ_ONCE(o->detached))
+			ret = -ENODEV;
+		else
+			ret = zte_nppt_sync_wan_ports(o->np, wreq);
+		if (!ret && copy_to_user(uarg, wreq, sizeof(*wreq)))
+			ret = -EFAULT;
+		kfree(wreq);
+		break;
+	}
+	case ZTE_NPU_CTL_IOC_SQM_SNAP: {
+#ifdef CONFIG_NF_FLOW_TABLE_SQM
+		struct zte_npu_sqm_snap_req *sreq;
+		struct nf_sqm_snap_kreq *kreq;
+
+		BUILD_BUG_ON(sizeof(struct zte_npu_sqm_wl_entry) !=
+			     sizeof(struct nf_sqm_wl_rec));
+		BUILD_BUG_ON(sizeof(struct zte_npu_sqm_app_hit) !=
+			     sizeof(struct nf_sqm_app_hit_rec));
+		BUILD_BUG_ON(sizeof(struct zte_npu_sqm_flow_cap_entry) !=
+			     sizeof(struct nf_sqm_flow_cap_rec));
+		BUILD_BUG_ON(sizeof(struct zte_npu_sqm_client_entry) !=
+			     sizeof(struct nf_sqm_client_rec));
+		BUILD_BUG_ON(sizeof(struct zte_npu_sqm_port_entry) !=
+			     sizeof(struct nf_sqm_port_rec));
+		BUILD_BUG_ON(sizeof(struct zte_npu_sqm_qstat) !=
+			     sizeof(struct nf_sqm_qstat_rec));
+
+		sreq = kzalloc(sizeof(*sreq), GFP_KERNEL);
+		kreq = kzalloc(sizeof(*kreq), GFP_KERNEL);
+		if (!sreq || !kreq) {
+			kfree(sreq);
+			kfree(kreq);
+			ret = -ENOMEM;
+			break;
+		}
+		if (copy_from_user(sreq, uarg, sizeof(*sreq))) {
+			kfree(sreq);
+			kfree(kreq);
+			ret = -EFAULT;
+			break;
+		}
+		if (sreq->version != ZTE_NPU_CTL_VERSION) {
+			kfree(sreq);
+			kfree(kreq);
+			ret = -EINVAL;
+			break;
+		}
+
+		kreq->max_whitelist = min_t(u32, sreq->max_whitelist,
+					    ZTE_NPU_SQM_MAX_WL_BATCH);
+		kreq->max_app_hits = min_t(u32, sreq->max_app_hits,
+					   ZTE_NPU_SQM_MAX_APPHIT_BATCH);
+		kreq->max_flow_caps = min_t(u32, sreq->max_flow_caps,
+					    ZTE_NPU_SQM_MAX_FCAP_BATCH);
+		kreq->max_clients = min_t(u32, sreq->max_clients,
+					  ZTE_NPU_SQM_MAX_CLIENT_BATCH);
+		kreq->max_ports = min_t(u32, sreq->max_ports,
+					ZTE_NPU_SQM_MAX_PORT_BATCH);
+
+		if ((kreq->max_whitelist && !sreq->whitelist_ptr) ||
+		    (kreq->max_app_hits && !sreq->app_hits_ptr) ||
+		    (kreq->max_flow_caps && !sreq->flow_caps_ptr) ||
+		    (kreq->max_clients && !sreq->clients_ptr) ||
+		    (kreq->max_ports && !sreq->ports_ptr)) {
+			kfree(sreq);
+			kfree(kreq);
+			ret = -EINVAL;
+			break;
+		}
+		if (kreq->max_whitelist) {
+			kreq->whitelist = kvcalloc(kreq->max_whitelist,
+						   sizeof(*kreq->whitelist),
+						   GFP_KERNEL);
+			if (!kreq->whitelist)
+				ret = -ENOMEM;
+		}
+		if (!ret && kreq->max_app_hits) {
+			kreq->app_hits = kvcalloc(kreq->max_app_hits,
+						  sizeof(*kreq->app_hits),
+						  GFP_KERNEL);
+			if (!kreq->app_hits)
+				ret = -ENOMEM;
+		}
+		if (!ret && kreq->max_flow_caps) {
+			kreq->flow_caps_out = kvcalloc(kreq->max_flow_caps,
+						       sizeof(*kreq->flow_caps_out),
+						       GFP_KERNEL);
+			if (!kreq->flow_caps_out)
+				ret = -ENOMEM;
+		}
+		if (!ret && kreq->max_clients) {
+			kreq->clients = kvcalloc(kreq->max_clients,
+						 sizeof(*kreq->clients),
+						 GFP_KERNEL);
+			if (!kreq->clients)
+				ret = -ENOMEM;
+		}
+		if (!ret && kreq->max_ports) {
+			kreq->ports = kvcalloc(kreq->max_ports,
+					       sizeof(*kreq->ports),
+					       GFP_KERNEL);
+			if (!kreq->ports)
+				ret = -ENOMEM;
+		}
+
+		if (!ret)
+			ret = nf_flow_sqm_fill_snap(&init_net, kreq);
+		if (!ret) {
+			sreq->version = ZTE_NPU_CTL_VERSION;
+			sreq->enabled = kreq->enabled;
+			sreq->sensitivity = kreq->sensitivity;
+			sreq->ds_bt_mode = kreq->ds_bt_mode;
+			sreq->ds_bt_active = kreq->ds_bt_active;
+			sreq->trust_dscp = kreq->trust_dscp;
+			sreq->wash_dscp_up = kreq->wash_dscp_up;
+			sreq->wash_dscp_down = kreq->wash_dscp_down;
+			sreq->hi_prio_level = kreq->hi_prio_level;
+			sreq->obs_pkts = kreq->obs_pkts;
+			sreq->fanout_thresh = kreq->fanout_thresh;
+			sreq->port_ttl = kreq->port_ttl;
+			sreq->p2p_ttl = kreq->p2p_ttl;
+			sreq->udp_game_max_pps = kreq->udp_game_max_pps;
+			sreq->ack_demote_ratio = kreq->ack_demote_ratio;
+			sreq->domain_rules = kreq->domain_rules;
+			sreq->sig_rules = kreq->sig_rules;
+			sreq->active_probes = kreq->active_probes;
+			sreq->whitelist_count = kreq->whitelist_count;
+			sreq->learned_ports = kreq->learned_ports;
+			sreq->active_p2p_clients = kreq->active_p2p_clients;
+			sreq->policy_gen = kreq->policy_gen;
+			sreq->flow_caps = kreq->flow_caps;
+			sreq->cap_buckets = kreq->cap_buckets;
+			sreq->cap_buckets_max = kreq->cap_buckets_max;
+			sreq->seddr_mb = kreq->seddr_mb;
+			sreq->probes_max = kreq->probes_max;
+			sreq->custom_rules = kreq->custom_rules;
+			sreq->ds_bt_rate_kbps = kreq->ds_bt_rate_kbps;
+			sreq->ds_bulk_rate_kbps = kreq->ds_bulk_rate_kbps;
+			sreq->elephant_mb = kreq->elephant_mb;
+			sreq->port_hw_hits = kreq->port_hw_hits;
+			memcpy(sreq->wan_dev, kreq->wan_dev, sizeof(sreq->wan_dev));
+			memcpy(sreq->counters, kreq->counters, sizeof(sreq->counters));
+			memcpy(sreq->queues, kreq->queues, sizeof(sreq->queues));
+			sreq->out_whitelist = kreq->out_whitelist;
+			sreq->out_app_hits = kreq->out_app_hits;
+			sreq->out_flow_caps = kreq->out_flow_caps;
+			sreq->out_clients = kreq->out_clients;
+			sreq->out_ports = kreq->out_ports;
+
+			if (kreq->out_whitelist &&
+			    copy_to_user(u64_to_user_ptr(sreq->whitelist_ptr),
+					 kreq->whitelist,
+					 (size_t)kreq->out_whitelist *
+					 sizeof(*kreq->whitelist)))
+				ret = -EFAULT;
+			if (!ret && kreq->out_app_hits &&
+			    copy_to_user(u64_to_user_ptr(sreq->app_hits_ptr),
+					 kreq->app_hits,
+					 (size_t)kreq->out_app_hits *
+					 sizeof(*kreq->app_hits)))
+				ret = -EFAULT;
+			if (!ret && kreq->out_flow_caps &&
+			    copy_to_user(u64_to_user_ptr(sreq->flow_caps_ptr),
+					 kreq->flow_caps_out,
+					 (size_t)kreq->out_flow_caps *
+					 sizeof(*kreq->flow_caps_out)))
+				ret = -EFAULT;
+			if (!ret && kreq->out_clients &&
+			    copy_to_user(u64_to_user_ptr(sreq->clients_ptr),
+					 kreq->clients,
+					 (size_t)kreq->out_clients *
+					 sizeof(*kreq->clients)))
+				ret = -EFAULT;
+			if (!ret && kreq->out_ports &&
+			    copy_to_user(u64_to_user_ptr(sreq->ports_ptr),
+					 kreq->ports,
+					 (size_t)kreq->out_ports *
+					 sizeof(*kreq->ports)))
+				ret = -EFAULT;
+			if (!ret && copy_to_user(uarg, sreq, sizeof(*sreq)))
+				ret = -EFAULT;
+		}
+
+		kvfree(kreq->whitelist);
+		kvfree(kreq->app_hits);
+		kvfree(kreq->flow_caps_out);
+		kvfree(kreq->clients);
+		kvfree(kreq->ports);
+		kfree(kreq);
+		kfree(sreq);
+#else
+		ret = -EOPNOTSUPP;
+#endif
+		break;
+	}
+	case ZTE_NPU_CTL_IOC_SQM_CMD: {
+		struct zte_npu_sqm_cmd_req creq;
+		u8 *cbuf;
+
+		if (copy_from_user(&creq, uarg, sizeof(creq))) {
+			ret = -EFAULT;
+			break;
+		}
+		if (creq.version != ZTE_NPU_CTL_VERSION ||
+		    creq.flags != 0U || creq.reserved != 0U ||
+		    !creq.len || creq.len > ZTE_NPU_SQM_MAX_CMD_BYTES ||
+		    !creq.buf_ptr) {
+			ret = -EINVAL;
+			break;
+		}
+		cbuf = kvzalloc(creq.len, GFP_KERNEL);
+		if (!cbuf) {
+			ret = -ENOMEM;
+			break;
+		}
+		if (copy_from_user(cbuf, u64_to_user_ptr(creq.buf_ptr),
+				   creq.len)) {
+			kvfree(cbuf);
+			ret = -EFAULT;
+			break;
+		}
+		if (memchr(cbuf, '\0', creq.len) != NULL) {
+			memzero_explicit(cbuf, creq.len);
+			kvfree(cbuf);
+			ret = -EINVAL;
+			break;
+		}
+		ret = nf_flow_sqm_ctl_cmd(&init_net, (const char *)cbuf,
+					  creq.len);
+		memzero_explicit(cbuf, creq.len);
+		kvfree(cbuf);
+		break;
+	}
+	case ZTE_NPU_CTL_IOC_SQM_MAC_SNAP: {
+#ifdef CONFIG_NF_FLOW_TABLE_SQM
+		struct zte_npu_sqm_mac_snap_req *mreq;
+		struct nf_sqm_mac_snap_kreq *mkreq;
+
+		BUILD_BUG_ON(sizeof(struct zte_npu_sqm_mac_app) !=
+			     sizeof(struct nf_sqm_mac_app_rec));
+		BUILD_BUG_ON(sizeof(struct zte_npu_sqm_mac_rec) !=
+			     sizeof(struct nf_sqm_mac_rec));
+		BUILD_BUG_ON(sizeof(struct zte_npu_sqm_mac_rule_rec) !=
+			     sizeof(struct nf_sqm_mac_rule_rec));
+		BUILD_BUG_ON(sizeof(struct zte_npu_sqm_audit_rec) !=
+			     sizeof(struct nf_sqm_audit_rec));
+
+		mreq = kzalloc(sizeof(*mreq), GFP_KERNEL);
+		mkreq = kzalloc(sizeof(*mkreq), GFP_KERNEL);
+		if (!mreq || !mkreq) {
+			kfree(mreq);
+			kfree(mkreq);
+			ret = -ENOMEM;
+			break;
+		}
+		if (copy_from_user(mreq, uarg, sizeof(*mreq))) {
+			kfree(mreq);
+			kfree(mkreq);
+			ret = -EFAULT;
+			break;
+		}
+		if (mreq->version != ZTE_NPU_CTL_VERSION) {
+			kfree(mreq);
+			kfree(mkreq);
+			ret = -EINVAL;
+			break;
+		}
+		mkreq->max_macs = min_t(u32, mreq->max_macs,
+					ZTE_NPU_SQM_MAX_MAC_BATCH);
+		mkreq->max_rules = min_t(u32, mreq->max_rules,
+					 ZTE_NPU_SQM_MAX_MPOL_BATCH);
+		mkreq->max_audits = min_t(u32, mreq->max_audits,
+					  ZTE_NPU_SQM_MAX_AUDIT_BATCH);
+		if ((mkreq->max_macs && !mreq->macs_ptr) ||
+		    (mkreq->max_rules && !mreq->rules_ptr) ||
+		    (mkreq->max_audits && !mreq->audits_ptr)) {
+			kfree(mreq);
+			kfree(mkreq);
+			ret = -EINVAL;
+			break;
+		}
+		if (mkreq->max_macs) {
+			mkreq->macs = kvcalloc(mkreq->max_macs,
+					       sizeof(*mkreq->macs),
+					       GFP_KERNEL);
+			if (!mkreq->macs)
+				ret = -ENOMEM;
+		}
+		if (!ret && mkreq->max_rules) {
+			mkreq->rules = kvcalloc(mkreq->max_rules,
+						sizeof(*mkreq->rules),
+						GFP_KERNEL);
+			if (!mkreq->rules)
+				ret = -ENOMEM;
+		}
+		if (!ret && mkreq->max_audits) {
+			mkreq->audits = kvcalloc(mkreq->max_audits,
+						 sizeof(*mkreq->audits),
+						 GFP_KERNEL);
+			if (!mkreq->audits)
+				ret = -ENOMEM;
+		}
+		if (!ret)
+			ret = nf_flow_sqm_fill_mac_snap(&init_net, mkreq);
+		if (!ret) {
+			mreq->version = ZTE_NPU_CTL_VERSION;
+			mreq->tz_offset_min = mkreq->tz_offset_min;
+			mreq->cur_slot = mkreq->cur_slot;
+			mreq->cur_wday = mkreq->cur_wday;
+			mreq->cur_min_of_day = mkreq->cur_min_of_day;
+			mreq->out_macs = mkreq->out_macs;
+			mreq->out_rules = mkreq->out_rules;
+			mreq->out_audits = mkreq->out_audits;
+			if (mkreq->out_macs &&
+			    copy_to_user(u64_to_user_ptr(mreq->macs_ptr),
+					 mkreq->macs,
+					 (size_t)mkreq->out_macs *
+					 sizeof(*mkreq->macs)))
+				ret = -EFAULT;
+			if (!ret && mkreq->out_rules &&
+			    copy_to_user(u64_to_user_ptr(mreq->rules_ptr),
+					 mkreq->rules,
+					 (size_t)mkreq->out_rules *
+					 sizeof(*mkreq->rules)))
+				ret = -EFAULT;
+			if (!ret && mkreq->out_audits &&
+			    copy_to_user(u64_to_user_ptr(mreq->audits_ptr),
+					 mkreq->audits,
+					 (size_t)mkreq->out_audits *
+					 sizeof(*mkreq->audits)))
+				ret = -EFAULT;
+			if (!ret && copy_to_user(uarg, mreq, sizeof(*mreq)))
+				ret = -EFAULT;
+		}
+		kvfree(mkreq->macs);
+		kvfree(mkreq->rules);
+		kvfree(mkreq->audits);
+		kfree(mkreq);
+		kfree(mreq);
+#else
+		ret = -EOPNOTSUPP;
+#endif
+		break;
+	}
+	case ZTE_NPU_CTL_IOC_TUN_OP: {
+		struct zte_npu_tun_op_req *treq;
+
+		treq = kzalloc(sizeof(*treq), GFP_KERNEL);
+		if (!treq) {
+			ret = -ENOMEM;
+			break;
+		}
+		if (copy_from_user(treq, uarg, sizeof(*treq))) {
+			kfree(treq);
+			ret = -EFAULT;
+			break;
+		}
+		if (treq->op == ZTE_NPU_TUN_OP_SET_CMD && !capable(CAP_NET_ADMIN)) {
+			memzero_explicit(treq->cmd, sizeof(treq->cmd));
+			kfree(treq);
+			ret = -EPERM;
+			break;
+		}
+		ret = zte_nppt_tun_op(o->np, treq);
+		memzero_explicit(treq->cmd, sizeof(treq->cmd));
+		treq->cmd_len = 0;
+		if (!ret && copy_to_user(uarg, treq, sizeof(*treq)))
+			ret = -EFAULT;
+		kfree(treq);
+		break;
+	}
+	default:
+		ret = -ENOTTY;
+		break;
+	}
+
+	kref_put(&o->ref, zx279133_offload_release);
+	return ret;
+}
+
+static const struct file_operations zx279133_ctl_fops = {
+	.owner = THIS_MODULE,
+	.unlocked_ioctl = zx279133_ctl_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
+};
+
+static struct miscdevice zx279133_ctl_misc = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "zx279133-ctl",
+	.fops = &zx279133_ctl_fops,
+	.mode = 0600,
+};
+
 static int __init zx279133_fnoffload_init(void)
 {
 	int ret;
-
 	ret = register_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
 	if (ret)
 		return ret;
-	ret = zte_nppt_register_client(&zx279133_offload_ops);
-	if (ret)
+	ret = misc_register(&zx279133_ctl_misc);
+	if (ret) {
 		unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
+		return ret;
+	}
+	ret = zte_nppt_register_client(&zx279133_offload_ops);
+	if (ret) {
+		misc_deregister(&zx279133_ctl_misc);
+		unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
+	}
 	return ret;
 }
 
 static void __exit zx279133_fnoffload_exit(void)
 {
+	misc_deregister(&zx279133_ctl_misc);
 	unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
 	zte_nppt_unregister_client(&zx279133_offload_ops);
 	cancel_work_sync(&zx279133_ft_resync_work);

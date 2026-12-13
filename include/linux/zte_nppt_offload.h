@@ -174,9 +174,20 @@ int zte_nppt_host_limit(struct zte_nppt *np, struct zte_nppt_host *host,
 void zte_nppt_host_watch(struct zte_nppt *np, u8 slot, const u8 *mac);
 
 bool zte_nppt_sqm_enabled(struct zte_nppt *np);
+bool zte_nppt_qos_split_enabled(struct zte_nppt *np);
+u8 zte_nppt_qos_default_qmask(struct zte_nppt *np);
 u32 zte_nppt_seddr_mb(struct zte_nppt *np);
 void zte_nppt_seddr_port_hint_set(struct zte_nppt *np, u16 dport, u8 hint);
 void zte_nppt_seddr_flow_qos_sync(struct zte_nppt *np, u16 slot,
 				  u8 queue, u16 plcr_id, bool valid);
 u64 zte_nppt_seddr_port_hits(struct zte_nppt *np);
+
+struct zte_npu_qos_status;
+struct zte_npu_qos_op_req;
+struct zte_npu_wan_ports_req;
+struct zte_npu_tun_op_req;
+int zte_nppt_qos_status(struct zte_nppt *np, struct zte_npu_qos_status *st);
+int zte_nppt_qos_op(struct zte_nppt *np, const struct zte_npu_qos_op_req *req);
+int zte_nppt_sync_wan_ports(struct zte_nppt *np, struct zte_npu_wan_ports_req *req);
+int zte_nppt_tun_op(struct zte_nppt *np, struct zte_npu_tun_op_req *req);
 #endif
