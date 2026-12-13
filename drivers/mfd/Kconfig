@@ -2581,4 +2581,13 @@ config MFD_MAX7360
 	  of the device.
 
 endmenu
+
+config MFD_ZX279201
+	tristate "ZTE ZX279201 companion switch management"
+	depends on SPI && OF_MDIO
+	select REGMAP
+	help
+	  SPI register management, 10GBASE-R/2500BASE-X SerDes/PCS setup,
+	  and optional DT-gated mini-OLT support for the ZTE ZX279201 companion.
+
 endif
