@@ -6210,14 +6210,17 @@ static int __netif_receive_skb_core(struct sk_buff **pskb, bool pfmemalloc,
 #endif
 	skb_reset_mac_len(skb);
 
-	if (static_branch_unlikely(&zte_wifi_offload_needed_key) &&
-	    !skb->zte_wifi_punted) {
-		zte_wifi_offload_rx_hook_t wifi_hook =
-			rcu_dereference(zte_wifi_offload_rx_hook);
+	if (static_branch_unlikely(&zte_wifi_offload_needed_key)) {
+		if (unlikely(skb->zte_wifi_punted)) {
+			skb->zte_wifi_punted = 0;
+		} else {
+			zte_wifi_offload_rx_hook_t wifi_hook =
+				rcu_dereference(zte_wifi_offload_rx_hook);
 
-		if (wifi_hook && wifi_hook(skb)) {
-			ret = NET_RX_SUCCESS;
-			goto out;
+			if (wifi_hook && wifi_hook(skb)) {
+				ret = NET_RX_SUCCESS;
+				goto out;
+			}
 		}
 	}
 

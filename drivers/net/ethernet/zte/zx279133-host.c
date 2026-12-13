@@ -3,6 +3,8 @@
 #include <linux/bitmap.h>
 #include <linux/device.h>
 #include <linux/etherdevice.h>
+#include <linux/hashtable.h>
+#include <linux/unaligned.h>
 #include <linux/if_arp.h>
 #include <linux/if_bridge.h>
 #include <linux/if_vlan.h>
@@ -23,6 +25,7 @@
 #include <net/switchdev.h>
 
 #include "zx279133-host.h"
+#include "zx279133-wifi.h"
 
 #define ZX279133_ZCAM_BLOCKS	4
 #define ZX279133_ZCAM_CELLS	5
@@ -36,6 +39,7 @@
 #define ZX279133_HOST_PORT_MAX	62
 #define ZX279133_L2_FDB_CACHE_MAX	1024U
 #define ZX279133_L2_FDB_AGED_MAX	512U
+#define ZX279133_HOST_AGE_POLL_INTERVAL	(30 * HZ)
 
 struct zx279133_l2_fdb_rec {
 	unsigned long last_seen;
@@ -51,6 +55,7 @@ struct zx279133_l2_fdb_rec {
 
 struct zte_nppt_host {
 	struct list_head node;
+	struct hlist_node mac_node;
 	u8 mac[ETH_ALEN];
 	u16 port;
 	u8 l2_br_mask;
@@ -62,6 +67,7 @@ struct zte_nppt_host {
 	bool upload_limit;
 	bool download_limit;
 	bool l2_aged;
+	bool wifi_sta;
 	bool zombie;
 	bool module_pinned;
 };
@@ -72,6 +78,7 @@ struct zx279133_host_manager {
 	/* Protect list lifetime against atomic FDB event readers, never MMIO. */
 	spinlock_t event_lock;
 	struct list_head hosts;
+	DECLARE_HASHTABLE(host_by_mac, 8);
 	struct zx279133_l2_fdb_rec *l2_fdb_cache;
 	unsigned int l2_fdb_rover;
 	u8 policy_watch[32][ETH_ALEN];
@@ -86,6 +93,7 @@ struct zx279133_host_manager {
 	struct notifier_block bridge_nb;
 	struct work_struct sync_work;
 	struct work_struct l2_sync_work;
+	struct delayed_work age_work;
 	atomic_t sync_pending;
 	atomic_t l2_sync_pending;
 	int sync_error;
@@ -94,6 +102,11 @@ struct zx279133_host_manager {
 	bool updating;
 	bool registered;
 };
+
+static inline u32 zx279133_host_mac_hash(const u8 *mac)
+{
+	return get_unaligned_be32(mac + 2);
+}
 
 static unsigned int zx279133_zcam_slot(u8 zblock, u8 zcell, u8 zaddr)
 {
@@ -171,16 +184,24 @@ void zx279133_hosts_zcam_release(struct zx279133_host_manager *manager,
 	clear_bit(zx279133_zcam_slot(block, cell, addr), manager->zcam_used);
 }
 
+static u32 zx279133_host_age_id(const struct zte_nppt_host *host)
+{
+	return ZX279133_HOST_AGE_BASE +
+	       zx279133_zcam_slot(host->zblock, host->zcell, host->zaddr);
+}
+
 static void zx279133_host_entry_build_full(u32 *w, const u8 *mac, u16 port,
 					   u8 l2_br_mask, u8 limit_slot,
 					   bool upload_limit,
-					   bool download_limit)
+					   bool download_limit, u32 age_id)
 {
 	/*
 	 * Inline SDT9 row -> PPU response 0x24 (6-bit downward shift in w[0]):
 	 *  - bits 33:28 (w[1][1:0]:w[0][31:28]) -> 0x24[27:22]: port (0 = PON)
 	 *  - bits 19:16 (w[0][19:16])           -> 0x24[13:10]: D-13 l2_br_mask
 	 *  - bits 15:4  (w[0][15:4])            -> 0x24[9:0]+ : MAC rate-limit
+	 *  - w[1][22:5]                         -> 18-bit SE HW 1-bit age_idx
+	 *    (OEM np.ko:__se_hash_table_set_by_sdt_info @ 0x835e8..0x8392c)
 	 */
 	w[0] = ((u32)(port & 0xfU) << 28) |
 	       ((u32)(l2_br_mask & 0xfU) << 16);
@@ -189,7 +210,8 @@ static void zx279133_host_entry_build_full(u32 *w, const u8 *mac, u16 port,
 			(upload_limit ? BIT(5) : 0U) |
 			(download_limit ? BIT(4) : 0U);
 	/* Key: the MAC least-significant byte first, then VID 0. */
-	w[1] = ((port >> 4) & 0x3U) | ((u32)mac[5] << 24);
+	w[1] = ((port >> 4) & 0x3U) | ((age_id & 0x3ffffU) << 5) |
+	       ((u32)mac[5] << 24);
 	w[2] = mac[4] | ((u32)mac[3] << 8) | ((u32)mac[2] << 16) |
 	       ((u32)mac[1] << 24);
 	w[3] = mac[0] | ZX279133_HOST_FLAGS;
@@ -204,7 +226,8 @@ static int zx279133_host_write_zcam(struct zx279133_host_manager *manager,
 	zx279133_host_entry_build_full(words, host->mac, host->port,
 				       host->l2_br_mask, host->limit_slot,
 				       host->upload_limit,
-				       host->download_limit);
+				       host->download_limit,
+				       zx279133_host_age_id(host));
 	spin_lock_bh(&manager->event_lock);
 	manager->updating = true;
 	spin_unlock_bh(&manager->event_lock);
@@ -232,6 +255,20 @@ static void zx279133_hosts_queue_l2_sync(struct zx279133_host_manager *manager)
 		return;
 	atomic_set(&manager->l2_sync_pending, 1);
 	queue_work(system_long_wq, &manager->l2_sync_work);
+}
+
+void zx279133_hosts_queue_sync_ext(struct zx279133_host_manager *manager)
+{
+	if (!manager)
+		return;
+	zx279133_hosts_queue_sync(manager);
+}
+
+void zx279133_hosts_queue_l2_sync_ext(struct zx279133_host_manager *manager)
+{
+	if (!manager)
+		return;
+	zx279133_hosts_queue_l2_sync(manager);
 }
 
 static u8 zx279133_host_lookup_l2_mask(struct zx279133_host_manager *manager,
@@ -301,6 +338,7 @@ static bool zx279133_hosts_preempt_aged_l2(struct zx279133_host_manager *manager
 				u8 vmac[ETH_ALEN];
 
 				if (victim->users || victim->zombie ||
+				    victim->wifi_sta ||
 				    !victim->l2_br_mask || !victim->l2_aged ||
 				    victim->zblock != block ||
 				    victim->zcell != cell ||
@@ -342,7 +380,8 @@ struct zte_nppt_host *zx279133_host_get(struct zx279133_host_manager *manager,
 		return ERR_PTR(-EAGAIN);
 	if (READ_ONCE(manager->sync_error))
 		return ERR_PTR(-EIO);
-	list_for_each_entry(host, &manager->hosts, node) {
+	hash_for_each_possible(manager->host_by_mac, host, mac_node,
+			       zx279133_host_mac_hash(mac)) {
 		if (!ether_addr_equal(host->mac, mac))
 			continue;
 		if (host->zombie)
@@ -352,6 +391,7 @@ struct zte_nppt_host *zx279133_host_get(struct zx279133_host_manager *manager,
 			u16 prev_port;
 			u8 prev_mask;
 			bool prev_aged;
+			bool prev_wifi;
 
 			if (host->users) {
 				zx279133_hosts_queue_sync(manager);
@@ -360,13 +400,17 @@ struct zte_nppt_host *zx279133_host_get(struct zx279133_host_manager *manager,
 			prev_port = host->port;
 			prev_mask = host->l2_br_mask;
 			prev_aged = host->l2_aged;
+			prev_wifi = host->wifi_sta;
 			host->port = port;
 			host->l2_br_mask = zx279133_host_lookup_l2_mask(
 				manager, mac, port, &host->l2_aged);
+			host->wifi_sta = zx279133_nppt_wifi_sta_on_vport(
+				manager->np, port, mac);
 			if (zx279133_host_write_zcam(manager, host)) {
 				host->port = prev_port;
 				host->l2_br_mask = prev_mask;
 				host->l2_aged = prev_aged;
+				host->wifi_sta = prev_wifi;
 				return ERR_PTR(-EIO);
 			}
 		}
@@ -396,7 +440,16 @@ struct zte_nppt_host *zx279133_host_get(struct zx279133_host_manager *manager,
 	host->port = port;
 	host->l2_br_mask = zx279133_host_lookup_l2_mask(manager, mac, port,
 							&host->l2_aged);
+	host->wifi_sta = zx279133_nppt_wifi_sta_on_vport(manager->np, port,
+							 mac);
 	host->users = 1;
+	{
+		bool stale_used = false;
+
+		(void)zte_nppt_age_read_clear(manager->np,
+					      zx279133_host_age_id(host),
+					      &stale_used);
+	}
 	ret = zx279133_host_write_zcam(manager, host);
 	if (ret) {
 		zx279133_hosts_zcam_release(manager, host->zblock, host->zcell, host->zaddr);
@@ -406,6 +459,8 @@ struct zte_nppt_host *zx279133_host_get(struct zx279133_host_manager *manager,
 	host->module_pinned = true;
 	spin_lock_bh(&manager->event_lock);
 	list_add_tail(&host->node, &manager->hosts);
+	hash_add(manager->host_by_mac, &host->mac_node,
+		 zx279133_host_mac_hash(host->mac));
 	spin_unlock_bh(&manager->event_lock);
 	return host;
 free:
@@ -430,6 +485,7 @@ static int zx279133_host_remove(struct zx279133_host_manager *manager,
 	was_pinned = host->module_pinned;
 	spin_lock_bh(&manager->event_lock);
 	list_del(&host->node);
+	hash_del(&host->mac_node);
 	spin_unlock_bh(&manager->event_lock);
 	kfree(host);
 	if (was_pinned)
@@ -449,7 +505,11 @@ int zx279133_host_put(struct zx279133_host_manager *manager, struct zte_nppt_hos
 		return -EINVAL;
 	if (--host->users)
 		return 0;
-	if (host->l2_br_mask && !host->zombie && !READ_ONCE(manager->stopping)) {
+	if (!host->zombie && !READ_ONCE(manager->stopping))
+		host->wifi_sta = zx279133_nppt_wifi_sta_on_vport(
+			manager->np, host->port, host->mac);
+	if ((host->l2_br_mask || host->wifi_sta) &&
+	    !host->zombie && !READ_ONCE(manager->stopping)) {
 		host->limit_slot = 0;
 		host->upload_limit = false;
 		host->download_limit = false;
@@ -464,6 +524,8 @@ int zx279133_host_put(struct zx279133_host_manager *manager, struct zte_nppt_hos
 		}
 	}
 	ether_addr_copy(mac, host->mac);
+	if (!host->zombie && !READ_ONCE(manager->stopping) && host->wifi_sta)
+		resync_l2 = true;
 	if (!host->zombie && !READ_ONCE(manager->stopping) &&
 	    manager->l2_fdb_cache) {
 		unsigned int i;
@@ -542,7 +604,9 @@ void zx279133_hosts_observe_l2br_mac(struct zx279133_host_manager *manager,
 		} else if (!atomic_read(&manager->l2_sync_pending) &&
 			   time_after_eq(now, r->last_retry + 2U * HZ)) {
 			r->last_retry = now;
-			list_for_each_entry(host, &manager->hosts, node) {
+			hash_for_each_possible(manager->host_by_mac, host,
+					       mac_node,
+					       zx279133_host_mac_hash(mac)) {
 				if (!host->zombie &&
 				    (host->l2_br_mask & br_bit) &&
 				    ether_addr_equal(host->mac, mac)) {
@@ -644,12 +708,14 @@ void zx279133_hosts_l2br_sync(struct zx279133_host_manager *manager)
 		u16 port;
 		u8 mask;
 		bool aged;
+		bool wifi_sta;
 		bool conflict;
 		bool handled;
 	} *agg = NULL;
 	struct zx279133_l2_fdb_rec *snap = NULL;
+	struct zx279133_wifi_sta_snap *wifi_snaps = NULL;
 	struct zte_nppt_host *host, *next;
-	unsigned int snap_cnt = 0, agg_cnt = 0, i, j;
+	unsigned int snap_cnt = 0, wifi_cnt = 0, agg_cnt = 0, i, j;
 
 	if (!manager || READ_ONCE(manager->stopping) ||
 	    READ_ONCE(manager->zcam_hw_error) || !manager->l2_fdb_cache)
@@ -666,9 +732,19 @@ void zx279133_hosts_l2br_sync(struct zx279133_host_manager *manager)
 	}
 	spin_unlock_bh(&manager->event_lock);
 
-	if (snap_cnt) {
-		agg = kvcalloc(snap_cnt, sizeof(*agg), GFP_KERNEL);
+	if (zx279133_nppt_wifi_woe_active(manager->np)) {
+		wifi_snaps = kcalloc(ZX279133_WIFI_MAX_STA_SLOTS,
+				     sizeof(*wifi_snaps), GFP_KERNEL);
+		if (wifi_snaps)
+			wifi_cnt = zx279133_nppt_wifi_sta_snapshot(
+				manager->np, wifi_snaps,
+				ZX279133_WIFI_MAX_STA_SLOTS);
+	}
+
+	if (snap_cnt + wifi_cnt) {
+		agg = kvcalloc(snap_cnt + wifi_cnt, sizeof(*agg), GFP_KERNEL);
 		if (!agg) {
+			kfree(wifi_snaps);
 			kvfree(snap);
 			return;
 		}
@@ -700,6 +776,25 @@ void zx279133_hosts_l2br_sync(struct zx279133_host_manager *manager)
 					agg[j].aged = false;
 			}
 		}
+		/* Seed SDT 9 SMAC Host for active Wi-Fi STAs (bridged or routed) */
+		for (i = 0; i < wifi_cnt; i++) {
+			for (j = 0; j < agg_cnt; j++) {
+				if (ether_addr_equal(agg[j].mac,
+						     wifi_snaps[i].mac))
+					break;
+			}
+			if (j == agg_cnt) {
+				ether_addr_copy(agg[j].mac, wifi_snaps[i].mac);
+				agg[j].port = wifi_snaps[i].vport;
+				agg[j].mask = 0;
+				agg[j].wifi_sta = true;
+				agg_cnt++;
+			} else if (!agg[j].conflict &&
+				   agg[j].port == wifi_snaps[i].vport) {
+				agg[j].wifi_sta = true;
+				agg[j].aged = false;
+			}
+		}
 	}
 
 	list_for_each_entry_safe(host, next, &manager->hosts, node) {
@@ -711,16 +806,21 @@ void zx279133_hosts_l2br_sync(struct zx279133_host_manager *manager)
 				break;
 			}
 		}
-		if (!match || match->conflict || !match->mask) {
-			if (!host->l2_br_mask)
+		if (!match || match->conflict ||
+		    (!match->mask && !match->wifi_sta)) {
+			if (!host->l2_br_mask && !host->wifi_sta)
 				continue;
 			if (host->users) {
 				u8 prev = host->l2_br_mask;
+				bool prev_wifi = host->wifi_sta;
 
 				host->l2_br_mask = 0;
 				host->l2_aged = false;
-				if (zx279133_host_write_zcam(manager, host))
+				host->wifi_sta = false;
+				if (zx279133_host_write_zcam(manager, host)) {
 					host->l2_br_mask = prev;
+					host->wifi_sta = prev_wifi;
+				}
 			} else if (!host->zombie) {
 				(void)zx279133_host_remove(manager, host);
 			}
@@ -732,33 +832,40 @@ void zx279133_hosts_l2br_sync(struct zx279133_host_manager *manager)
 			continue;
 		if (host->port != match->port) {
 			if (host->users) {
-				if (host->l2_br_mask) {
+				if (host->l2_br_mask || host->wifi_sta) {
 					u8 prev_mask = host->l2_br_mask;
 					bool prev_aged = host->l2_aged;
+					bool prev_wifi = host->wifi_sta;
 
 					host->l2_br_mask = 0;
 					host->l2_aged = false;
+					host->wifi_sta = false;
 					if (zx279133_host_write_zcam(manager, host)) {
 						host->l2_br_mask = prev_mask;
 						host->l2_aged = prev_aged;
+						host->wifi_sta = prev_wifi;
 					}
 				}
 			} else {
 				u16 prev_port = host->port;
 				u8 prev_mask = host->l2_br_mask;
 				bool prev_aged = host->l2_aged;
+				bool prev_wifi = host->wifi_sta;
 
 				host->port = match->port;
 				host->l2_br_mask = match->mask;
 				host->l2_aged = match->aged;
+				host->wifi_sta = match->wifi_sta;
 				if (zx279133_host_write_zcam(manager, host)) {
 					host->port = prev_port;
 					host->l2_br_mask = prev_mask;
 					host->l2_aged = prev_aged;
+					host->wifi_sta = prev_wifi;
 				}
 			}
 		} else {
 			host->l2_aged = match->aged;
+			host->wifi_sta = match->wifi_sta;
 			if (host->l2_br_mask != match->mask) {
 				u8 prev_mask = host->l2_br_mask;
 
@@ -773,7 +880,8 @@ void zx279133_hosts_l2br_sync(struct zx279133_host_manager *manager)
 		u8 key[ZX279133_FAST_KEY_SIZE] = {};
 		unsigned int k;
 
-		if (agg[j].handled || agg[j].conflict || !agg[j].mask)
+		if (agg[j].handled || agg[j].conflict ||
+		    (!agg[j].mask && !agg[j].wifi_sta))
 			continue;
 		host = kzalloc(sizeof(*host), GFP_KERNEL);
 		if (!host)
@@ -791,6 +899,14 @@ void zx279133_hosts_l2br_sync(struct zx279133_host_manager *manager)
 		host->port = agg[j].port;
 		host->l2_br_mask = agg[j].mask;
 		host->l2_aged = agg[j].aged;
+		host->wifi_sta = agg[j].wifi_sta;
+		{
+			bool stale_used = false;
+
+			(void)zte_nppt_age_read_clear(manager->np,
+						      zx279133_host_age_id(host),
+						      &stale_used);
+		}
 		if (zx279133_host_write_zcam(manager, host)) {
 			zx279133_hosts_zcam_release(manager, host->zblock,
 						    host->zcell, host->zaddr);
@@ -799,16 +915,75 @@ void zx279133_hosts_l2br_sync(struct zx279133_host_manager *manager)
 		}
 		spin_lock_bh(&manager->event_lock);
 		list_add_tail(&host->node, &manager->hosts);
+		hash_add(manager->host_by_mac, &host->mac_node,
+			 zx279133_host_mac_hash(host->mac));
 		spin_unlock_bh(&manager->event_lock);
 	}
 
+	kfree(wifi_snaps);
 	kvfree(agg);
 	kvfree(snap);
 }
 
+void zx279133_hosts_age_poll_locked(struct zx279133_host_manager *manager)
+{
+	struct zte_nppt_host *host;
+	unsigned long now;
+	unsigned int i;
+
+	if (!manager || READ_ONCE(manager->stopping) ||
+	    atomic_read(&manager->sync_pending))
+		return;
+
+	now = jiffies;
+	list_for_each_entry(host, &manager->hosts, node) {
+		bool used = false;
+
+		if (host->zombie || (!host->l2_br_mask && !host->wifi_sta))
+			continue;
+		if (zte_nppt_age_read_clear(manager->np,
+					    zx279133_host_age_id(host),
+					    &used) || !used)
+			continue;
+
+		host->l2_aged = false;
+		if (host->wifi_sta)
+			zx279133_nppt_wifi_note_sta_active(manager->np,
+							   host->mac);
+		if (!manager->l2_fdb_cache)
+			continue;
+
+		rcu_read_lock();
+		spin_lock_bh(&manager->event_lock);
+		for (i = 0; i < ZX279133_L2_FDB_CACHE_MAX; i++) {
+			struct zx279133_l2_fdb_rec *r =
+				&manager->l2_fdb_cache[i];
+			struct net_device *br_dev;
+
+			if (!r->used || !ether_addr_equal(r->mac, host->mac))
+				continue;
+			r->last_seen = now;
+			r->aged_in_sw = false;
+			if (r->is_static || r->br_ifindex <= 0)
+				continue;
+			br_dev = dev_get_by_index_rcu(&init_net, r->br_ifindex);
+			if (br_dev)
+				br_fdb_refresh_offload_rcu(br_dev, r->mac,
+							   r->vid);
+		}
+		spin_unlock_bh(&manager->event_lock);
+		rcu_read_unlock();
+	}
+}
+
 bool zx279133_hosts_active(struct zx279133_host_manager *manager)
 {
-	return !list_empty(&manager->hosts);
+	bool active;
+
+	spin_lock_bh(&manager->event_lock);
+	active = !list_empty(&manager->hosts);
+	spin_unlock_bh(&manager->event_lock);
+	return active;
 }
 
 int zx279133_hosts_reap(struct zx279133_host_manager *manager, bool ready)
@@ -843,11 +1018,14 @@ void zx279133_hosts_show(struct zx279133_host_manager *manager, struct seq_file 
 	seq_printf(s, "host_sync pending %d error %d zcam_used %u\n",
 		   atomic_read(&manager->sync_pending), READ_ONCE(manager->sync_error),
 		   bitmap_weight(manager->zcam_used, ZX279133_ZCAM_SLOTS));
+	spin_lock_bh(&manager->event_lock);
 	list_for_each_entry(host, &manager->hosts, node)
-		seq_printf(s, "host %pM port %u l2_mask %#x aged %u zcam %u/%u/%u flows %u\n",
+		seq_printf(s, "host %pM port %u l2_mask %#x wifi %u aged %u zcam %u/%u/%u flows %u\n",
 			   host->mac, host->port, host->l2_br_mask,
+			   host->wifi_sta ? 1U : 0U,
 			   host->l2_aged ? 1U : 0U,
 			   host->zblock, host->zcell, host->zaddr, host->users);
+	spin_unlock_bh(&manager->event_lock);
 }
 
 static bool zx279133_host_device_owned(struct zx279133_host_manager *manager,
@@ -864,6 +1042,30 @@ static bool zx279133_host_device_owned(struct zx279133_host_manager *manager,
 static int zx279133_host_lower_owned(struct net_device *dev, struct netdev_nested_priv *priv)
 {
 	return zx279133_host_device_owned(priv->data, dev);
+}
+
+static int zx279133_host_lower_wifi(struct net_device *dev,
+				    struct netdev_nested_priv *priv)
+{
+	struct zx279133_host_manager *manager = priv->data;
+
+	return zte_nppt_is_wifi_dev(manager->np, dev);
+}
+
+static bool zx279133_host_wifi_path(struct zx279133_host_manager *manager,
+				    struct net_device *dev)
+{
+	struct netdev_nested_priv priv = { .data = manager };
+	bool is_wifi;
+
+	if (!manager || !dev)
+		return false;
+	rcu_read_lock();
+	is_wifi = zte_nppt_is_wifi_dev(manager->np, dev) ||
+		  netdev_walk_all_lower_dev_rcu(dev, zx279133_host_lower_wifi,
+						&priv);
+	rcu_read_unlock();
+	return is_wifi;
 }
 
 static bool zx279133_host_path_owned(struct zx279133_host_manager *manager,
@@ -948,6 +1150,18 @@ static bool zx279133_hosts_purge_fdb_dev_tree(struct zx279133_host_manager *mana
 	return purged;
 }
 
+static void zx279133_hosts_replay_fdb(struct zx279133_host_manager *manager)
+{
+	struct net_device *dev;
+
+	if (!zx279133_nppt_wifi_woe_active(manager->np))
+		return;
+	for_each_netdev(&init_net, dev)
+		if (netif_is_bridge_master(dev) &&
+		    zx279133_host_path_owned(manager, dev))
+			br_fdb_replay(dev, &manager->fdb_nb);
+}
+
 static void zx279133_hosts_sync_work(struct work_struct *work)
 {
 	struct zx279133_host_manager *manager =
@@ -964,6 +1178,7 @@ static void zx279133_hosts_sync_work(struct work_struct *work)
 		 * topology discovery always sees the committed bridge state.
 		 */
 		rtnl_lock();
+		zx279133_hosts_replay_fdb(manager);
 		rtnl_unlock();
 		if (READ_ONCE(manager->stopping))
 			break;
@@ -981,11 +1196,28 @@ static void zx279133_hosts_l2_sync_work(struct work_struct *work)
 		container_of(work, struct zx279133_host_manager, l2_sync_work);
 
 	while (atomic_xchg(&manager->l2_sync_pending, 0)) {
+		rtnl_lock();
+		zx279133_hosts_replay_fdb(manager);
+		rtnl_unlock();
 		if (READ_ONCE(manager->stopping) ||
 		    atomic_read(&manager->sync_pending))
 			break;
 		zx279133_nppt_l2br_fdb_sync(manager->np);
 	}
+}
+
+static void zx279133_hosts_age_work(struct work_struct *work)
+{
+	struct zx279133_host_manager *manager =
+		container_of(work, struct zx279133_host_manager,
+			     age_work.work);
+
+	if (READ_ONCE(manager->stopping))
+		return;
+	zx279133_nppt_hosts_age_poll(manager->np);
+	if (!READ_ONCE(manager->stopping))
+		queue_delayed_work(system_long_wq, &manager->age_work,
+				   ZX279133_HOST_AGE_POLL_INTERVAL);
 }
 
 static int zx279133_hosts_netdev_event(struct notifier_block *nb,
@@ -1060,7 +1292,7 @@ static int zx279133_hosts_fdb_event(struct notifier_block *nb,
 	struct net_device *dev = switchdev_notifier_info_to_dev(&info->info);
 	struct net_device *master;
 	struct zte_nppt_host *host;
-	bool owned, port_healthy = false, learning_ok = false;
+	bool owned, l2_owned, port_healthy = false, learning_ok = false;
 	bool pure_l2_domain = false;
 	bool sw_age_retained = false;
 	bool l3_affected = false, l2_changed = false;
@@ -1073,31 +1305,41 @@ static int zx279133_hosts_fdb_event(struct notifier_block *nb,
 		return NOTIFY_DONE;
 
 	owned = zx279133_host_path_owned(manager, dev);
-	rcu_read_lock();
-	master = netdev_master_upper_dev_get_rcu(dev);
-	if (master && netif_is_bridge_master(master)) {
-		br_ifindex = master->ifindex;
-		learning_ok = info->added_by_user ||
-			      br_port_flag_is_set(dev, BR_LEARNING);
-		/*
-		 * D-13 forwards unicast PPPoE Session (0x8864, incl. LCP Echo),
-		 * IPv4, and IPv6 entirely in PPU hardware, so software br_fdb
-		 * receives zero unicast refreshes and fires ageing DEL after
-		 * 300s. Preserve active NPU bridge FDB entries across SW ageing
-		 * while carrier, learning, and bridge membership remain healthy.
-		 */
-		if (owned && learning_ok && !info->added_by_user &&
-		    netif_running(master) &&
-		    netif_running(dev) && netif_carrier_ok(dev) &&
-		    (!is_vlan_dev(dev) ||
-		     (vlan_dev_real_dev(dev) &&
-		      netif_running(vlan_dev_real_dev(dev)) &&
-		      netif_carrier_ok(vlan_dev_real_dev(dev)))))
-			port_healthy = true;
-		pure_l2_domain = zx279133_nppt_fdb_is_pure_l2br(
-			manager->np, master, br_ifindex, info->vid);
+	{
+		bool wifi_path = zx279133_host_wifi_path(manager, dev);
+		bool wifi_woe = zx279133_nppt_wifi_woe_active(manager->np);
+
+		l2_owned = owned && (!wifi_path || wifi_woe);
+		rcu_read_lock();
+		master = netdev_master_upper_dev_get_rcu(dev);
+		if (master && netif_is_bridge_master(master)) {
+			br_ifindex = master->ifindex;
+			learning_ok = info->added_by_user ||
+				      br_port_flag_is_set(dev, BR_LEARNING);
+			/*
+			 * D-13 / D-21 forward unicast L2 frames entirely in PPU
+			 * hardware, so software br_fdb receives zero unicast
+			 * refreshes and fires ageing DEL after 300s. Preserve
+			 * active NPU bridge FDB entries across SW ageing while
+			 * carrier/learning remain healthy (and for Wi-Fi STAs,
+			 * only while the STA remains associated in WLTBL).
+			 */
+			if (l2_owned && learning_ok && !info->added_by_user &&
+			    netif_running(master) &&
+			    netif_running(dev) && netif_carrier_ok(dev) &&
+			    (!wifi_path ||
+			     zx279133_nppt_wifi_sta_present(manager->np, dev,
+							    info->addr)) &&
+			    (!is_vlan_dev(dev) ||
+			     (vlan_dev_real_dev(dev) &&
+			      netif_running(vlan_dev_real_dev(dev)) &&
+			      netif_carrier_ok(vlan_dev_real_dev(dev)))))
+				port_healthy = true;
+			pure_l2_domain = zx279133_nppt_fdb_is_pure_l2br(
+				manager->np, master, br_ifindex, info->vid);
+		}
+		rcu_read_unlock();
 	}
-	rcu_read_unlock();
 
 	spin_lock_bh(&manager->event_lock);
 	if (manager->l2_fdb_cache && info->vid < VLAN_VID_MASK &&
@@ -1129,7 +1371,7 @@ static int zx279133_hosts_fdb_event(struct notifier_block *nb,
 					aged_lru_idx = (int)i;
 				}
 			}
-			if (owned && learning_ok) {
+			if (l2_owned && learning_ok) {
 				if (hit_idx >= 0) {
 					struct zx279133_l2_fdb_rec *r =
 						&manager->l2_fdb_cache[hit_idx];
@@ -1227,7 +1469,7 @@ static int zx279133_hosts_fdb_event(struct notifier_block *nb,
 		}
 	}
 
-	if (owned || l2_changed) {
+	if (info->info.ctx != &manager->fdb_nb && (owned || l2_changed)) {
 		if (!pure_l2_domain && !sw_age_retained) {
 			l3_affected = manager->updating;
 			for (i = 0; i < ARRAY_SIZE(manager->policy_watch); i++)
@@ -1236,7 +1478,9 @@ static int zx279133_hosts_fdb_event(struct notifier_block *nb,
 					l3_affected = true;
 					break;
 				}
-			list_for_each_entry(host, &manager->hosts, node)
+			hash_for_each_possible(manager->host_by_mac, host,
+					       mac_node,
+					       zx279133_host_mac_hash(info->addr))
 				if (host->users &&
 				    ether_addr_equal(host->mac, info->addr)) {
 					l3_affected = true;
@@ -1250,7 +1494,7 @@ static int zx279133_hosts_fdb_event(struct notifier_block *nb,
 		zx279133_nppt_l2br_obs_flush(manager->np);
 	if (l3_affected)
 		zx279133_hosts_queue_sync(manager);
-	else if (l2_changed)
+	else if (l2_changed && info->info.ctx != &manager->fdb_nb)
 		zx279133_hosts_queue_l2_sync(manager);
 	/* Observe topology only; never claim full FDB offload or reflect events. */
 	return NOTIFY_DONE;
@@ -1305,8 +1549,10 @@ struct zx279133_host_manager *zx279133_hosts_create(struct zte_nppt *np, struct 
 	manager->dev = dev;
 	spin_lock_init(&manager->event_lock);
 	INIT_LIST_HEAD(&manager->hosts);
+	hash_init(manager->host_by_mac);
 	INIT_WORK(&manager->sync_work, zx279133_hosts_sync_work);
 	INIT_WORK(&manager->l2_sync_work, zx279133_hosts_l2_sync_work);
+	INIT_DELAYED_WORK(&manager->age_work, zx279133_hosts_age_work);
 	atomic_set(&manager->sync_pending, 0);
 	atomic_set(&manager->l2_sync_pending, 0);
 	manager->netdev_nb.notifier_call = zx279133_hosts_netdev_event;
@@ -1379,6 +1625,8 @@ int zx279133_hosts_start(struct zx279133_host_manager *manager)
 	if (ret)
 		goto fdb;
 	manager->registered = true;
+	queue_delayed_work(system_long_wq, &manager->age_work,
+			   ZX279133_HOST_AGE_POLL_INTERVAL);
 	return 0;
 fdb:
 	unregister_switchdev_notifier(&manager->fdb_nb);
@@ -1392,6 +1640,7 @@ netdev:
 	unregister_netdevice_notifier(&manager->netdev_nb);
 free:
 	WRITE_ONCE(manager->stopping, true);
+	cancel_delayed_work_sync(&manager->age_work);
 	cancel_work_sync(&manager->sync_work);
 	cancel_work_sync(&manager->l2_sync_work);
 	return ret;
@@ -1410,6 +1659,7 @@ void zx279133_hosts_quiesce(struct zx279133_host_manager *manager)
 		unregister_netdevice_notifier(&manager->netdev_nb);
 		manager->registered = false;
 	}
+	cancel_delayed_work_sync(&manager->age_work);
 	cancel_work_sync(&manager->sync_work);
 	cancel_work_sync(&manager->l2_sync_work);
 }
@@ -1429,7 +1679,8 @@ struct zte_nppt_host *zx279133_host_lookup_get(struct zx279133_host_manager *man
 
 	if (zx279133_hosts_ready(manager))
 		return ERR_PTR(-EAGAIN);
-	list_for_each_entry(host, &manager->hosts, node)
+	hash_for_each_possible(manager->host_by_mac, host, mac_node,
+			       zx279133_host_mac_hash(mac))
 		if (ether_addr_equal(host->mac, mac) && host->users &&
 		    !host->zombie) {
 			host->users++;
@@ -1454,7 +1705,7 @@ int zx279133_host_limit(struct zx279133_host_manager *manager,
 	 */
 	zx279133_host_entry_build_full(words, host->mac, host->port,
 				       host->l2_br_mask, slot, upload,
-				       download);
+				       download, zx279133_host_age_id(host));
 	ret = zte_nppt_zcam_write(manager->np, host->zblock, host->zcell,
 				  host->zaddr, words, ARRAY_SIZE(words));
 	if (!ret) {

@@ -20,6 +20,7 @@
 
 #include "zx279133-stats.h"
 #include "zx279133-lan.h"
+#include "zx279133-wifi.h"
 #include "zx279133-qos.h"
 #include "zx279133-seddr.h"
 
@@ -39,6 +40,8 @@
 #define ZX279133_PPU_L2BR_D13_WORDS		128U
 #define ZX279133_PPU_L2BR_D13_EXT_PC		7032U
 #define ZX279133_PPU_L2BR_D13_EXT_WORDS		144U
+#define ZX279133_PPU_L2BR_D21_PC		7860U
+#define ZX279133_PPU_L2BR_D21_WORDS		16U
 #define ZX279133_MAX_L2_PON_BRIDGES		4U
 #define ZX279133_PPU_TUN_D04_PC		11800U
 #define ZX279133_PPU_TUN_D04_WORDS	56U
@@ -486,7 +489,7 @@ extern void (*zx279133_pon_rx_omci_hook)(const u8 *data, unsigned int len,
 #define ZX279133_SE_STAT_RUNTIME_MASK	GENMASK(7, 0)
 
 #define ZX279133_PPU_AGCLK_CFG		0x1c
-#define ZX279133_PPU_CORE_AGCLK		BIT(3)
+#define ZX279133_PPU_CORE_AGCLK		GENMASK(11, 3)
 #define ZX279133_PPU_REORDER_AGCLK	BIT(12)
 #define ZX279133_PPU_CLUSTER_PC		0x90d00
 #define ZX279133_PPU_CLUSTER_RDY	0x90d04
@@ -557,6 +560,12 @@ extern void (*zx279133_pon_rx_omci_hook)(const u8 *data, unsigned int len,
 					 ~ZX279133_IDM_LOCAL_MASK)
 #define ZX279133_IDM_NAPI_MASK		(ZX279133_IDM_DIRECT_RX_MASK | \
 					 ZX279133_IDM_LOCAL_MASK)
+#define ZX279133_IDM_WIFI_MASK		GENMASK(23, 16)
+#define ZX279133_IDM_WIFI_RX_QUEUE_BASE	16
+#define ZX279133_IDM_WIFI_RX_QUEUES	8
+#define ZX279133_IDM_RX_WIFI_PAIR_BASE	0x00e4
+#define ZX279132_IDM_RLS_MASK		GENMASK(25, 24)
+#define ZX279133_IDM_RLS_MASK		GENMASK(26, 24)
 #define ZX279133_IDM_RX_QUEUE		0
 #define ZX279133_IDM_RX_QUEUES		24
 #define ZX279133_IDM_CPU_RX_QUEUES	16
@@ -753,7 +762,7 @@ struct zx279133_rx_stats {
 	struct u64_stats_sync syncp;
 	u64_stats_t rx_napi_polls;
 	u64_stats_t rx_napi_work;
-	u64_stats_t rx_queue_descs[ZX279133_IDM_CPU_RX_QUEUES];
+	u64_stats_t rx_queue_descs[ZX279133_IDM_RX_QUEUES];
 	u64_stats_t rx_napi_budget_exhaustions;
 	u64_stats_t rx_desc_not_ready;
 	u64_stats_t rx_invalid_dma;
@@ -918,8 +927,10 @@ struct zx279133_l2br_slot {
 	u8 pon_pcp;
 	u8 lan_pcp;
 	u8 vlan_act;
+	u8 wifi_port_count;
 	bool vlan_filtered;
 	bool has_pon;
+	bool has_wifi;
 	bool terminates_l3;
 	bool active;
 };
@@ -972,9 +983,11 @@ struct zx279133_eth {
 	u8 l2br_pon_active_count;
 	u8 l2br_diag_count;
 	bool ppu_l2br_ext_active;
+	bool ppu_l2br_d21_active;
 	seqcount_t l2br_seq;
 	u64 ppu_l2br_d13_prog[ZX279133_PPU_L2BR_D13_WORDS +
 			      ZX279133_PPU_L2BR_D13_EXT_WORDS];
+	u64 ppu_l2br_d21_prog[ZX279133_PPU_L2BR_D21_WORDS];
 	struct zx279133_l2br_slot l2br_slots[ZX279133_MAX_L2_PON_BRIDGES];
 	struct zx279133_l2br_diag l2br_diags[ZX279133_MAX_L2BR_DIAGS];
 	struct zx279133_l2br_obs_ent l2br_obs_cache[ZX279133_L2BR_OBS_CACHE_SZ];
@@ -1134,11 +1147,16 @@ struct zx279133_eth {
 	struct mutex datapath_lock;
 	/* Serializes multi-register NP indirect table accesses. */
 	struct mutex np_ind_lock;
+	/* Atomic leaf lock + per-bit nesting refcounts for NPPT+0xb8 & PPS+0x1c */
+	spinlock_t gate_lock;
+	u16 nppt_gate_ref[32];
+	u16 pps_agclk_ref[32];
 	/* Serializes read-modify-write of shared WANID table entries. */
 	struct mutex wanid_lock;
 	struct zx279133_wanid_slot wanid[ZX279133_WANID_COUNT];
 	struct napi_struct napi;
 	struct napi_struct lan_napi;
+	struct napi_struct rls_napi;
 	struct delayed_work tx_reclaim_work;
 	struct delayed_work rx_refill_work;
 	/* Copies the WAN unicast list (macvlans) into the SPA ONU MAC slots. */
@@ -1215,12 +1233,65 @@ struct zx279133_eth {
 	bool rx_running;
 	bool rx_irq_enabled;
 	bool idm_local_irq_enabled;
+	bool idm_wifi_irq_enabled;
+	bool idm_rls_irq_enabled;
+	u32 idm_int_mask;
 	bool napi_enabled;
 	bool xpcs_runtime_held;
 	bool tx_stopping;
 	bool ptp_agc_prepared;
+	bool ppu_wifi_d15_loaded;
+	bool ppu_wifi_d16_loaded;
+	bool ppu_wifi_d17_loaded;
+	bool wifi_woe_hw_active;
+	bool wifi_woe_ppu_armed;
+	bool wifi_red_relaxed;
+	u32 wifi_red_saved[3];
+	bool wifi_reorder_enabled;
+	u32 wifi_reorder_max_baids;
+	spinlock_t wifi_sta_lock;
+	spinlock_t wifi_reorder_lock;
+	DECLARE_BITMAP(wifi_sta_slot_used, ZX279133_WIFI_MAX_STA_SLOTS);
+	struct zx279133_wifi_sta_entry wifi_stas[ZX279133_WIFI_MAX_WCIDS];
+	struct zx279133_wifi_ba_entry wifi_bas[ZTE_WOE_REORDER_MAX_BAIDS];
+	zte_wifi_rx_trap_cb_t __rcu wifi_rx_trap_cb;
+	void *wifi_rx_trap_priv;
+	spinlock_t wifi_rx_rls_lock[ZX279133_WIFI_MAX_RLS_RINGS];
+	zte_wifi_rx_recycle_cb_t wifi_rx_rls_cb[ZX279133_WIFI_MAX_RLS_RINGS];
+	void *wifi_rx_rls_priv[ZX279133_WIFI_MAX_RLS_RINGS];
+	u32 wifi_rx_rls_idx[ZX279133_WIFI_MAX_RLS_RINGS];
+	atomic_t wifi_rx_rls_active;
+	atomic64_t wifi_rls_recycled_packets;
+	atomic64_t wifi_roam_stale_del_ignored;
+	u32 wifi_trap62_last_info;
+	atomic64_t idm_wifi_irq_count;
+	atomic64_t wifi_q16_23_rx_packets;
+	atomic64_t wifi_short_rx_packets;
+	atomic64_t wifi_lowpower_rx_packets;
+	atomic64_t wifi_trap62_rx_packets;
+	atomic64_t wifi_trap62_p49_packets;
+	atomic64_t wifi_trap62_p51_packets;
+	atomic64_t wifi_trap62_r14_packets;
+	atomic64_t wifi_bar_sync_updates;
+	atomic64_t wifi_bar_stale_ignored;
+	atomic64_t wifi_trap63_rx_packets;
+	atomic64_t wifi_trap64_tx_packets;
+	const struct zte_woe_ops *woe_ops;
+	struct zx279133_wifi_slot wifi_slots[ZX279133_WIFI_VPORT_COUNT];
+	struct notifier_block wifi_netdev_nb;
+	struct notifier_block wifi_switchdev_nb;
+	struct work_struct wifi_sync_work;
+	struct delayed_work wifi_sta_work;
+#ifdef CONFIG_DEBUG_FS
+	struct dentry *wifi_debugfs;
+#endif
 	int irqs[ZX279133_NUM_IRQS];
 };
+
+static inline u32 zx279133_idm_rls_mask(const struct zx279133_eth *eth)
+{
+	return eth->is_zx279132 ? ZX279132_IDM_RLS_MASK : ZX279133_IDM_RLS_MASK;
+}
 
 static inline u32 zx279133_smmu0_eram_start(const struct zx279133_eth *eth)
 {
@@ -1404,6 +1475,11 @@ void zx279133_tm_restore(struct zx279133_eth *eth);
 int zx279133_uopc_apply_wan_mode(struct zx279133_eth *eth, bool pon_wan);
 int zx279133_np_prepare(struct zx279133_eth *eth);
 void zx279133_np_restore(struct zx279133_eth *eth);
+void zx279133_gate_refs_reset(struct zx279133_eth *eth);
+u32 zx279133_nppt_gate_get(struct zx279133_eth *eth, u32 mask);
+void zx279133_nppt_gate_put(struct zx279133_eth *eth, u32 acquired);
+u32 zx279133_pps_agclk_get(struct zx279133_eth *eth, u32 mask);
+void zx279133_pps_agclk_put(struct zx279133_eth *eth, u32 acquired);
 int zx279133_se_parser_sdt_write(struct zx279133_eth *eth,
 				 u32 sdt_no, const u32 *node);
 bool zx279133_np_esp_rss_enabled(void);
@@ -1429,6 +1505,7 @@ int zx279133_ppu_sqm_hooks_set(struct zx279133_eth *eth, bool arm);
 int zx279133_np_sqm_runtime_sync(struct zx279133_eth *eth, bool enabled);
 int zx279133_sqm_global_sync(bool enabled);
 void zx279133_flow_offload_sqm_sync(struct zx279133_eth *eth, bool enabled);
+void zx279133_flow_offload_resync(struct zx279133_eth *eth);
 void zx279133_route_set(struct zx279133_eth *eth, bool enabled);
 int zx279133_vlan_runtime_prepare(struct zx279133_eth *eth);
 int zx279133_direct_port_bringup(struct zx279133_eth *eth, u32 hw_port);
@@ -1494,8 +1571,13 @@ void zx279133_xsk_tx(struct zx279133_eth *eth);
 void zx279133_idm_rx_refill_work(struct work_struct *work);
 int zx279133_idm_rx_poll(struct napi_struct *napi, int budget);
 int zx279133_idm_lan_rx_poll(struct napi_struct *napi, int budget);
+int zx279133_idm_rls_poll(struct napi_struct *napi, int budget);
 irqreturn_t zx279133_idm_rx_irq(int irq, void *data);
 irqreturn_t zx279133_idm_local_irq(int irq, void *data);
+irqreturn_t zx279133_idm_wifi_irq(int irq, void *data);
+irqreturn_t zx279133_idm_rls_irq(int irq, void *data);
+bool zx279133_idm_rls_wanted(const struct zx279133_eth *eth);
+void zx279133_idm_sync_rls_irq(struct zx279133_eth *eth);
 int zx279133_idm_rx_prepare(struct zx279133_eth *eth);
 void zx279133_idm_rx_release(struct zx279133_eth *eth);
 void zx279133_idm_tx_flush_locked(struct zx279133_eth *eth);

@@ -2448,10 +2448,7 @@ static int zx279133_pon_usch_ind_io(struct zx279133_eth *eth, u8 ram,
 		return -ENODEV;
 
 	mutex_lock(&eth->np_ind_lock);
-	gate = readl(eth->base + ZX279133_SCH_AUTO_GATE_REG);
-	if (gate & ZX279133_SCH_AUTO_GATE_BIT)
-		writel(gate & ~ZX279133_SCH_AUTO_GATE_BIT,
-		       eth->base + ZX279133_SCH_AUTO_GATE_REG);
+	gate = zx279133_nppt_gate_get(eth, ZX279133_SCH_AUTO_GATE_BIT);
 
 	ret = readl_poll_timeout_atomic(eth->base + ZX279133_USCH_IND_DONE,
 					status,
@@ -2480,10 +2477,7 @@ static int zx279133_pon_usch_ind_io(struct zx279133_eth *eth, u8 ram,
 		*val = readl(eth->base + ZX279133_USCH_IND_DATA);
 
 out_gate:
-	if (gate & ZX279133_SCH_AUTO_GATE_BIT)
-		writel(readl(eth->base + ZX279133_SCH_AUTO_GATE_REG) |
-		       ZX279133_SCH_AUTO_GATE_BIT,
-		       eth->base + ZX279133_SCH_AUTO_GATE_REG);
+	zx279133_nppt_gate_put(eth, gate);
 	mutex_unlock(&eth->np_ind_lock);
 	return ret;
 }

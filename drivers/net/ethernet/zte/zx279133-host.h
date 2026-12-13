@@ -30,8 +30,26 @@ int zx279133_host_put(struct zx279133_host_manager *manager,
 		      struct zte_nppt_host *host);
 void zx279133_hosts_show(struct zx279133_host_manager *manager, struct seq_file *s);
 int zx279133_nppt_topology_reset(struct zte_nppt *np);
+struct zx279133_wifi_sta_snap;
+
 void zx279133_hosts_l2br_sync(struct zx279133_host_manager *manager);
+void zx279133_hosts_age_poll_locked(struct zx279133_host_manager *manager);
+void zx279133_hosts_queue_sync_ext(struct zx279133_host_manager *manager);
+void zx279133_hosts_queue_l2_sync_ext(struct zx279133_host_manager *manager);
 void zx279133_nppt_l2br_fdb_sync(struct zte_nppt *np);
+void zx279133_nppt_hosts_age_poll(struct zte_nppt *np);
+void zx279133_nppt_queue_topology_sync(struct zte_nppt *np);
+void zx279133_nppt_queue_l2_fdb_sync(struct zte_nppt *np);
+bool zx279133_nppt_wifi_woe_active(struct zte_nppt *np);
+bool zx279133_nppt_wifi_sta_present(struct zte_nppt *np,
+				    const struct net_device *dev,
+				    const u8 *mac);
+bool zx279133_nppt_wifi_sta_on_vport(struct zte_nppt *np,
+				     u16 vport, const u8 *mac);
+void zx279133_nppt_wifi_note_sta_active(struct zte_nppt *np, const u8 *mac);
+unsigned int zx279133_nppt_wifi_sta_snapshot(struct zte_nppt *np,
+					     struct zx279133_wifi_sta_snap *out,
+					     unsigned int max_entries);
 void zx279133_nppt_l2br_obs_flush(struct zte_nppt *np);
 bool zx279133_nppt_l2br_resolve_port(struct zte_nppt *np, int br_ifindex,
 				     u16 br_vid, int port_ifindex,

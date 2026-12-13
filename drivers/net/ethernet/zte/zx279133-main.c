@@ -119,6 +119,8 @@ static void zx279133_rx_affinity_clear(void *data)
 	struct zx279133_eth *eth = data;
 
 	irq_update_affinity_hint(eth->irqs[1], NULL);
+	irq_update_affinity_hint(eth->irqs[2], NULL);
+	irq_update_affinity_hint(eth->irqs[3], NULL);
 	irq_update_affinity_hint(eth->irqs[4], NULL);
 }
 
@@ -256,6 +258,7 @@ int zx279133_hardware_prepare(struct zx279133_eth *eth)
 	eth->serdes_interface = eth->host_interface;
 	usleep_range(2000, 2500);
 	eth->hardware_prepared = true;
+	zx279133_wifi_hw_reprogram_locked(eth);
 	if (eth->multi_port_mode) {
 		int p;
 		u32 val;
@@ -321,6 +324,7 @@ void zx279133_hardware_unprepare(struct zx279133_eth *eth)
 		eth->serdes_powered = false;
 		eth->serdes_interface = PHY_INTERFACE_MODE_NA;
 	}
+	zx279133_wifi_hw_quiesce_locked(eth);
 	zx279133_route_set(eth, false);
 	zx279133_np_restore(eth);
 	zx279133_tm_restore(eth);
@@ -831,49 +835,99 @@ static int zx279133_tun_refresh_locked(struct zx279133_eth *eth,
 					}
 					next->lan_port_mask |= BIT_ULL(hwp);
 				}
-			} else if (lan_dev == eth->lan_ndev) {
-				next->dsa_vport_mask =
-					GENMASK(ZX279133_LAN_TRANSPORT_VID_MAX -
-						ZX279133_LAN_TRANSPORT_VID_MIN,
-						0);
-			} else {
+			} else if (!eth->multi_port_mode && !has_pon_slave &&
+				   !(svi_vid > 0 && !vf_bridge) &&
+				   (!vf_bridge || lan_vid > 0)) {
+				if (lan_dev == eth->lan_ndev && !vf_bridge) {
+					next->dsa_vport_mask =
+						GENMASK(ZX279133_LAN_TRANSPORT_VID_MAX -
+							ZX279133_LAN_TRANSPORT_VID_MIN,
+							0) &
+						~eth->lan_wan_vports;
+				} else {
 #if IS_REACHABLE(CONFIG_NET_DSA)
-				for_each_netdev(&init_net, d) {
-					struct dsa_port *dp;
-					u16 vid;
+					for_each_netdev(&init_net, d) {
+						struct dsa_port *dp;
+						u16 vid;
 
-					if (d == dying_dev)
-						continue;
-					if (d != lan_dev &&
-					    netdev_master_upper_dev_get(d) !=
-						    lan_dev)
-						continue;
-					dp = dsa_port_from_netdev(d);
+						if (d == dying_dev)
+							continue;
+						if (d != br_dev &&
+						    netdev_master_upper_dev_get(d) !=
+							    br_dev)
+							continue;
+						dp = dsa_port_from_netdev(d);
 					if (IS_ERR(dp) ||
-					    dsa_port_to_conduit(dp) !=
-						    eth->lan_ndev ||
-					    dp->index <
-						    ZX279133_RTL8372N_USER_PORT_MIN ||
-					    dp->index >
-						    ZX279133_RTL8372N_USER_PORT_MAX)
-						continue;
-					vid = ZX279133_RTL8372N_TRANSPORT_VID_BASE +
-					      dp->index;
-					if (vid >= ZX279133_LAN_TRANSPORT_VID_MIN &&
-					    vid <= ZX279133_LAN_TRANSPORT_VID_MAX &&
-					    !test_bit(vid -
-						      ZX279133_LAN_TRANSPORT_VID_MIN,
-						      &eth->lan_wan_vports))
-						next->dsa_vport_mask |=
-							BIT(vid -
-							    ZX279133_LAN_TRANSPORT_VID_MIN);
-				}
+						    dsa_port_to_conduit(dp) !=
+							    eth->lan_ndev ||
+						    dp->index <
+							    ZX279133_RTL8372N_USER_PORT_MIN ||
+						    dp->index >
+							    ZX279133_RTL8372N_USER_PORT_MAX)
+							continue;
+						if (vf_bridge && d != br_dev) {
+							struct bridge_vlan_info pvinfo;
+							u16 port_pvid = 0;
+
+							if (br_vlan_get_pvid(d,
+									     &port_pvid) ||
+							    port_pvid != lan_vid ||
+							    br_vlan_get_info(d,
+									     lan_vid,
+									     &pvinfo) ||
+							    !(pvinfo.flags &
+							      BRIDGE_VLAN_INFO_UNTAGGED))
+								continue;
+						}
+						vid = ZX279133_RTL8372N_TRANSPORT_VID_BASE +
+						      dp->index;
+						if (vid >= ZX279133_LAN_TRANSPORT_VID_MIN &&
+						    vid <= ZX279133_LAN_TRANSPORT_VID_MAX &&
+						    !test_bit(vid -
+							      ZX279133_LAN_TRANSPORT_VID_MIN,
+							      &eth->lan_wan_vports))
+							next->dsa_vport_mask |=
+								BIT(vid -
+								    ZX279133_LAN_TRANSPORT_VID_MIN);
+					}
 #else
-				next->dsa_vport_mask =
-					GENMASK(ZX279133_LAN_TRANSPORT_VID_MAX -
-						ZX279133_LAN_TRANSPORT_VID_MIN,
-						0);
+					if (!vf_bridge)
+						next->dsa_vport_mask =
+							GENMASK(ZX279133_LAN_TRANSPORT_VID_MAX -
+								ZX279133_LAN_TRANSPORT_VID_MIN,
+								0);
 #endif
+				}
+			}
+			if (!has_pon_slave && !(svi_vid > 0 && !vf_bridge) &&
+			    (!vf_bridge || lan_vid > 0)) {
+				for_each_netdev(&init_net, d) {
+					u8 wifi_vp = 0;
+
+					if (d == dying_dev ||
+					    !zx279133_wifi_dev_tun_lan_vport(
+						    eth, d, &wifi_vp))
+						continue;
+					if (d != br_dev &&
+					    netdev_master_upper_dev_get(d) !=
+						    br_dev)
+						continue;
+					if (vf_bridge && d != br_dev) {
+						struct bridge_vlan_info pvinfo;
+						u16 port_pvid = 0;
+
+						if (br_vlan_get_pvid(d,
+								     &port_pvid) ||
+						    port_pvid != lan_vid ||
+						    br_vlan_get_info(d,
+								     lan_vid,
+								     &pvinfo) ||
+						    !(pvinfo.flags &
+						      BRIDGE_VLAN_INFO_UNTAGGED))
+							continue;
+					}
+					next->lan_port_mask |= BIT_ULL(wifi_vp);
+				}
 			}
 		}
 	}
@@ -913,6 +967,8 @@ static bool zx279133_netdev_is_owned_port_or_bridge(const struct zx279133_eth *e
 		if (READ_ONCE(eth->phys_ports[i].ndev) == base)
 			return true;
 	}
+	if (zx279133_wifi_dev_owned(eth, base))
+		return true;
 #if IS_REACHABLE(CONFIG_NET_DSA)
 	if (!eth->multi_port_mode && eth->lan_ndev) {
 		struct dsa_port *dp = dsa_port_from_netdev(base);
@@ -1510,6 +1566,7 @@ static int zx279133_eth_probe(struct platform_device *pdev)
 	mutex_init(&eth->xmac_lock);
 	mutex_init(&eth->datapath_lock);
 	mutex_init(&eth->np_ind_lock);
+	spin_lock_init(&eth->gate_lock);
 	mutex_init(&eth->wanid_lock);
 	for (i = 0; i < ARRAY_SIZE(eth->clocks); i++)
 		eth->clocks[i].id = zx279133_clock_names[i];
@@ -1858,6 +1915,9 @@ static int zx279133_eth_probe(struct platform_device *pdev)
 	ret = zx279133_wanid_debugfs_init(eth);
 	if (ret)
 		return ret;
+	ret = zx279133_wifi_init(eth);
+	if (ret)
+		return ret;
 	ret = zx279133_ptp_init(eth);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register PHC\n");
@@ -1903,6 +1963,11 @@ static int zx279133_eth_probe(struct platform_device *pdev)
 
 	netif_napi_add(ndev, &eth->lan_napi, zx279133_idm_lan_rx_poll);
 	ret = devm_add_action_or_reset(dev, zx279133_napi_del, &eth->lan_napi);
+	if (ret)
+		return ret;
+
+	netif_napi_add(ndev, &eth->rls_napi, zx279133_idm_rls_poll);
+	ret = devm_add_action_or_reset(dev, zx279133_napi_del, &eth->rls_napi);
 	if (ret)
 		return ret;
 
@@ -1987,16 +2052,34 @@ static int zx279133_eth_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to request RX IRQ\n");
 
+	ret = devm_request_irq(dev, eth->irqs[2], zx279133_idm_wifi_irq,
+			       IRQF_NO_AUTOEN, "zx279133-idm-wifi", eth);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "failed to request IDM Wi-Fi RX IRQ\n");
+
+	ret = devm_request_irq(dev, eth->irqs[3], zx279133_idm_rls_irq,
+			       IRQF_NO_AUTOEN, "zx279133-idm-rls", eth);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "failed to request IDM buffer-release IRQ\n");
+
 	ret = devm_request_irq(dev, eth->irqs[4], zx279133_idm_local_irq,
 			       IRQF_NO_AUTOEN, "zx279133-idm-local", eth);
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "failed to request IDM local-test IRQ\n");
 
-	/* Start the independent RX workers on separate online CPUs.
-	 * These are initial affinities; userspace may override them later.
+	/* Start the independent RX workers on separate online CPUs, and pin
+	 * IDM buffer-release (irqs[3]) to CPU0 matching OEM plat_132.ko
+	 * idm_cfg_int @ 0x118ec so FREE_RING2..4 recycle never contends with
+	 * PCIe/WFDMA NAPI on CPU1. Userspace may override these later.
 	 */
 	irq_set_affinity_and_hint(eth->irqs[1],
+				  cpumask_of(cpumask_local_spread(0, dev_to_node(dev))));
+	irq_set_affinity_and_hint(eth->irqs[2],
+				  cpumask_of(cpumask_local_spread(1, dev_to_node(dev))));
+	irq_set_affinity_and_hint(eth->irqs[3],
 				  cpumask_of(cpumask_local_spread(0, dev_to_node(dev))));
 	irq_set_affinity_and_hint(eth->irqs[4],
 				  cpumask_of(cpumask_local_spread(1, dev_to_node(dev))));
@@ -2057,7 +2140,25 @@ static struct platform_driver zx279133_eth_driver = {
 		.of_match_table = zx279133_eth_of_match,
 	},
 };
-module_platform_driver(zx279133_eth_driver);
+static struct platform_driver * const zx279133_npu_drivers[] = {
+	&zx279133_woe_driver,
+	&zx279133_eth_driver,
+};
+
+static int __init zx279133_npu_module_init(void)
+{
+	return platform_register_drivers(zx279133_npu_drivers,
+					 ARRAY_SIZE(zx279133_npu_drivers));
+}
+
+static void __exit zx279133_npu_module_exit(void)
+{
+	platform_unregister_drivers(zx279133_npu_drivers,
+				    ARRAY_SIZE(zx279133_npu_drivers));
+}
+
+module_init(zx279133_npu_module_init);
+module_exit(zx279133_npu_module_exit);
 
 MODULE_FIRMWARE("zte/zx279133/mcode_intel.bin");
 MODULE_DESCRIPTION("ZTE ZX279133 NPPT Ethernet driver");

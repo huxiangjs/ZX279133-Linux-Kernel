@@ -260,6 +260,32 @@ struct net_device *br_fdb_find_port(const struct net_device *br_dev,
 }
 EXPORT_SYMBOL_GPL(br_fdb_find_port);
 
+bool br_fdb_refresh_offload_rcu(const struct net_device *br_dev,
+				const unsigned char *addr, __u16 vid)
+{
+	struct net_bridge_fdb_entry *f;
+	struct net_bridge *br;
+	unsigned long now;
+
+	if (!br_dev || !addr || !netif_is_bridge_master(br_dev))
+		return false;
+
+	br = netdev_priv(br_dev);
+	if (!br_vlan_enabled(br_dev))
+		vid = 0;
+
+	f = br_fdb_find_rcu(br, addr, vid);
+	if (!f || test_bit(BR_FDB_LOCAL, &f->flags) ||
+	    test_bit(BR_FDB_STATIC, &f->flags) || !READ_ONCE(f->dst))
+		return false;
+
+	now = jiffies;
+	if (READ_ONCE(f->updated) != now)
+		WRITE_ONCE(f->updated, now);
+	return true;
+}
+EXPORT_SYMBOL_GPL(br_fdb_refresh_offload_rcu);
+
 struct net_bridge_fdb_entry *br_fdb_find_rcu(struct net_bridge *br,
 					     const unsigned char *addr,
 					     __u16 vid)

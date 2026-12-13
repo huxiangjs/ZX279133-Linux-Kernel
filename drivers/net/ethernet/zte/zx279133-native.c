@@ -35,10 +35,7 @@ static int zx279133_red_transfer(struct zx279133_eth *eth, u8 ram, u16 queue,
 	u32 gate, val;
 	int i, ret;
 
-	gate = readl(eth->base + ZX279133_RED_AUTO_GATE_REG);
-	if (gate & ZX279133_RED_AUTO_GATE_BIT)
-		writel(gate & ~ZX279133_RED_AUTO_GATE_BIT,
-		       eth->base + ZX279133_RED_AUTO_GATE_REG);
+	gate = zx279133_nppt_gate_get(eth, ZX279133_RED_AUTO_GATE_BIT);
 	ret = readl_poll_timeout_atomic(eth->base + ZX279133_RED_IND_DONE, val,
 					val & ZX279133_RED_IND_DONE_BIT, 1, 1000);
 	if (ret)
@@ -55,11 +52,7 @@ static int zx279133_red_transfer(struct zx279133_eth *eth, u8 ram, u16 queue,
 		for (i = 3; i >= 0; i--)
 			words[i] = readl(eth->base + ZX279133_RED_IND_DATA + 4 * i);
 restore_gate:
-	if (gate & ZX279133_RED_AUTO_GATE_BIT) {
-		val = readl(eth->base + ZX279133_RED_AUTO_GATE_REG);
-		writel(val | ZX279133_RED_AUTO_GATE_BIT,
-		       eth->base + ZX279133_RED_AUTO_GATE_REG);
-	}
+	zx279133_nppt_gate_put(eth, gate);
 	return ret;
 }
 
@@ -325,12 +318,10 @@ int zx279133_native_plcr_timing_get(struct zx279133_eth *eth,
 static int zx279133_ssch_ind(struct zx279133_eth *eth, u8 ram, u8 index,
 			     u32 *value, bool write)
 {
-	u32 gate = readl(eth->base + SSCH_GATE);
+	u32 gate = zx279133_nppt_gate_get(eth, SSCH_GATE_BIT);
 	u32 command, status;
 	int ret;
 
-	if (gate & SSCH_GATE_BIT)
-		writel(gate & ~SSCH_GATE_BIT, eth->base + SSCH_GATE);
 	ret = readl_poll_timeout_atomic(eth->base + SSCH_DONE, status,
 					status & BIT(0), 1, 1000);
 	if (ret)
@@ -347,9 +338,7 @@ static int zx279133_ssch_ind(struct zx279133_eth *eth, u8 ram, u8 index,
 	else
 		*value = readl(eth->base + SSCH_DATA);
 restore:
-	gate = (readl(eth->base + SSCH_GATE) & ~SSCH_GATE_BIT) |
-		(gate & SSCH_GATE_BIT);
-	writel(gate, eth->base + SSCH_GATE);
+	zx279133_nppt_gate_put(eth, gate);
 	return ret;
 }
 
@@ -779,10 +768,7 @@ static int zx279133_native_usch_ind_io(struct zx279133_eth *eth, u8 ram,
 	int ret;
 
 	mutex_lock(&eth->np_ind_lock);
-	gate = readl(eth->base + ZX279133_SCH_AUTO_GATE_REG);
-	if (gate & ZX279133_SCH_AUTO_GATE_BIT)
-		writel(gate & ~ZX279133_SCH_AUTO_GATE_BIT,
-		       eth->base + ZX279133_SCH_AUTO_GATE_REG);
+	gate = zx279133_nppt_gate_get(eth, ZX279133_SCH_AUTO_GATE_BIT);
 
 	ret = readl_poll_timeout_atomic(eth->base + ZX279133_USCH_IND_DONE,
 					status,
@@ -811,10 +797,7 @@ static int zx279133_native_usch_ind_io(struct zx279133_eth *eth, u8 ram,
 		*val = readl(eth->base + ZX279133_USCH_IND_DATA);
 
 out_gate:
-	if (gate & ZX279133_SCH_AUTO_GATE_BIT)
-		writel(readl(eth->base + ZX279133_SCH_AUTO_GATE_REG) |
-		       ZX279133_SCH_AUTO_GATE_BIT,
-		       eth->base + ZX279133_SCH_AUTO_GATE_REG);
+	zx279133_nppt_gate_put(eth, gate);
 	mutex_unlock(&eth->np_ind_lock);
 	return ret;
 }

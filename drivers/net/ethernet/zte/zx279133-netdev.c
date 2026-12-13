@@ -69,6 +69,7 @@ static int zx279133_shared_idm_prepare(struct zx279133_eth *eth)
 	page_pool_enable_direct_recycling(eth->rx_page_pool, &eth->napi);
 	page_pool_enable_direct_recycling(eth->lan_rx_page_pool, &eth->lan_napi);
 	napi_enable(&eth->lan_napi);
+	napi_enable(&eth->rls_napi);
 	napi_enable(&eth->napi);
 	WRITE_ONCE(eth->napi_enabled, true);
 
@@ -77,15 +78,23 @@ static int zx279133_shared_idm_prepare(struct zx279133_eth *eth)
 
 static void zx279133_shared_rx_start(struct zx279133_eth *eth)
 {
+	u32 unmask = ZX279133_IDM_NAPI_MASK | ZX279133_IDM_WIFI_MASK;
+
 	spin_lock_irq(&eth->irq_lock);
 	WRITE_ONCE(eth->rx_running, true);
 	spin_unlock_irq(&eth->irq_lock);
 	enable_irq(eth->irqs[1]);
 	eth->rx_irq_enabled = true;
+	enable_irq(eth->irqs[2]);
+	eth->idm_wifi_irq_enabled = true;
+	enable_irq(eth->irqs[3]);
+	eth->idm_rls_irq_enabled = true;
 	enable_irq(eth->irqs[4]);
 	eth->idm_local_irq_enabled = true;
 	spin_lock_irq(&eth->irq_lock);
-	zx279133_idm_set_masked(eth, ZX279133_IDM_NAPI_MASK, false);
+	if (zx279133_idm_rls_wanted(eth))
+		unmask |= zx279133_idm_rls_mask(eth);
+	zx279133_idm_set_masked(eth, unmask, false);
 	spin_unlock_irq(&eth->irq_lock);
 }
 
@@ -95,12 +104,23 @@ static void zx279133_shared_rx_stop(struct zx279133_eth *eth)
 
 	spin_lock_irqsave(&eth->irq_lock, flags);
 	WRITE_ONCE(eth->rx_running, false);
-	zx279133_idm_set_masked(eth, ZX279133_IDM_NAPI_MASK, true);
+	zx279133_idm_set_masked(eth,
+				ZX279133_IDM_NAPI_MASK |
+				ZX279133_IDM_WIFI_MASK |
+				zx279133_idm_rls_mask(eth), true);
 	spin_unlock_irqrestore(&eth->irq_lock, flags);
 	cancel_delayed_work_sync(&eth->rx_refill_work);
 	if (eth->idm_local_irq_enabled) {
 		disable_irq(eth->irqs[4]);
 		eth->idm_local_irq_enabled = false;
+	}
+	if (eth->idm_wifi_irq_enabled) {
+		disable_irq(eth->irqs[2]);
+		eth->idm_wifi_irq_enabled = false;
+	}
+	if (eth->idm_rls_irq_enabled) {
+		disable_irq(eth->irqs[3]);
+		eth->idm_rls_irq_enabled = false;
 	}
 	if (eth->rx_irq_enabled) {
 		disable_irq(eth->irqs[1]);
@@ -108,6 +128,7 @@ static void zx279133_shared_rx_stop(struct zx279133_eth *eth)
 	}
 	if (eth->napi_enabled) {
 		napi_disable(&eth->lan_napi);
+		napi_disable(&eth->rls_napi);
 		napi_disable(&eth->napi);
 		WRITE_ONCE(eth->napi_enabled, false);
 		page_pool_disable_direct_recycling(eth->rx_page_pool);
@@ -1063,7 +1084,7 @@ static void zx279133_tx_timeout_common(struct zx279133_eth *eth,
 		producer = tx->producer;
 		consumer = tx->consumer;
 		notify = tx->notify_pending;
-		int_mask = readl(idm + ZX279133_IDM_INT_MASK);
+		int_mask = READ_ONCE(eth->idm_int_mask);
 		zx279133_idm_tx_flush_queue_locked(eth, txqueue);
 		reclaimed = zx279133_idm_tx_reclaim_queue_locked(eth, txqueue);
 		done_after = tx->done;
@@ -1453,6 +1474,10 @@ enum zx279133_ethtool_stat {
 	ZX279133_STAT_TX_SW_CSUM_PACKETS,
 	ZX279133_STAT_RX_IRQ_COUNT,
 	ZX279133_STAT_IDM_LOCAL_IRQ_COUNT,
+	ZX279133_STAT_IDM_WIFI_IRQ_COUNT,
+	ZX279133_STAT_RX_WIFI_Q16_23_PKTS,
+	ZX279133_STAT_RX_WIFI_SHORT_TRAPS,
+	ZX279133_STAT_RX_WIFI_LP13_TRAPS,
 	ZX279133_STAT_RX_NAPI_POLLS,
 	ZX279133_STAT_RX_NAPI_WORK,
 	ZX279133_STAT_RX_NAPI_BUDGET_EXHAUSTIONS,
@@ -1524,6 +1549,10 @@ static const char zx279133_gstrings_stats[ZX279133_STAT_COUNT][ETH_GSTRING_LEN] 
 	"tx_sw_csum_packets",
 	"rx_irq_count",
 	"idm_local_irq_count",
+	"idm_wifi_irq_count",
+	"rx_wifi_q16_23_pkts",
+	"rx_wifi_short_traps",
+	"rx_wifi_lp13_traps",
 	"rx_napi_polls",
 	"rx_napi_work",
 	"rx_napi_budget_exhaustions",
@@ -1566,7 +1595,7 @@ static u32 zx279133_hw_stat(struct zx279133_eth *eth, unsigned int offset)
 static int zx279133_get_sset_count(struct net_device *ndev, int sset)
 {
 	if (sset == ETH_SS_STATS)
-		return ZX279133_STAT_COUNT + ZX279133_IDM_CPU_RX_QUEUES + 16;
+		return ZX279133_STAT_COUNT + ZX279133_IDM_RX_QUEUES + 16;
 	return -EOPNOTSUPP;
 }
 
@@ -1578,7 +1607,7 @@ static void zx279133_get_strings(struct net_device *ndev, u32 sset, u8 *data)
 		return;
 	memcpy(data, zx279133_gstrings_stats, sizeof(zx279133_gstrings_stats));
 	data += sizeof(zx279133_gstrings_stats);
-	for (i = 0; i < ZX279133_IDM_CPU_RX_QUEUES; i++)
+	for (i = 0; i < ZX279133_IDM_RX_QUEUES; i++)
 		ethtool_sprintf(&data, "rx_hw_queue_%u_descs", i);
 	for (i = 0; i < 2; i++) {
 		ethtool_sprintf(&data, "rx_napi_%u_polls", i);
@@ -1598,7 +1627,7 @@ static void zx279133_get_ethtool_stats(struct net_device *ndev,
 {
 	struct rtnl_link_stats64 sw_stats = {};
 	struct zx279133_eth *eth = netdev_priv(ndev);
-	u64 rx_data[ZX279133_STAT_COUNT + ZX279133_IDM_CPU_RX_QUEUES] = {};
+	u64 rx_data[ZX279133_STAT_COUNT + ZX279133_IDM_RX_QUEUES] = {};
 	unsigned int group;
 	unsigned int start;
 	unsigned int i;
@@ -1667,8 +1696,16 @@ static void zx279133_get_ethtool_stats(struct net_device *ndev,
 	data[ZX279133_STAT_RX_IRQ_COUNT] = atomic64_read(&eth->rx_irq_count);
 	data[ZX279133_STAT_IDM_LOCAL_IRQ_COUNT] =
 		atomic64_read(&eth->idm_local_irq_count);
+	data[ZX279133_STAT_IDM_WIFI_IRQ_COUNT] =
+		atomic64_read(&eth->idm_wifi_irq_count);
+	data[ZX279133_STAT_RX_WIFI_Q16_23_PKTS] =
+		atomic64_read(&eth->wifi_q16_23_rx_packets);
+	data[ZX279133_STAT_RX_WIFI_SHORT_TRAPS] =
+		atomic64_read(&eth->wifi_short_rx_packets);
+	data[ZX279133_STAT_RX_WIFI_LP13_TRAPS] =
+		atomic64_read(&eth->wifi_lowpower_rx_packets);
 	memset(data + ZX279133_STAT_RX_NAPI_POLLS, 0,
-	       sizeof(u64) * (ZX279133_STAT_COUNT + ZX279133_IDM_CPU_RX_QUEUES -
+	       sizeof(u64) * (ZX279133_STAT_COUNT + ZX279133_IDM_RX_QUEUES -
 			      ZX279133_STAT_RX_NAPI_POLLS));
 	for (group = 0; group < 2; group++) {
 		struct zx279133_rx_stats *stats = &eth->rx_stats[group];
@@ -1679,7 +1716,7 @@ static void zx279133_get_ethtool_stats(struct net_device *ndev,
 				u64_stats_read(&stats->rx_napi_polls);
 			rx_data[ZX279133_STAT_RX_NAPI_WORK] =
 				u64_stats_read(&stats->rx_napi_work);
-			for (i = 0; i < ZX279133_IDM_CPU_RX_QUEUES; i++)
+			for (i = 0; i < ZX279133_IDM_RX_QUEUES; i++)
 				rx_data[ZX279133_STAT_COUNT + i] =
 					u64_stats_read(&stats->rx_queue_descs[i]);
 			rx_data[ZX279133_STAT_RX_NAPI_BUDGET_EXHAUSTIONS] =
@@ -1740,15 +1777,15 @@ static void zx279133_get_ethtool_stats(struct net_device *ndev,
 					u64_stats_read(&stats->rx_queue_descs[i]);
 		} while (u64_stats_fetch_retry(&stats->syncp, start));
 		for (i = ZX279133_STAT_RX_NAPI_POLLS;
-		     i < ZX279133_STAT_COUNT + ZX279133_IDM_CPU_RX_QUEUES; i++)
+		     i < ZX279133_STAT_COUNT + ZX279133_IDM_RX_QUEUES; i++)
 			data[i] += rx_data[i];
 		for (i = 0; i < 7; i++)
-			data[ZX279133_STAT_COUNT + ZX279133_IDM_CPU_RX_QUEUES +
+			data[ZX279133_STAT_COUNT + ZX279133_IDM_RX_QUEUES +
 			     7 * group + i] = rx_data[i];
 	}
-	data[ZX279133_STAT_COUNT + ZX279133_IDM_CPU_RX_QUEUES + 14] =
+	data[ZX279133_STAT_COUNT + ZX279133_IDM_RX_QUEUES + 14] =
 		READ_ONCE(eth->rx_hash_active);
-	data[ZX279133_STAT_COUNT + ZX279133_IDM_CPU_RX_QUEUES + 15] =
+	data[ZX279133_STAT_COUNT + ZX279133_IDM_RX_QUEUES + 15] =
 		READ_ONCE(eth->rx_hash_loads);
 	data[ZX279133_STAT_RX_PAGE_MAP_COUNT] =
 		READ_ONCE(eth->rx_page_map_count);

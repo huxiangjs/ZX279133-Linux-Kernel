@@ -117,7 +117,9 @@ int zx279133_seddr_sdt_bind(struct zx279133_eth *eth, u8 sdt_no,
 	if (!eth->se_frontend_prepared)
 		return 0;
 
+	mutex_lock(&eth->np_ind_lock);
 	ret = zx279133_se_parser_sdt_write(eth, sdt_no, node);
+	mutex_unlock(&eth->np_ind_lock);
 	if (!ret && sdt_no < 64)
 		eth->seddr_active_sdt_mask |= BIT_ULL(sdt_no);
 	return ret;
@@ -142,7 +144,9 @@ int zx279133_seddr_replay_sdts(struct zx279133_eth *eth)
 		node[1] = 0x20000000U |
 			  (((u32)(phys >> 12) & 0xfffffU) << 8) |
 			  ((eth->seddr_sdt_entries[sdt].row_32b ? 1U : 0U) << 5);
+		mutex_lock(&eth->np_ind_lock);
 		ret = zx279133_se_parser_sdt_write(eth, sdt, node);
+		mutex_unlock(&eth->np_ind_lock);
 		if (ret)
 			return ret;
 		if (sdt < 64)
@@ -413,9 +417,7 @@ int zx279133_seddr_prepare(struct zx279133_eth *eth)
 		return 0;
 
 	/* OEM np.ko:se_smmu1_dir_tbl_depth (0x79574): 28-bit RMW under AGCLK ~0x7 */
-	agclk = readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG);
-	if (agclk & 0x7U)
-		writel(agclk & ~0x7U, eth->pps_base + ZX279133_PPU_AGCLK_CFG);
+	agclk = zx279133_pps_agclk_get(eth, 0x7U);
 
 	eth->se_ddr_smmu1_saved = readl(eth->pps_base + ZX279133_SE_SMMU1_DIR_DEPTH);
 	writel((eth->se_ddr_smmu1_saved & ~GENMASK(27, 0)) |
@@ -423,8 +425,7 @@ int zx279133_seddr_prepare(struct zx279133_eth *eth)
 	       eth->pps_base + ZX279133_SE_SMMU1_DIR_DEPTH);
 	WRITE_ONCE(eth->se_ddr_prepared, true);
 
-	if (agclk & 0x7U)
-		writel(agclk, eth->pps_base + ZX279133_PPU_AGCLK_CFG);
+	zx279133_pps_agclk_put(eth, agclk);
 
 	ret = zx279133_seddr_replay_sdts(eth);
 	if (ret)
@@ -444,13 +445,10 @@ void zx279133_seddr_restore(struct zx279133_eth *eth)
 	WRITE_ONCE(eth->se_ddr_prepared, false);
 	cancel_delayed_work_sync(&eth->seddr_telemetry_work);
 
-	agclk = readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG);
-	if (agclk & 0x7U)
-		writel(agclk & ~0x7U, eth->pps_base + ZX279133_PPU_AGCLK_CFG);
+	agclk = zx279133_pps_agclk_get(eth, 0x7U);
 	writel(eth->se_ddr_smmu1_saved,
 	       eth->pps_base + ZX279133_SE_SMMU1_DIR_DEPTH);
-	if (agclk & 0x7U)
-		writel(agclk, eth->pps_base + ZX279133_PPU_AGCLK_CFG);
+	zx279133_pps_agclk_put(eth, agclk);
 }
 
 static int zx279133_seddr_open(struct inode *inode, struct file *file)

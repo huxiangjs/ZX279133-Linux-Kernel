@@ -27,6 +27,8 @@
 #define ZX279133_SE_ALG_WR_DONE 0x50000
 #define ZX279133_SE_ALG_WR_CMD  0x50004
 #define ZX279133_SE_ALG_WR_DATA 0x50008
+#define ZX279133_SE_ALG_RD_DATA 0x50050
+#define ZX279133_SE_ALG_CMD_READ BIT(31)
 #define ZX279133_SE_HASH_AGCLK BIT(2)
 #define ZX279133_DDR_BUCKET_SHIFT 6
 #define ZX279133_DDR_BUCKET_SIZE BIT(ZX279133_DDR_BUCKET_SHIFT)
@@ -164,7 +166,9 @@ void zte_nppt_get_info(struct zte_nppt *np, struct zte_nppt_info *info)
 				(np->eth && READ_ONCE(np->eth->ipv6_vid_key_active) ?
 				 ZTE_NPPT_CAP_IPV6_VID_KEY : 0) |
 				(np->eth && np->eth->multi_port_mode ?
-				 ZTE_NPPT_CAP_MULTI_PORT : 0),
+				 ZTE_NPPT_CAP_MULTI_PORT : 0) |
+				(np->eth && np->eth->ppu_wifi_d15_loaded ?
+				 ZTE_NPPT_CAP_WIFI_OFFLOAD : 0),
 		.ppu_version_major = np->eth ? np->eth->ppu_version_major : 0,
 		.ppu_version_minor = np->eth ? np->eth->ppu_version_minor : 0,
 		.ppu_version_valid = np->eth && np->eth->ppu_mcode_prepared &&
@@ -346,6 +350,19 @@ void zx279133_flow_offload_sqm_sync(struct zx279133_eth *eth, bool enabled)
 		zx279133_wan_port_schedule_sync(eth);
 }
 
+void zx279133_flow_offload_resync(struct zx279133_eth *eth)
+{
+	struct zte_nppt *np = eth ? READ_ONCE(eth->flow_offload) : NULL;
+
+	if (!np || zte_nppt_begin(np))
+		return;
+	down_read(&np->driver_lock);
+	if (np->ops && np->ops->resync)
+		np->ops->resync(np->client);
+	up_read(&np->driver_lock);
+	zte_nppt_end(np);
+}
+
 int zx279133_nppt_topology_reset(struct zte_nppt *np)
 {
 	struct zx279133_eth *eth;
@@ -482,11 +499,20 @@ static int zx279133_multi_dev_hw_port(struct zx279133_eth *eth,
 
 bool zx279133_nppt_host_port_valid(struct zte_nppt *np, u16 port)
 {
+	if (port >= ZX279133_WIFI_VPORT_BASE &&
+	    port <= ZX279133_WIFI_VPORT_MAX)
+		return np && np->eth != NULL;
 	if (np && np->eth && np->eth->multi_port_mode)
 		return (port >= 1 && port <= 5) ||
 		       (port == 6 && np->eth->primary_hw_port == 6);
 	return port >= 59 && port <= 62;
 }
+
+bool zte_nppt_is_wifi_dev(struct zte_nppt *np, struct net_device *dev)
+{
+	return np && np->eth && zx279133_wifi_dev_owned(np->eth, dev);
+}
+EXPORT_SYMBOL_GPL(zte_nppt_is_wifi_dev);
 
 bool zx279133_nppt_dev_owned(struct zte_nppt *np, struct net_device *dev)
 {
@@ -495,6 +521,8 @@ bool zx279133_nppt_dev_owned(struct zte_nppt *np, struct net_device *dev)
 
 	if (!eth || !dev)
 		return false;
+	if (zx279133_wifi_dev_owned(eth, dev))
+		return true;
 	if (eth->multi_port_mode) {
 		for (depth = 0; dev && is_vlan_dev(dev) && depth < 4; depth++)
 			dev = vlan_dev_real_dev(dev);
@@ -529,6 +557,21 @@ zx279133_flow_dev_vlan_port(struct zx279133_eth *eth, struct net_device *dev,
 		*pon_rc = 0;
 	if (!eth || !dev || !gemport)
 		return ZX279133_FLOW_PORT_NONE;
+	{
+		u8 wifi_vport = 0;
+		bool wifi_wan = false;
+
+		if (!zx279133_wifi_dev_vport(eth, dev, &wifi_vport,
+					     &wifi_wan)) {
+			*gemport = wifi_vport;
+			if (wifi_wan) {
+				if (pon_tcont && eth->multi_port_mode)
+					*pon_tcont = ZX279133_PON_TCONT_SSCH_WAN;
+				return ZX279133_FLOW_PORT_WAN;
+			}
+			return ZX279133_FLOW_PORT_LAN;
+		}
+	}
 	wan_vports = READ_ONCE(eth->lan_wan_vports);
 	if (eth->multi_port_mode) {
 		struct net_device *base_dev = NULL;
@@ -689,43 +732,66 @@ enum zx279133_flow_port zte_nppt_dev_vlan_port_pon(struct zte_nppt *np,
 EXPORT_SYMBOL_GPL(zte_nppt_dev_vlan_port_pon);
 EXPORT_SYMBOL_GPL(zte_nppt_dev_port);
 
-int zte_nppt_zcam_write(struct zte_nppt *np,
-			       u8 zblock, u8 zcell, u8 zaddr,
-			       const u32 *table, unsigned int words)
+static int zx279133_zcam_access(struct zte_nppt *np,
+				u8 zblock, u8 zcell, u8 zaddr,
+				const u32 *src, u32 *dst, unsigned int words)
 {
 	struct zx279133_eth *eth = np->eth;
 	u32 agclk, cmd, status;
 	int i, ret;
 
-	if (zblock >= 4 || zcell >= 5 || !words || words > 16 || words % 4)
+	if (zblock >= 4 || zcell >= 5 || !words || words > 16 || words % 4 ||
+	    (!src && !dst))
 		return -EINVAL;
 
-	agclk = readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG);
-	if (agclk & ZX279133_SE_HASH_AGCLK)
-		writel(agclk & ~ZX279133_SE_HASH_AGCLK,
-		       eth->pps_base + ZX279133_PPU_AGCLK_CFG);
+	agclk = zx279133_pps_agclk_get(eth, ZX279133_SE_HASH_AGCLK);
 
 	ret = readl_poll_timeout_atomic(eth->pps_base + ZX279133_SE_ALG_WR_DONE,
 					status, status & BIT(0), 1, 1000);
 	if (ret)
 		goto out_restore_clock;
 
-	for (i = 0; i < words; i++)
-		writel(table[i], eth->pps_base + ZX279133_SE_ALG_WR_DATA + 4 * i);
-
 	cmd = zaddr | (zblock >> 1) << 12 | (zblock & 1) << 11 |
 		zcell << 8 | ((BIT(words / 4) - 1) & 0xf) << 16;
+	if (src) {
+		for (i = 0; i < words; i++)
+			writel(src[i],
+			       eth->pps_base + ZX279133_SE_ALG_WR_DATA + 4 * i);
+	} else {
+		cmd |= ZX279133_SE_ALG_CMD_READ;
+	}
 	writel(cmd, eth->pps_base + ZX279133_SE_ALG_WR_CMD);
 	ret = readl_poll_timeout_atomic(eth->pps_base + ZX279133_SE_ALG_WR_DONE,
 					status, status & BIT(0), 1, 1000);
+	/* Logical word zero sits in the last of the sixteen readback regs. */
+	if (!ret && dst)
+		for (i = 0; i < words; i++)
+			dst[i] = readl(eth->pps_base + ZX279133_SE_ALG_RD_DATA +
+				       4 * (15 - i));
 
 out_restore_clock:
-	if (agclk & ZX279133_SE_HASH_AGCLK)
-		writel(agclk, eth->pps_base + ZX279133_PPU_AGCLK_CFG);
+	zx279133_pps_agclk_put(eth, agclk);
 
 	return ret;
 }
+
+int zte_nppt_zcam_write(struct zte_nppt *np,
+			u8 zblock, u8 zcell, u8 zaddr,
+			const u32 *table, unsigned int words)
+{
+	return zx279133_zcam_access(np, zblock, zcell, zaddr, table, NULL,
+				    words);
+}
 EXPORT_SYMBOL_GPL(zte_nppt_zcam_write);
+
+int zte_nppt_zcam_read(struct zte_nppt *np,
+		       u8 zblock, u8 zcell, u8 zaddr,
+		       u32 *words, unsigned int count)
+{
+	return zx279133_zcam_access(np, zblock, zcell, zaddr, NULL, words,
+				    count);
+}
+EXPORT_SYMBOL_GPL(zte_nppt_zcam_read);
 
 int zte_nppt_ddr_write(struct zte_nppt *np, u32 bucket, const u32 *table)
 {
@@ -1712,6 +1778,9 @@ static void zx279133_l2br_discover_unfiltered(
 		if (br_port_flag_is_set(sl, BR_ISOLATED))
 			continue;
 		if (!is_vlan_dev(sl)) {
+			u8 wifi_vp = 0;
+			bool wifi_wan = false;
+
 			if (netif_running(sl) &&
 			    !zx279133_multi_dev_hw_port(eth, sl, &hw_port,
 							&base_dev) &&
@@ -1726,6 +1795,18 @@ static void zx279133_l2br_discover_unfiltered(
 				}
 				cand.lan_untag_mask |= BIT(hw_port);
 				cand.lan_port_mask |= BIT(hw_port);
+			} else if (READ_ONCE(eth->wifi_woe_hw_active) &&
+				   netif_running(sl) &&
+				   br_port_get_stp_state_rcu(sl) ==
+					   BR_STATE_FORWARDING &&
+				   !zx279133_wifi_dev_vport(eth, sl, &wifi_vp,
+							    &wifi_wan) &&
+				   !wifi_wan &&
+				   wifi_vp >= ZX279133_WIFI_VPORT_BASE &&
+				   wifi_vp <= ZX279133_WIFI_VPORT_MAX) {
+				cand.has_wifi = true;
+				if (cand.wifi_port_count < U8_MAX)
+					cand.wifi_port_count++;
 			}
 			continue;
 		}
@@ -1769,7 +1850,7 @@ static void zx279133_l2br_discover_unfiltered(
 		return;
 	if (!rej && uc_pon_cnt != 1)
 		rej = ZX279133_L2BR_REJ_PON_PORT_INVALID;
-	if (!rej && !cand.lan_port_mask)
+	if (!rej && !cand.lan_port_mask && !cand.wifi_port_count)
 		rej = ZX279133_L2BR_REJ_NO_LAN_PORTS;
 	if (!rej && *cnt >= ZX279133_MAX_L2_PON_BRIDGES)
 		rej = ZX279133_L2BR_REJ_SLOTS_FULL;
@@ -2036,6 +2117,27 @@ static void zx279133_l2br_discover_vlan_filtered(
 				}
 				continue;
 			}
+			if (!is_vlan_dev(sl) &&
+			    READ_ONCE(eth->wifi_woe_hw_active) &&
+			    netif_running(sl) &&
+			    flags == (BRIDGE_VLAN_INFO_PVID |
+				      BRIDGE_VLAN_INFO_UNTAGGED) &&
+			    br_port_get_stp_state_rcu(sl) ==
+				    BR_STATE_FORWARDING) {
+				u8 wifi_vp = 0;
+				bool wifi_wan = false;
+
+				if (!zx279133_wifi_dev_vport(eth, sl, &wifi_vp,
+							     &wifi_wan) &&
+				    !wifi_wan &&
+				    wifi_vp >= ZX279133_WIFI_VPORT_BASE &&
+				    wifi_vp <= ZX279133_WIFI_VPORT_MAX) {
+					cand.has_wifi = true;
+					if (cand.wifi_port_count < U8_MAX)
+						cand.wifi_port_count++;
+					continue;
+				}
+			}
 			real_dev = is_vlan_dev(sl) ? vlan_dev_real_dev(sl) : NULL;
 			if (real_dev && netif_running(sl) && netif_running(real_dev) &&
 			    !zx279133_multi_dev_hw_port(eth, real_dev, &hw_port,
@@ -2074,7 +2176,7 @@ static void zx279133_l2br_discover_vlan_filtered(
 			continue;
 		if (!rej && uc_pon_cnt != 1)
 			rej = ZX279133_L2BR_REJ_PON_PORT_INVALID;
-		if (!rej && !cand.lan_port_mask)
+		if (!rej && !cand.lan_port_mask && !cand.wifi_port_count)
 			rej = ZX279133_L2BR_REJ_NO_LAN_PORTS;
 		if (!rej && *cnt >= ZX279133_MAX_L2_PON_BRIDGES)
 			rej = ZX279133_L2BR_REJ_SLOTS_FULL;
@@ -2134,6 +2236,9 @@ static void zx279133_l2br_discover_local_unfiltered(
 		if (br_port_flag_is_set(sl, BR_ISOLATED))
 			continue;
 		if (!is_vlan_dev(sl)) {
+			u8 wifi_vp = 0;
+			bool wifi_wan = false;
+
 			if (netif_running(sl) &&
 			    !zx279133_multi_dev_hw_port(eth, sl, &hw_port,
 							&base_dev) &&
@@ -2145,6 +2250,18 @@ static void zx279133_l2br_discover_local_unfiltered(
 					return;
 				cand.lan_untag_mask |= BIT(hw_port);
 				cand.lan_port_mask |= BIT(hw_port);
+			} else if (READ_ONCE(eth->wifi_woe_hw_active) &&
+				   netif_running(sl) &&
+				   br_port_get_stp_state_rcu(sl) ==
+					   BR_STATE_FORWARDING &&
+				   !zx279133_wifi_dev_vport(eth, sl, &wifi_vp,
+							    &wifi_wan) &&
+				   !wifi_wan &&
+				   wifi_vp >= ZX279133_WIFI_VPORT_BASE &&
+				   wifi_vp <= ZX279133_WIFI_VPORT_MAX) {
+				cand.has_wifi = true;
+				if (cand.wifi_port_count < U8_MAX)
+					cand.wifi_port_count++;
 			}
 			continue;
 		}
@@ -2177,7 +2294,7 @@ static void zx279133_l2br_discover_local_unfiltered(
 		}
 	}
 
-	if (hweight32(cand.lan_port_mask) < 2U)
+	if (hweight32(cand.lan_port_mask) + cand.wifi_port_count < 2U)
 		return;
 	cand.has_pon = false;
 	cand.terminates_l3 = zx279133_br_domain_terminates_l3_rcu(br, 0, false);
@@ -2204,7 +2321,9 @@ static void zx279133_l2br_discover_local_vlan_filtered(
 	for_each_netdev_rcu(&init_net, sl) {
 		struct bridge_vlan_info vinfo;
 		struct net_device *base_dev = NULL, *chk_dev;
-		u8 hw_port = 0;
+		bool is_lan = false, is_wifi = false;
+		u8 hw_port = 0, wifi_vp = 0;
+		bool wifi_wan = false;
 
 		if (netdev_master_upper_dev_get_rcu(sl) != br ||
 		    !netif_running(sl) ||
@@ -2215,16 +2334,36 @@ static void zx279133_l2br_discover_local_vlan_filtered(
 		     (is_vlan_dev(sl) && vlan_dev_real_dev(sl) == pon_ndev)))
 			continue;
 		chk_dev = is_vlan_dev(sl) ? vlan_dev_real_dev(sl) : sl;
-		if (!chk_dev || !netif_running(chk_dev) ||
-		    zx279133_multi_dev_hw_port(eth, chk_dev, &hw_port,
-					       &base_dev) ||
-		    chk_dev != base_dev ||
-		    zx279133_is_pon_hw_port(eth, hw_port) ||
-		    hw_port < 1 || hw_port > 6 || (wan_mask & BIT(hw_port)))
+		if (chk_dev && netif_running(chk_dev) &&
+		    !zx279133_multi_dev_hw_port(eth, chk_dev, &hw_port,
+						&base_dev) &&
+		    chk_dev == base_dev &&
+		    !zx279133_is_pon_hw_port(eth, hw_port) &&
+		    hw_port >= 1 && hw_port <= 6 &&
+		    !(wan_mask & BIT(hw_port)))
+			is_lan = true;
+		else if (!is_vlan_dev(sl) &&
+			 READ_ONCE(eth->wifi_woe_hw_active) &&
+			 br_port_get_stp_state_rcu(sl) ==
+				 BR_STATE_FORWARDING &&
+			 !zx279133_wifi_dev_vport(eth, sl, &wifi_vp,
+						  &wifi_wan) &&
+			 !wifi_wan &&
+			 wifi_vp >= ZX279133_WIFI_VPORT_BASE &&
+			 wifi_vp <= ZX279133_WIFI_VPORT_MAX)
+			is_wifi = true;
+		if (!is_lan && !is_wifi)
 			continue;
 		for (bvid = 1; bvid < VLAN_VID_MASK; bvid++) {
-			if (!br_vlan_get_info_rcu(sl, bvid, &vinfo))
-				__set_bit(bvid, cand_bvids);
+			if (br_vlan_get_info_rcu(sl, bvid, &vinfo))
+				continue;
+			if (is_wifi &&
+			    (vinfo.flags & (BRIDGE_VLAN_INFO_PVID |
+					    BRIDGE_VLAN_INFO_UNTAGGED)) !=
+				    (BRIDGE_VLAN_INFO_PVID |
+				     BRIDGE_VLAN_INFO_UNTAGGED))
+				continue;
+			__set_bit(bvid, cand_bvids);
 		}
 	}
 
@@ -2298,6 +2437,27 @@ static void zx279133_l2br_discover_local_vlan_filtered(
 				}
 				continue;
 			}
+			if (!is_vlan_dev(sl) &&
+			    READ_ONCE(eth->wifi_woe_hw_active) &&
+			    netif_running(sl) &&
+			    flags == (BRIDGE_VLAN_INFO_PVID |
+				      BRIDGE_VLAN_INFO_UNTAGGED) &&
+			    br_port_get_stp_state_rcu(sl) ==
+				    BR_STATE_FORWARDING) {
+				u8 wifi_vp = 0;
+				bool wifi_wan = false;
+
+				if (!zx279133_wifi_dev_vport(eth, sl, &wifi_vp,
+							     &wifi_wan) &&
+				    !wifi_wan &&
+				    wifi_vp >= ZX279133_WIFI_VPORT_BASE &&
+				    wifi_vp <= ZX279133_WIFI_VPORT_MAX) {
+					cand.has_wifi = true;
+					if (cand.wifi_port_count < U8_MAX)
+						cand.wifi_port_count++;
+					continue;
+				}
+			}
 			real_dev = is_vlan_dev(sl) ? vlan_dev_real_dev(sl) : NULL;
 			if (real_dev && netif_running(sl) &&
 			    netif_running(real_dev) &&
@@ -2333,7 +2493,8 @@ static void zx279133_l2br_discover_local_vlan_filtered(
 			}
 		}
 
-		if (invalid || hweight32(cand.lan_port_mask) < 2U)
+		if (invalid ||
+		    hweight32(cand.lan_port_mask) + cand.wifi_port_count < 2U)
 			continue;
 		cand.has_pon = false;
 		cand.terminates_l3 =
@@ -2571,6 +2732,23 @@ void zx279133_nppt_l2br_fdb_sync(struct zte_nppt *np)
 	mutex_unlock(&np->access);
 }
 
+void zx279133_nppt_hosts_age_poll(struct zte_nppt *np)
+{
+	struct zx279133_eth *eth;
+
+	if (!np)
+		return;
+	mutex_lock(&np->access);
+	eth = np->eth;
+	if (eth) {
+		mutex_lock(&eth->datapath_lock);
+		if (eth->multi_port_mode && eth->hardware_prepared)
+			zx279133_hosts_age_poll_locked(np->hosts);
+		mutex_unlock(&eth->datapath_lock);
+	}
+	mutex_unlock(&np->access);
+}
+
 /*
  * Lockless RCU bridge FDB lookup via ndo_fill_forward_path() (no ASSERT_RTNL).
  * Also filters out local bridge and enslaved port MACs (BR_FDB_LOCAL entries
@@ -2650,6 +2828,7 @@ bool zx279133_nppt_l2br_resolve_port(struct zte_nppt *np, int br_ifindex,
 	dev = dev_get_by_index_rcu(&init_net, port_ifindex);
 	if (!dev || !netif_running(dev) || !netif_carrier_ok(dev) ||
 	    br_port_flag_is_set(dev, BR_ISOLATED) ||
+	    br_port_get_stp_state_rcu(dev) != BR_STATE_FORWARDING ||
 	    (!allow_nolearn && !br_port_flag_is_set(dev, BR_LEARNING)))
 		goto out_rcu;
 	master = netdev_master_upper_dev_get_rcu(dev);
@@ -2686,10 +2865,85 @@ bool zx279133_nppt_l2br_resolve_port(struct zte_nppt *np, int br_ifindex,
 			*br_bit = (u8)BIT(match_k);
 			ok = true;
 		}
+	} else if (snap.has_wifi && READ_ONCE(eth->wifi_woe_hw_active) &&
+		   !is_vlan_dev(dev)) {
+		struct bridge_vlan_info vinfo;
+		u8 wifi_vp = 0;
+		bool wifi_wan = false;
+
+		if ((!snap.vlan_filtered ||
+		     (!br_vlan_get_info_rcu(dev, br_vid, &vinfo) &&
+		      (vinfo.flags & (BRIDGE_VLAN_INFO_PVID |
+				      BRIDGE_VLAN_INFO_UNTAGGED)) ==
+			      (BRIDGE_VLAN_INFO_PVID |
+			       BRIDGE_VLAN_INFO_UNTAGGED))) &&
+		    !zx279133_wifi_dev_vport(eth, dev, &wifi_vp, &wifi_wan) &&
+		    !wifi_wan &&
+		    wifi_vp >= ZX279133_WIFI_VPORT_BASE &&
+		    wifi_vp <= ZX279133_WIFI_VPORT_MAX) {
+			*npu_port = wifi_vp;
+			*br_bit = (u8)BIT(match_k);
+			ok = true;
+		}
 	}
 out_rcu:
 	rcu_read_unlock();
 	return ok;
+}
+
+bool zx279133_nppt_wifi_woe_active(struct zte_nppt *np)
+{
+	struct zx279133_eth *eth = np ? READ_ONCE(np->eth) : NULL;
+
+	return eth && READ_ONCE(eth->wifi_woe_hw_active);
+}
+
+bool zx279133_nppt_wifi_sta_present(struct zte_nppt *np,
+				    const struct net_device *dev,
+				    const u8 *mac)
+{
+	struct zx279133_eth *eth = np ? READ_ONCE(np->eth) : NULL;
+
+	return eth && zx279133_wifi_sta_present(eth, dev, mac);
+}
+
+bool zx279133_nppt_wifi_sta_on_vport(struct zte_nppt *np,
+				     u16 vport, const u8 *mac)
+{
+	struct zx279133_eth *eth = np ? READ_ONCE(np->eth) : NULL;
+
+	return eth && zx279133_wifi_sta_on_vport(eth, vport, mac);
+}
+
+void zx279133_nppt_wifi_note_sta_active(struct zte_nppt *np, const u8 *mac)
+{
+	struct zx279133_eth *eth = np ? READ_ONCE(np->eth) : NULL;
+
+	if (eth)
+		zx279133_wifi_note_sta_active(eth, mac);
+}
+
+unsigned int zx279133_nppt_wifi_sta_snapshot(struct zte_nppt *np,
+					     struct zx279133_wifi_sta_snap *out,
+					     unsigned int max_entries)
+{
+	struct zx279133_eth *eth = np ? READ_ONCE(np->eth) : NULL;
+
+	return eth ? zx279133_wifi_sta_snapshot(eth, out, max_entries) : 0U;
+}
+
+void zx279133_nppt_queue_topology_sync(struct zte_nppt *np)
+{
+	if (!np || !np->hosts)
+		return;
+	zx279133_hosts_queue_sync_ext(np->hosts);
+}
+
+void zx279133_nppt_queue_l2_fdb_sync(struct zte_nppt *np)
+{
+	if (!np || !np->hosts)
+		return;
+	zx279133_hosts_queue_l2_sync_ext(np->hosts);
 }
 
 /*
@@ -2773,8 +3027,9 @@ void zx279133_nppt_l2br_observe_skb(struct zx279133_eth *eth,
 	const struct ethhdr *eh;
 	const u8 *addrs[2];
 	unsigned int k, a, seq;
-	bool dev_is_pon = false, dev_is_lan = false;
-	u8 dev_hw_port = 0;
+	bool dev_is_pon = false, dev_is_lan = false, dev_is_wifi = false;
+	u8 dev_hw_port = 0, dev_wifi_vp = 0;
+	bool dev_wifi_wan = false;
 
 	if (!eth || !np || !np->hosts || !dev || !skb || !eth->multi_port_mode ||
 	    !READ_ONCE(eth->l2br_active_count) ||
@@ -2793,6 +3048,13 @@ void zx279133_nppt_l2br_observe_skb(struct zx279133_eth *eth,
 					       &dev_base) &&
 		   dev == dev_base && dev_hw_port >= 1 && dev_hw_port <= 6) {
 		dev_is_lan = true;
+	} else if (READ_ONCE(eth->wifi_woe_hw_active) && !is_vlan_dev(dev) &&
+		   !zx279133_wifi_dev_vport(eth, dev, &dev_wifi_vp,
+					    &dev_wifi_wan) &&
+		   !dev_wifi_wan &&
+		   dev_wifi_vp >= ZX279133_WIFI_VPORT_BASE &&
+		   dev_wifi_vp <= ZX279133_WIFI_VPORT_MAX) {
+		dev_is_wifi = true;
 	} else {
 		rcu_read_unlock();
 		return;
@@ -2813,7 +3075,9 @@ void zx279133_nppt_l2br_observe_skb(struct zx279133_eth *eth,
 			continue;
 		if (dev_is_pon && !snap.has_pon)
 			continue;
-		if (!dev_is_pon &&
+		if (dev_is_wifi && !snap.has_wifi)
+			continue;
+		if (!dev_is_pon && !dev_is_wifi &&
 		    (!dev_is_lan || !(snap.lan_port_mask & BIT(dev_hw_port))))
 			continue;
 
@@ -2857,13 +3121,34 @@ void zx279133_nppt_l2br_observe_skb(struct zx279133_eth *eth,
 					     netif_running(pon_ndev) &&
 					     netif_carrier_ok(pon_ndev);
 			} else if (!is_vlan_dev(port_dev)) {
-				valid_port = !zx279133_multi_dev_hw_port(
-						     eth, port_dev, &hw_port,
-						     &base_dev) &&
-					     port_dev == base_dev &&
-					     hw_port < ARRAY_SIZE(snap.lan_subif_idx) &&
-					     !snap.lan_subif_idx[hw_port] &&
-					     (snap.lan_port_mask & BIT(hw_port));
+				struct bridge_vlan_info vinfo;
+				u8 wifi_vp = 0;
+				bool wifi_wan = false;
+
+				valid_port = (!zx279133_multi_dev_hw_port(
+						      eth, port_dev, &hw_port,
+						      &base_dev) &&
+					      port_dev == base_dev &&
+					      hw_port < ARRAY_SIZE(snap.lan_subif_idx) &&
+					      !snap.lan_subif_idx[hw_port] &&
+					      (snap.lan_port_mask & BIT(hw_port))) ||
+					     (snap.has_wifi &&
+					      READ_ONCE(eth->wifi_woe_hw_active) &&
+					      (!snap.vlan_filtered ||
+					       (!br_vlan_get_info_rcu(
+							port_dev, snap.br_vid,
+							&vinfo) &&
+						(vinfo.flags &
+						 (BRIDGE_VLAN_INFO_PVID |
+						  BRIDGE_VLAN_INFO_UNTAGGED)) ==
+							(BRIDGE_VLAN_INFO_PVID |
+							 BRIDGE_VLAN_INFO_UNTAGGED))) &&
+					      !zx279133_wifi_dev_vport(
+						      eth, port_dev, &wifi_vp,
+						      &wifi_wan) &&
+					      !wifi_wan &&
+					      wifi_vp >= ZX279133_WIFI_VPORT_BASE &&
+					      wifi_vp <= ZX279133_WIFI_VPORT_MAX);
 			} else {
 				struct net_device *real_dev =
 					vlan_dev_real_dev(port_dev);

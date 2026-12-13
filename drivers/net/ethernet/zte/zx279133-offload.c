@@ -241,6 +241,7 @@ struct zx279133_flow_spec {
 	bool ipv6;
 	bool multi_port;
 	bool wan_egress_ssch;
+	bool wifi_sqm_qos;
 };
 
 struct zx279133_stat_group;
@@ -709,6 +710,9 @@ static void zx279133_fast_response_build(u8 *fast,
 
 		if (spec->egress == ZX279133_FLOW_PORT_WAN && data->pon_tcont)
 			qid9 |= ((u16)(data->pon_tcont & GENMASK(5, 0))) << 3;
+		else if (spec->wifi_sqm_qos)
+			/* SPR[16][24]=1 marks D-17b SQM->WMM QoS on Wi-Fi egress only */
+			qid9 |= BIT(8);
 		fast[28] = qid9 & 0xff;
 		fast[29] |= (qid9 >> 8) & BIT(0);
 	}
@@ -1460,6 +1464,16 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 			NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported egress or WAN-to-WAN path");
 			return -EOPNOTSUPP;
 		}
+		/*
+		 * D-17b: single-pass multi_port L3 Wi-Fi egress carries SQM hw_q
+		 * in SPR[16][18:16] and valid marker in SPR[16][24] (fast[29] BIT(0)).
+		 * Strictly gated off for wired LAN, PON WAN, and non-multi_port boards.
+		 */
+		spec->wifi_sqm_qos = spec->multi_port &&
+				     (*egress == ZX279133_FLOW_PORT_LAN ||
+				      spec->wan_egress_ssch) &&
+				     *gemport >= 16U && *gemport <= 47U &&
+				     zte_nppt_qos_split_enabled(offload->np);
 	}
 	if (*pppoe_sid && *ingress != ZX279133_FLOW_PORT_LAN) {
 		NL_SET_ERR_MSG_MOD(f->common.extack, "PPPoE push requires LAN ingress");
@@ -1674,7 +1688,8 @@ static bool zx279133_flow_spec_equal(const struct zx279133_flow_spec *a,
 	       a->gemport == b->gemport && a->pppoe_sid == b->pppoe_sid &&
 	       a->ip_proto == b->ip_proto && a->ipv6 == b->ipv6 &&
 	       a->multi_port == b->multi_port &&
-	       a->wan_egress_ssch == b->wan_egress_ssch;
+	       a->wan_egress_ssch == b->wan_egress_ssch &&
+	       a->wifi_sqm_qos == b->wifi_sqm_qos;
 }
 
 /*
@@ -2750,16 +2765,20 @@ static bool zx279133_flow_block_bound(struct zx279133_flow_offload *offload,
 	return false;
 }
 
-static int zx279133_flow_setup_block(struct zx279133_flow_offload *offload,
-				     struct net_device *ndev,
-				     struct flow_block_offload *f,
-				     bool flowtable)
+static u8 zx279133_indr_cookie;
+
+static int zx279133_flow_setup_block_ext(struct zx279133_flow_offload *offload,
+					 struct net_device *ndev,
+					 struct flow_block_offload *f,
+					 bool flowtable, void *indr_data,
+					 void (*indr_cleanup)(struct flow_block_cb *))
 {
 	struct zx279133_flow_block *block;
 	struct flow_block_cb *block_cb;
 	flow_setup_cb_t *cb = zx279133_flow_block_cb;
 
-	if (!tc_can_offload(ndev) ||
+	if ((!tc_can_offload(ndev) &&
+	     !zte_nppt_is_wifi_dev(offload->np, ndev)) ||
 	    f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
 		return -EOPNOTSUPP;
 	f->driver_block_list = &offload->block_cb_list;
@@ -2778,8 +2797,14 @@ static int zx279133_flow_setup_block(struct zx279133_flow_offload *offload,
 		block->ndev = ndev;
 		block->fblock = f->block;
 		block->flowtable = flowtable;
-		block_cb = flow_block_cb_alloc(cb, ndev, block,
-					       zx279133_flow_block_release);
+		if (indr_cleanup)
+			block_cb = flow_indr_block_cb_alloc(
+				cb, ndev, block, zx279133_flow_block_release,
+				f, ndev, NULL, indr_data,
+				&zx279133_indr_cookie, indr_cleanup);
+		else
+			block_cb = flow_block_cb_alloc(
+				cb, ndev, block, zx279133_flow_block_release);
 		if (IS_ERR(block_cb)) {
 			kfree(block);
 			return PTR_ERR(block_cb);
@@ -2787,6 +2812,8 @@ static int zx279133_flow_setup_block(struct zx279133_flow_offload *offload,
 		if (!try_module_get(THIS_MODULE)) {
 			/* No release callback ownership has been transferred yet. */
 			block_cb->release = NULL;
+			if (indr_cleanup)
+				list_del(&block_cb->indr.list);
 			flow_block_cb_free(block_cb);
 			kfree(block);
 			return -ENODEV;
@@ -2794,16 +2821,27 @@ static int zx279133_flow_setup_block(struct zx279133_flow_offload *offload,
 		kref_get(&offload->ref);
 		flow_block_cb_incref(block_cb);
 		flow_block_cb_add(block_cb, f);
+		mutex_lock(&offload->lock);
 		list_add_tail(&block_cb->driver_list, &offload->block_cb_list);
+		mutex_unlock(&offload->lock);
 		return 0;
 	case FLOW_BLOCK_UNBIND:
 		block_cb = flow_block_cb_lookup(f->block, cb, ndev);
 		if (!block_cb)
 			return -ENOENT;
 		if (!flow_block_cb_decref(block_cb)) {
-			flow_block_cb_remove(block_cb, f);
+			bool still_bound;
+
+			if (indr_cleanup)
+				flow_indr_block_cb_remove(block_cb, f);
+			else
+				flow_block_cb_remove(block_cb, f);
+			mutex_lock(&offload->lock);
 			list_del(&block_cb->driver_list);
-			if (!zx279133_flow_block_bound(offload, f->block))
+			still_bound = zx279133_flow_block_bound(offload,
+								f->block);
+			mutex_unlock(&offload->lock);
+			if (!still_bound)
 				zx279133_flow_entries_clear_block(offload,
 								  f->block);
 		}
@@ -2811,6 +2849,56 @@ static int zx279133_flow_setup_block(struct zx279133_flow_offload *offload,
 	default:
 		return -EOPNOTSUPP;
 	}
+}
+
+static int zx279133_flow_setup_block(struct zx279133_flow_offload *offload,
+				     struct net_device *ndev,
+				     struct flow_block_offload *f,
+				     bool flowtable)
+{
+	return zx279133_flow_setup_block_ext(offload, ndev, f, flowtable,
+					     NULL, NULL);
+}
+
+static int zx279133_offload_indr_setup_cb(
+	struct net_device *ndev, struct Qdisc *sch, void *cb_priv,
+	enum tc_setup_type type, void *type_data, void *data,
+	void (*cleanup)(struct flow_block_cb *block_cb))
+{
+	struct zx279133_flow_offload *offload, *target = NULL;
+	int ret;
+
+	(void)sch;
+	(void)cb_priv;
+	if (!ndev || (type != TC_SETUP_FT && type != TC_SETUP_BLOCK))
+		return -EOPNOTSUPP;
+
+	mutex_lock(&zx279133_offload_instances_lock);
+	list_for_each_entry(offload, &zx279133_offload_instances, instance_node) {
+		if (!READ_ONCE(offload->detached) &&
+		    zte_nppt_is_wifi_dev(offload->np, ndev)) {
+			kref_get(&offload->ref);
+			target = offload;
+			break;
+		}
+	}
+	mutex_unlock(&zx279133_offload_instances_lock);
+	if (!target)
+		return -EOPNOTSUPP;
+
+	if (type == TC_SETUP_FT && data) {
+		struct nf_flowtable *ft = data;
+
+		down_write(&ft->flow_block_lock);
+		ret = zx279133_flow_setup_block_ext(target, ndev, type_data,
+						    true, data, cleanup);
+		up_write(&ft->flow_block_lock);
+	} else {
+		ret = zx279133_flow_setup_block_ext(target, ndev, type_data,
+						    false, data, cleanup);
+	}
+	kref_put(&target->ref, zx279133_offload_release);
+	return ret;
 }
 
 #ifdef CONFIG_DEBUG_FS
@@ -3205,6 +3293,11 @@ static void zx279133_offload_recalc_queues_locked(
 			new_spec.data.meter_bucket = 0U;
 			new_spec.data.meter_flow_id = 0U;
 		}
+		new_spec.wifi_sqm_qos = new_spec.multi_port &&
+					(new_spec.egress == ZX279133_FLOW_PORT_LAN ||
+					 new_spec.wan_egress_ssch) &&
+					new_spec.gemport >= 16U &&
+					new_spec.gemport <= 47U && split;
 		if (!split || !entry->spec.data.prio_explicit) {
 			new_spec.data.prio_explicit = false;
 			new_spec.data.egress_queue = zx279133_sqm_queue(
@@ -3926,6 +4019,7 @@ static struct miscdevice zx279133_ctl_misc = {
 static int __init zx279133_fnoffload_init(void)
 {
 	int ret;
+
 	ret = register_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
 	if (ret)
 		return ret;
@@ -3934,8 +4028,18 @@ static int __init zx279133_fnoffload_init(void)
 		unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
 		return ret;
 	}
+	ret = flow_indr_dev_register(zx279133_offload_indr_setup_cb,
+				     &zx279133_indr_cookie);
+	if (ret) {
+		misc_deregister(&zx279133_ctl_misc);
+		unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
+		return ret;
+	}
 	ret = zte_nppt_register_client(&zx279133_offload_ops);
 	if (ret) {
+		flow_indr_dev_unregister(zx279133_offload_indr_setup_cb,
+					 &zx279133_indr_cookie,
+					 zx279133_flow_block_release);
 		misc_deregister(&zx279133_ctl_misc);
 		unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
 	}
@@ -3944,6 +4048,9 @@ static int __init zx279133_fnoffload_init(void)
 
 static void __exit zx279133_fnoffload_exit(void)
 {
+	flow_indr_dev_unregister(zx279133_offload_indr_setup_cb,
+				 &zx279133_indr_cookie,
+				 zx279133_flow_block_release);
 	misc_deregister(&zx279133_ctl_misc);
 	unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
 	zte_nppt_unregister_client(&zx279133_offload_ops);

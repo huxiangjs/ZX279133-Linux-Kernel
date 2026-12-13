@@ -34,12 +34,13 @@
 void zx279133_idm_set_masked(struct zx279133_eth *eth, u32 mask, bool masked)
 {
 	void __iomem *idm = eth->base + ZX279133_IDM_BASE;
-	u32 value = readl(idm + ZX279133_IDM_INT_MASK);
+	u32 value = eth->idm_int_mask;
 
 	if (masked)
 		value |= mask;
 	else
 		value &= ~mask;
+	WRITE_ONCE(eth->idm_int_mask, value);
 	writel(value, idm + ZX279133_IDM_INT_MASK);
 }
 
@@ -702,13 +703,39 @@ static bool zx279133_idm_rx_try_tun(struct zx279133_eth *eth,
 	unsigned int l3_offset, avail_len, ip_len, payload_len;
 	int headroom;
 	u16 meta0_hi;
+	u8 raw_port = (word1 >> 16) & 0x3fU;
+	u8 trap_type = le32_to_cpu(READ_ONCE(desc->metadata[0])) & 0xffU;
+	bool wifi_vport = !(word1 & BIT(29)) &&
+			  raw_port >= ZX279133_WIFI_VPORT_BASE &&
+			  raw_port <= ZX279133_WIFI_VPORT_MAX &&
+			  (ctx->lan_port_mask & BIT_ULL(raw_port));
 	bool is_v6, csum_valid = false, route_hit = false;
 	bool has_tun_hint = !!(meta3 & ZX279133_PPU_META3_TUN_HINT);
 
-	if (likely(!(meta3 & hint_mask)) || unlikely(!ctx->dev_count))
+	if (unlikely(queue >= ZX279133_IDM_CPU_RX_QUEUES || len < ETH_HLEN))
+		return false;
+	if (likely(!(meta3 & hint_mask) &&
+		   !(wifi_vport && trap_type == ZX279133_PPU_TRAP_WIFI_RX)) ||
+	    unlikely(!ctx->dev_count))
 		return false;
 
-	if (eth->multi_port_mode) {
+	if (wifi_vport) {
+		u16 eth_proto;
+
+		rx_ndev = zx279133_wifi_vport_ndev_rcu(eth, raw_port);
+		if (!rx_ndev || !netif_running(rx_ndev) ||
+		    len < ETH_HLEN + 28)
+			return false;
+		eth_proto = get_unaligned_be16((const u8 *)data + 12);
+		if (eth_proto == ETH_P_IP)
+			is_v6 = false;
+		else if (eth_proto == ETH_P_IPV6)
+			is_v6 = true;
+		else
+			return false;
+		meta0_hi = get_unaligned_be16((const u8 *)data + ETH_HLEN);
+		l3_offset = ETH_HLEN;
+	} else if (eth->multi_port_mode) {
 		u8 source_port = (word1 >> 16) & 0x3f;
 		u16 eth_proto;
 
@@ -778,6 +805,10 @@ static bool zx279133_idm_rx_try_tun(struct zx279133_eth *eth,
 
 		if (unlikely(avail_len < sizeof(struct iphdr) + 8 ||
 			     (meta0_hi >> 8) != 0x45U))
+			goto out_maybe_fallback;
+		if (unlikely(wifi_vport &&
+			     !(meta3 & ZX279133_PPU_META3_HASH_VALID) &&
+			     ip_fast_csum((const u8 *)data + l3_offset, 5) != 0))
 			goto out_maybe_fallback;
 		ip_len = get_unaligned_be16(l3_tail);
 		if (unlikely(ip_len < sizeof(struct iphdr) + 8 ||
@@ -970,7 +1001,8 @@ static bool zx279133_idm_rx_try_tun(struct zx279133_eth *eth,
 	xdp_init_buff(&xdp, ZX279133_RX_PAGE_SIZE,
 		      &eth->xdp_rxq[(queue & 7) >> 2]);
 	xdp_prepare_buff(&xdp, hard_start, headroom, ip_len, true);
-	if (csum_valid && (rx_ndev->features & NETIF_F_RXCSUM)) {
+	if (csum_valid &&
+	    (((wifi_vport ? eth->ndev : rx_ndev)->features) & NETIF_F_RXCSUM)) {
 		xdp.data_meta = xdp.data - sizeof(u32);
 		put_unaligned(TUN_XDP_META_CSUM_VALID_MAGIC,
 			      (u32 *)xdp.data_meta);
@@ -979,15 +1011,22 @@ static bool zx279133_idm_rx_try_tun(struct zx279133_eth *eth,
 	xdpf = xdp_convert_buff_to_frame(&xdp);
 	if (unlikely(!xdpf)) {
 		zx279133_rx_recycle_page(page);
-		zx279133_stats_rx_dropped(eth, rx_ndev);
+		if (!wifi_vport)
+			zx279133_stats_rx_dropped(eth, rx_ndev);
 		return true;
 	}
 
-	dev_sw_netstats_rx_add(rx_ndev, len);
-	if (ctx->lan_br_dev) {
+	if (!wifi_vport) {
+		dev_sw_netstats_rx_add(rx_ndev, len);
+	} else {
+		if (rx_ndev->pcpu_stat_type == NETDEV_PCPU_STAT_TSTATS &&
+		    rx_ndev->tstats)
+			dev_sw_netstats_rx_add(rx_ndev, len);
+		zx279133_wifi_note_tun_xmit(eth, raw_port, len);
+	}
+	if (wifi_vport || ctx->lan_br_dev) {
 		const u8 *smac = (const u8 *)data + ETH_ALEN;
-		u64 sta_key = ether_addr_to_u64(smac) |
-			      ((u64)((word1 >> 16) & 0x3fU) << 48);
+		u64 sta_key = ether_addr_to_u64(smac) | ((u64)raw_port << 48);
 		unsigned int cslot = hash_64(sta_key, 4);
 		unsigned long now = jiffies;
 
@@ -996,8 +1035,11 @@ static bool zx279133_idm_rx_try_tun(struct zx279133_eth *eth,
 				  eth->tun_sta_cache[secondary][cslot].stamp + HZ)) {
 			eth->tun_sta_cache[secondary][cslot].key = sta_key;
 			eth->tun_sta_cache[secondary][cslot].stamp = now;
-			br_fdb_refresh_offload_rcu(ctx->lan_br_dev, smac,
-						   ctx->lan_vid);
+			if (wifi_vport)
+				zx279133_wifi_note_sta_active(eth, smac);
+			if (ctx->lan_br_dev)
+				br_fdb_refresh_offload_rcu(ctx->lan_br_dev,
+							   smac, ctx->lan_vid);
 		}
 	}
 	u64_stats_inc(&stats->rx_tun_xmit_packets);
@@ -1129,7 +1171,24 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
 			zx279133_stats_rx_dropped(eth, ndev);
 			goto reuse_buffer;
 		}
-		if (len < ETH_HLEN || len > ZX279133_IDM_RX_FRAME_LIMIT) {
+		bool is_short_wifi_trap = false;
+
+		if (unlikely(len >= 12U && len < ETH_HLEN &&
+			     !eth->woe_ext_desc_32b &&
+			     (READ_ONCE(eth->wifi_woe_hw_active) ||
+			      READ_ONCE(eth->wifi_woe_ppu_armed)))) {
+			u8 trap_s = le32_to_cpu(READ_ONCE(desc->metadata[0])) & 0xffU;
+			u8 src_s = (word1 >> 16) & 0x3fU;
+
+			if (trap_s == ZX279133_PPU_TRAP_WIFI_RX_ERR ||
+			    trap_s == ZX279133_PPU_TRAP_WIFI_RX_NOBA ||
+			    (word1 & BIT(29)) ||
+			    (queue == 15U && len == 13U &&
+			     src_s >= 49U && src_s <= 54U))
+				is_short_wifi_trap = true;
+		}
+		if ((!is_short_wifi_trap && len < ETH_HLEN) ||
+		    len > ZX279133_IDM_RX_FRAME_LIMIT) {
 			zx279133_stats_rx_error(eth, ndev);
 			zx279133_stats_rx_length_error(eth, ndev);
 			goto reuse_buffer;
@@ -1254,7 +1313,9 @@ xsk_recycle:
 			struct bpf_prog *xdp_prog =
 				rcu_dereference_bh(eth->xdp_prog);
 
-			if (xdp_prog) {
+			if (xdp_prog &&
+			    queue < ZX279133_IDM_CPU_RX_QUEUES &&
+			    !is_short_wifi_trap) {
 				struct xdp_buff xdp;
 				u32 act;
 
@@ -1315,7 +1376,28 @@ xsk_recycle:
 		}
 
 		if (replacement) {
-			if (!xdp_ran && tun_ctx &&
+			bool wifi_rx_active =
+				static_branch_unlikely(&zte_wifi_offload_needed_key) ||
+				READ_ONCE(eth->wifi_woe_hw_active) ||
+				READ_ONCE(eth->wifi_woe_ppu_armed);
+			bool skip_tun_wifi = false;
+
+			if (unlikely(wifi_rx_active) && !xdp_ran && tun_ctx) {
+				u32 m3_wifi = le32_to_cpu(READ_ONCE(desc->metadata[3]));
+				u8 trap_wifi = le32_to_cpu(READ_ONCE(desc->metadata[0])) & 0xffU;
+
+				if (trap_wifi == ZX279133_PPU_TRAP_WIFI_TX ||
+				    trap_wifi == ZX279133_PPU_TRAP_WIFI_RX_ERR ||
+				    trap_wifi == ZX279133_PPU_TRAP_WIFI_RX_NOBA ||
+				    (word1 & BIT(29)) ||
+				    (((word1 >> 16) & 0x3fU) >= 49U &&
+				     ((word1 >> 16) & 0x3fU) <= 54U) ||
+				    (m3_wifi & ZX279133_PPU_META3_WIFI_MASK) ==
+				    ZX279133_PPU_META3_WIFI_MAGIC)
+					skip_tun_wifi = true;
+			}
+
+			if (!xdp_ran && tun_ctx && !skip_tun_wifi &&
 			    zx279133_idm_rx_try_tun(eth, tun_ctx, secondary,
 						    queue, page, data, len,
 						    word1, desc, stats))
@@ -1357,8 +1439,130 @@ deliver_skb:
 			struct net_device *rx_ndev = ndev;
 			bool lan_dsa_active;
 			u8 source_port = (word1 >> 16) & 0x3f;
+			bool woe_active = unlikely(
+				READ_ONCE(eth->wifi_woe_hw_active) ||
+				READ_ONCE(eth->wifi_woe_ppu_armed));
 
-			if (eth->multi_port_mode) {
+			if (static_branch_unlikely(&zte_wifi_offload_needed_key) ||
+			    woe_active) {
+				u32 meta0_wifi = le32_to_cpu(READ_ONCE(desc->metadata[0]));
+				u8 trap_type = meta0_wifi & 0xffU;
+				u8 trap_reason = (meta0_wifi >> 8) & 0xffU;
+				bool reorder_flag = !!(word1 & BIT(29));
+				u32 meta3_wifi = le32_to_cpu(READ_ONCE(desc->metadata[3]));
+
+				if ((meta3_wifi & ZX279133_PPU_META3_WIFI_MASK) ==
+				    ZX279133_PPU_META3_WIFI_MAGIC &&
+				    (meta3_wifi & 0x3fU) == source_port) {
+					zx279133_wifi_idm_egress_xmit(
+						eth, skb, source_port);
+					goto release_desc;
+				}
+
+				/*
+				 * P0 Guardrail #4: NP2 trap_type == 0x64 is a
+				 * downlink Wi-Fi TX trap (SDT 110/111 miss or
+				 * MTU exceed), NOT an RX punt.
+				 */
+				if (woe_active &&
+				    trap_type == ZX279133_PPU_TRAP_WIFI_TX &&
+				    !reorder_flag) {
+					u8 dst_port = (meta0_wifi >> 16) & 0x3fU;
+
+					if (dst_port < ZX279133_WIFI_VPORT_BASE ||
+					    dst_port > ZX279133_WIFI_VPORT_MAX)
+						dst_port = (word1 >> 23) & 0x3fU;
+					if (dst_port < ZX279133_WIFI_VPORT_BASE ||
+					    dst_port > ZX279133_WIFI_VPORT_MAX)
+						dst_port = source_port;
+					atomic64_inc(&eth->wifi_trap64_tx_packets);
+					zx279133_wifi_idm_egress_xmit(
+						eth, skb, dst_port);
+					goto release_desc;
+				}
+
+				bool low_power_flag =
+					(queue == 15U && !reorder_flag &&
+					 trap_type != ZX279133_PPU_TRAP_WIFI_RX_ERR &&
+					 trap_type != ZX279133_PPU_TRAP_WIFI_RX_NOBA &&
+					 trap_type != ZX279133_PPU_TRAP_WIFI_TX &&
+					 trap_type != ZX279133_PPU_TRAP_WIFI_RX &&
+					 source_port >= 49U && source_port <= 54U &&
+					 len == 13U);
+
+				if (queue >= ZX279133_IDM_WIFI_RX_QUEUE_BASE)
+					atomic64_inc(&eth->wifi_q16_23_rx_packets);
+
+				/*
+				 * D-16b WOE RX punt traps carry DDR physical
+				 * pointers to MT7916 RX buffers (0x62/0x63,
+				 * word1 BIT(29), or Queue 15 13B low-power RX_DMAD).
+				 * Strictly gated on woe_active so non-Wi-Fi boards
+				 * can never drop frames.
+				 */
+				if (woe_active &&
+				    (reorder_flag || low_power_flag ||
+				     trap_type == ZX279133_PPU_TRAP_WIFI_RX_ERR ||
+				     trap_type == ZX279133_PPU_TRAP_WIFI_RX_NOBA)) {
+					zte_wifi_rx_trap_cb_t trap_cb;
+
+					if (is_short_wifi_trap)
+						atomic64_inc(&eth->wifi_short_rx_packets);
+					if (low_power_flag) {
+						atomic64_inc(&eth->wifi_lowpower_rx_packets);
+					} else if (!reorder_flag &&
+						   trap_type == ZX279133_PPU_TRAP_WIFI_RX_ERR) {
+						atomic64_inc(&eth->wifi_trap62_rx_packets);
+						if (source_port == 49U)
+							atomic64_inc(&eth->wifi_trap62_p49_packets);
+						else if (source_port == 51U)
+							atomic64_inc(&eth->wifi_trap62_p51_packets);
+						if (trap_reason == 0x14U)
+							atomic64_inc(&eth->wifi_trap62_r14_packets);
+						WRITE_ONCE(eth->wifi_trap62_last_info,
+							   ((u32)source_port << 16) |
+							   ((u32)trap_reason << 8) |
+							   trap_type);
+					} else {
+						atomic64_inc(&eth->wifi_trap63_rx_packets);
+					}
+
+					void *trap_priv;
+
+					trap_cb = rcu_dereference(eth->wifi_rx_trap_cb);
+					trap_priv = READ_ONCE(eth->wifi_rx_trap_priv);
+					if (trap_cb && trap_priv) {
+						struct zte_wifi_rx_trap_info tinfo = {
+							.trap_type = trap_type,
+							.trap_reason = trap_reason,
+							.source_port = source_port,
+							.reorder_flag = reorder_flag ? 1U : 0U,
+							.low_power_flag = low_power_flag ? 1U : 0U,
+						};
+
+						trap_cb(trap_priv, &tinfo, skb);
+					} else {
+						dev_kfree_skb_any(skb);
+					}
+					goto release_desc;
+				}
+				if (unlikely(skb->len < ETH_HLEN)) {
+					dev_kfree_skb_any(skb);
+					goto release_desc;
+				}
+			}
+
+			if (source_port >= ZX279133_WIFI_VPORT_BASE &&
+			    source_port <= ZX279133_WIFI_VPORT_MAX) {
+				rx_ndev = zx279133_wifi_vport_ndev_rcu(
+					eth, source_port);
+				if (!rx_ndev || !netif_running(rx_ndev)) {
+					dev_kfree_skb_any(skb);
+					goto release_desc;
+				}
+				skb->zte_wifi_punted = 1;
+				zx279133_wifi_note_punt(eth, source_port);
+			} else if (eth->multi_port_mode) {
 				if (source_port == eth->primary_hw_port) {
 					rx_ndev = eth->ndev;
 				} else if (source_port == 4) {
@@ -1590,6 +1794,95 @@ static const u8 zx279133_idm_rx_poll_order[ZX279133_IDM_CPU_RX_QUEUES] = {
 	7, 15, 6, 14, 5, 13, 4, 12, 3, 11, 2, 10, 1, 9, 0, 8,
 };
 
+void zx279133_idm_poll_wifi_rls_ring(struct zx279133_eth *eth, u32 ring)
+{
+	static const u32 ring_offs[ZX279133_WIFI_MAX_RLS_RINGS] = {
+		ZX279133_IDM_FREE_RING2,
+		ZX279133_IDM_FREE_RING3,
+		ZX279133_IDM_FREE_RING4,
+	};
+	static const u32 cnt_regs[ZX279133_WIFI_MAX_RLS_RINGS] = {
+		ZX_IDM_REORDER_RLS_CNT0,
+		ZX_IDM_REORDER_RLS_CNT1,
+		ZX_IDM_REORDER_RLS_CNT2,
+	};
+	void __iomem *idm;
+	void __iomem *ring_mem;
+	zte_wifi_rx_recycle_cb_t cb;
+	void *priv;
+	unsigned long flags;
+	u32 cnt, idx, i, pass, max_rings;
+
+	if (!eth || !eth->idm_mem)
+		return;
+	max_rings = eth->is_zx279132 ? 2U : ZX279133_WIFI_MAX_RLS_RINGS;
+	if (ring >= max_rings)
+		return;
+
+	spin_lock_irqsave(&eth->wifi_rx_rls_lock[ring], flags);
+	cb = eth->wifi_rx_rls_cb[ring];
+	priv = eth->wifi_rx_rls_priv[ring];
+	if (!cb && !zte_woe_rx_slab_any_active()) {
+		spin_unlock_irqrestore(&eth->wifi_rx_rls_lock[ring], flags);
+		return;
+	}
+
+	idm = eth->base + ZX279133_IDM_BASE;
+	ring_mem = eth->idm_mem + ring_offs[ring];
+
+	for (pass = 0; pass < 4U; pass++) {
+		cnt = readl(idm + cnt_regs[ring]) & 0xffffU;
+		if (!cnt)
+			break;
+		if (cnt > ZX_IDM_REORDER_RLS_POLL_CAP)
+			cnt = ZX_IDM_REORDER_RLS_POLL_CAP;
+
+		dma_rmb();
+		idx = eth->wifi_rx_rls_idx[ring] &
+		      (ZX_IDM_REORDER_RLS_RING_DEPTH - 1U);
+		if (unlikely(cb)) {
+			for (i = 0; i < cnt; i++) {
+				u32 pa = be32_to_cpu((__force __be32)
+						     readl_relaxed(ring_mem + idx * 4U));
+
+				idx = (idx + 1U) &
+				      (ZX_IDM_REORDER_RLS_RING_DEPTH - 1U);
+				cb(priv, ring, pa);
+			}
+		} else {
+			u32 batch[64];
+			u32 n = 0;
+
+			for (i = 0; i < cnt; i++) {
+				batch[n++] = be32_to_cpu((__force __be32)
+							 readl_relaxed(ring_mem + idx * 4U));
+				idx = (idx + 1U) &
+				      (ZX_IDM_REORDER_RLS_RING_DEPTH - 1U);
+				if (n == ARRAY_SIZE(batch)) {
+					zte_woe_rx_slab_recycle_batch(ring, batch, n);
+					n = 0;
+				}
+			}
+			if (n)
+				zte_woe_rx_slab_recycle_batch(ring, batch, n);
+		}
+		dma_rmb();
+		eth->wifi_rx_rls_idx[ring] = idx;
+
+		if (ring == 0U)
+			writel(cnt, idm + ZX_IDM_REORDER_RLS_ACK01);
+		else if (ring == 1U)
+			writel(cnt << 16, idm + ZX_IDM_REORDER_RLS_ACK01);
+		else
+			writel(cnt, idm + ZX_IDM_REORDER_RLS_ACK2);
+
+		atomic64_add(cnt, &eth->wifi_rls_recycled_packets);
+		if (cnt < ZX_IDM_REORDER_RLS_POLL_CAP)
+			break;
+	}
+	spin_unlock_irqrestore(&eth->wifi_rx_rls_lock[ring], flags);
+}
+
 static int zx279133_idm_rx_poll_group(struct zx279133_eth *eth,
 				      struct napi_struct *napi,
 				      unsigned int group, int budget)
@@ -1600,6 +1893,7 @@ static int zx279133_idm_rx_poll_group(struct zx279133_eth *eth,
 	bool xsk = !!eth->xsk_pool;
 	u32 mask = xsk ? ZX279133_IDM_NAPI_MASK :
 		   group ? ZX279133_IDM_DIRECT_RX_MASK : ZX279133_IDM_LOCAL_MASK;
+	u32 unmask = group ? mask : (mask | ZX279133_IDM_WIFI_MASK);
 	unsigned int cpu = raw_smp_processor_id();
 	u8 cursor = eth->rx_poll_cursor[group];
 	int work = 0;
@@ -1627,6 +1921,40 @@ static int zx279133_idm_rx_poll_group(struct zx279133_eth *eth,
 		const struct zx279133_tun_ctx *tun_ctx =
 			eth->is_zx279132 ? NULL : rcu_dereference(eth->tun_ctx);
 
+		if (!group) {
+			void __iomem *idm = eth->base + ZX279133_IDM_BASE;
+			int wifi_cap = max_t(int, budget >> 1, 1);
+			unsigned int pair;
+
+			for (pair = 0;
+			     pair < ZX279133_IDM_WIFI_RX_QUEUES / 2 &&
+			     work < wifi_cap;
+			     pair++) {
+				u32 reg = readl(idm +
+						ZX279133_IDM_RX_WIFI_PAIR_BASE +
+						pair * sizeof(u32));
+				u16 c0 = reg & 0xffffU;
+				u16 c1 = reg >> 16;
+
+				if (c0) {
+					c0 = min_t(u16, c0, wifi_cap - work);
+					work += zx279133_idm_rx_process_queue(
+						eth, napi, NULL,
+						ZX279133_IDM_WIFI_RX_QUEUE_BASE +
+						pair * 2U,
+						c0, &xdp_tx, &xdp_redirect);
+				}
+				if (c1 && work < wifi_cap) {
+					c1 = min_t(u16, c1, wifi_cap - work);
+					work += zx279133_idm_rx_process_queue(
+						eth, napi, NULL,
+						ZX279133_IDM_WIFI_RX_QUEUE_BASE +
+						pair * 2U + 1U,
+						c1, &xdp_tx, &xdp_redirect);
+				}
+			}
+		}
+
 		for (scanned = 0;
 		     scanned < ARRAY_SIZE(zx279133_idm_rx_poll_order) &&
 		     work < budget;
@@ -1646,6 +1974,38 @@ static int zx279133_idm_rx_poll_group(struct zx279133_eth *eth,
 				work += zx279133_idm_rx_process_queue(
 					eth, napi, tun_ctx, queue, count,
 					&xdp_tx, &xdp_redirect);
+		}
+		if (!group && work < budget) {
+			void __iomem *idm = eth->base + ZX279133_IDM_BASE;
+			unsigned int pair;
+
+			for (pair = 0;
+			     pair < ZX279133_IDM_WIFI_RX_QUEUES / 2 &&
+			     work < budget;
+			     pair++) {
+				u32 reg = readl(idm +
+						ZX279133_IDM_RX_WIFI_PAIR_BASE +
+						pair * sizeof(u32));
+				u16 c0 = reg & 0xffffU;
+				u16 c1 = reg >> 16;
+
+				if (c0) {
+					c0 = min_t(u16, c0, budget - work);
+					work += zx279133_idm_rx_process_queue(
+						eth, napi, NULL,
+						ZX279133_IDM_WIFI_RX_QUEUE_BASE +
+						pair * 2U,
+						c0, &xdp_tx, &xdp_redirect);
+				}
+				if (c1 && work < budget) {
+					c1 = min_t(u16, c1, budget - work);
+					work += zx279133_idm_rx_process_queue(
+						eth, napi, NULL,
+						ZX279133_IDM_WIFI_RX_QUEUE_BASE +
+						pair * 2U + 1U,
+						c1, &xdp_tx, &xdp_redirect);
+				}
+			}
 		}
 		if (eth->tun_xdp_cnt[group])
 			zx279133_idm_tun_flush(eth, group, stats);
@@ -1681,7 +2041,7 @@ static int zx279133_idm_rx_poll_group(struct zx279133_eth *eth,
 
 		spin_lock_irqsave(&eth->irq_lock, flags);
 		if (eth->rx_running)
-			zx279133_idm_set_masked(eth, mask, false);
+			zx279133_idm_set_masked(eth, unmask, false);
 		spin_unlock_irqrestore(&eth->irq_lock, flags);
 	}
 	return work;
@@ -1700,6 +2060,46 @@ int zx279133_idm_lan_rx_poll(struct napi_struct *napi, int budget)
 					       lan_napi);
 
 	return zx279133_idm_rx_poll_group(eth, napi, 1, budget);
+}
+
+int zx279133_idm_rls_poll(struct napi_struct *napi, int budget)
+{
+	struct zx279133_eth *eth = container_of(napi, struct zx279133_eth,
+					       rls_napi);
+	static const u32 cnt_regs[ZX279133_WIFI_MAX_RLS_RINGS] = {
+		ZX_IDM_REORDER_RLS_CNT0,
+		ZX_IDM_REORDER_RLS_CNT1,
+		ZX_IDM_REORDER_RLS_CNT2,
+	};
+	void __iomem *idm = eth->base + ZX279133_IDM_BASE;
+	u32 r, max_r = eth->is_zx279132 ? 2U : ZX279133_WIFI_MAX_RLS_RINGS;
+	bool more = false;
+	int work = 0;
+
+	if (unlikely(!budget))
+		return 0;
+
+	if (zx279133_idm_rls_wanted(eth)) {
+		for (r = 0; r < max_r; r++) {
+			zx279133_idm_poll_wifi_rls_ring(eth, r);
+			if (readl(idm + cnt_regs[r]) & 0xffffU)
+				more = true;
+		}
+	}
+	if (more)
+		return budget;
+
+	if (napi_complete_done(napi, work)) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&eth->irq_lock, flags);
+		if (eth->rx_running && zx279133_idm_rls_wanted(eth))
+			zx279133_idm_set_masked(eth,
+						zx279133_idm_rls_mask(eth),
+						false);
+		spin_unlock_irqrestore(&eth->irq_lock, flags);
+	}
+	return work;
 }
 
 irqreturn_t zx279133_idm_rx_irq(int irq, void *data)
@@ -1734,6 +2134,68 @@ irqreturn_t zx279133_idm_local_irq(int irq, void *data)
 
 	if (running)
 		napi_schedule_irqoff(&eth->napi);
+
+	return IRQ_HANDLED;
+}
+
+bool zx279133_idm_rls_wanted(const struct zx279133_eth *eth)
+{
+	return atomic_read(&eth->wifi_rx_rls_active) > 0 ||
+	       zte_woe_rx_slab_any_active();
+}
+
+void zx279133_idm_sync_rls_irq(struct zx279133_eth *eth)
+{
+	unsigned long flags;
+	bool kick = false;
+
+	if (!eth || !eth->idm_mem)
+		return;
+
+	spin_lock_irqsave(&eth->irq_lock, flags);
+	if (!eth->rx_running || !zx279133_idm_rls_wanted(eth))
+		zx279133_idm_set_masked(eth, zx279133_idm_rls_mask(eth), true);
+	else
+		kick = true;
+	spin_unlock_irqrestore(&eth->irq_lock, flags);
+
+	if (kick && READ_ONCE(eth->napi_enabled))
+		napi_schedule(&eth->rls_napi);
+}
+
+irqreturn_t zx279133_idm_wifi_irq(int irq, void *data)
+{
+	struct zx279133_eth *eth = data;
+	unsigned long flags;
+	bool running;
+
+	(void)irq;
+	atomic64_inc(&eth->idm_wifi_irq_count);
+	spin_lock_irqsave(&eth->irq_lock, flags);
+	running = eth->rx_running;
+	zx279133_idm_set_masked(eth, ZX279133_IDM_WIFI_MASK, true);
+	spin_unlock_irqrestore(&eth->irq_lock, flags);
+
+	if (running)
+		napi_schedule_irqoff(&eth->napi);
+
+	return IRQ_HANDLED;
+}
+
+irqreturn_t zx279133_idm_rls_irq(int irq, void *data)
+{
+	struct zx279133_eth *eth = data;
+	unsigned long flags;
+	bool running;
+
+	(void)irq;
+	spin_lock_irqsave(&eth->irq_lock, flags);
+	running = eth->rx_running;
+	zx279133_idm_set_masked(eth, zx279133_idm_rls_mask(eth), true);
+	spin_unlock_irqrestore(&eth->irq_lock, flags);
+
+	if (running)
+		napi_schedule_irqoff(&eth->rls_napi);
 
 	return IRQ_HANDLED;
 }
@@ -2094,11 +2556,12 @@ static void zx279133_idm_tx_configure(struct zx279133_eth *eth)
 	 * Remaining vendor idm_init()/idm_cfg_int() register image: the
 	 * interrupt mask/info words and normal buffer length.
 	 */
-	writel(eth->is_zx279132 ? 0x01ffffffU : 0x07ffffffU, idm + 0x0040);
+	eth->idm_int_mask = eth->is_zx279132 ? 0x03ffffffU : 0x07ffffffU;
+	writel(eth->idm_int_mask, idm + 0x0040);
 	writel(ZX279133_IDM_DIRECT_RX_MASK, idm + 0x0044);
 	writel(0x00ff0000, idm + 0x0048);
-	/* No vendor buffer-release callback is used by the page_pool path. */
-	writel(0, idm + 0x004c);
+	/* Route FREE_RING2..4 (133) / FREE_RING2..3 (132) to buffer-release IRQ. */
+	writel(zx279133_idm_rls_mask(eth), idm + 0x004c);
 	writel(ZX279133_IDM_LOCAL_MASK, idm + 0x0050);
 	if (!eth->is_zx279132)
 		writel(0x000007c1, idm + 0x006c);
@@ -2113,6 +2576,8 @@ static void zx279133_idm_tx_deconfigure(struct zx279133_eth *eth)
 		if (eth->is_zx279132 &&
 		    zx279132_idm_skip_reg(zx279133_idm_cfg_offsets[i]))
 			continue;
+		if (zx279133_idm_cfg_offsets[i] == ZX279133_IDM_INT_MASK)
+			eth->idm_int_mask = eth->idm_cfg_saved[i];
 		writel(eth->idm_cfg_saved[i], idm + zx279133_idm_cfg_offsets[i]);
 	}
 }
@@ -2358,6 +2823,73 @@ int zx279133_idm_omci_xmit_ppu(struct zx279133_eth *eth, const void *data,
 	return 0;
 }
 EXPORT_SYMBOL_GPL(zx279133_idm_omci_xmit_ppu);
+
+int zx279133_idm_wifi_xmit_ppu(struct zx279133_eth *eth, struct sk_buff *skb,
+			       u8 vport)
+{
+	unsigned int queue = raw_smp_processor_id() % ZX279133_CPU_TX_QUEUES;
+	struct zx279133_tx_ring *tx = &eth->tx[queue];
+	struct zx279133_idm_desc *desc;
+	struct zx279133_tx_slot *slot;
+	bool arm_reclaim;
+	dma_addr_t dma;
+	u16 producer;
+
+	if (unlikely(!eth || !skb || skb->len < ETH_HLEN ||
+		     vport < ZX279133_WIFI_VPORT_BASE ||
+		     vport > ZX279133_WIFI_VPORT_MAX))
+		return -EINVAL;
+
+	dma = dma_map_single(eth->dev, skb->data, skb->len, DMA_TO_DEVICE);
+	if (unlikely(dma_mapping_error(eth->dev, dma)))
+		return -ENOMEM;
+
+	spin_lock_bh(&eth->tx_lock);
+	if (unlikely(!eth->tx_prepared || READ_ONCE(eth->tx_stopping))) {
+		spin_unlock_bh(&eth->tx_lock);
+		dma_unmap_single(eth->dev, dma, skb->len, DMA_TO_DEVICE);
+		return -ENETDOWN;
+	}
+	if (unlikely(tx->pending >= ZX279133_IDM_TX_DEPTH - 1))
+		zx279133_idm_tx_reclaim_queue_locked(eth, queue);
+	if (unlikely(tx->pending >= ZX279133_IDM_TX_DEPTH - 1)) {
+		zx279133_idm_tx_flush_queue_locked(eth, queue);
+		spin_unlock_bh(&eth->tx_lock);
+		dma_unmap_single(eth->dev, dma, skb->len, DMA_TO_DEVICE);
+		return -EBUSY;
+	}
+
+	producer = tx->producer;
+	desc = eth->tx_descs + (ZX279133_IDM_CPU_TX_FIRST + queue) *
+	       ZX279133_IDM_TX_DEPTH + producer;
+	slot = &tx->slots[producer];
+	memset(desc, 0, sizeof(*desc));
+	desc->address = cpu_to_le32(lower_32_bits(dma));
+	desc->length_flags = cpu_to_le32((skb->len << 1) |
+					 ((zx279133_tx_selector & 0xffU) << 24));
+	desc->metadata[0] = cpu_to_le32(ZX279133_IDM_TX_CONTROL);
+	desc->metadata[1] = cpu_to_le32(ZX279133_IDM_TX_META1_WIFI_UP |
+					((u32)(vport & 0x3fU) << 16));
+	desc->metadata[4] = cpu_to_le32(0x08000000U);
+
+	slot->skb = skb;
+	slot->ndev = NULL;
+	slot->dma = dma;
+	slot->len = skb->len;
+	slot->dma_mapped = true;
+
+	arm_reclaim = !tx->pending;
+	tx->producer = (producer + 1) & (ZX279133_IDM_TX_DEPTH - 1);
+	tx->pending++;
+	tx->notify_pending++;
+	zx279133_idm_tx_flush_queue_locked(eth, queue);
+	spin_unlock_bh(&eth->tx_lock);
+
+	if (arm_reclaim)
+		mod_delayed_work(system_dfl_wq, &eth->tx_reclaim_work,
+				 msecs_to_jiffies(ZX279133_TX_RECLAIM_DELAY_MS));
+	return 0;
+}
 
 /*
  * Transmit an EPON / 10G-EPON Slow-Protocol OAM (0x8809) frame on IDM Ring 0

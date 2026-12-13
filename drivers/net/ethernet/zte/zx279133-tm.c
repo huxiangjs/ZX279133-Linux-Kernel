@@ -24,6 +24,7 @@ static int zx279133_np_reset_prepare(struct zx279133_eth *eth)
 	usleep_range(400, 450);
 	value |= ZX279133_SYS_PON_RESET_N;
 	writel(value, eth->base + ZX279133_SYS_SOFT_RESET);
+	zx279133_gate_refs_reset(eth);
 
 	eth->sipc_saved[0] = readl(eth->base + ZX279133_SIPC_CFG);
 	eth->sipc_saved[1] = readl(eth->base + ZX279133_SIPC_RX_GAP);
@@ -406,24 +407,25 @@ static_assert(ARRAY_SIZE(zx279133_red_np1_offsets) ==
 static void zx279133_red_ind_write(struct zx279133_eth *eth, u32 ram_id,
 				   u32 addr, const u32 *data, unsigned int count)
 {
-	u32 gate = readl(eth->base + ZX279133_RED_AUTO_GATE_REG);
-	u32 val;
+	u32 gate, val;
 	unsigned int i;
 
-	if (gate & ZX279133_RED_AUTO_GATE_BIT)
-		writel(gate & ~ZX279133_RED_AUTO_GATE_BIT,
-		       eth->base + ZX279133_RED_AUTO_GATE_REG);
+	mutex_lock(&eth->np_ind_lock);
+	gate = zx279133_nppt_gate_get(eth, ZX279133_RED_AUTO_GATE_BIT);
 
 	readl_poll_timeout_atomic(eth->base + ZX279133_RED_IND_DONE, val,
-				  val & ZX279133_RED_IND_DONE_BIT, 10, 200);
+				  val & ZX279133_RED_IND_DONE_BIT, 1, 1000);
 
 	writel(addr | FIELD_PREP(ZX279133_RED_IND_RAM_ID_MASK, ram_id),
 	       eth->base + ZX279133_RED_IND_CMD);
 	for (i = count; i > 0; i--)
 		writel(data[i - 1],
 		       eth->base + ZX279133_RED_IND_DATA + 4 * (i - 1));
+	readl_poll_timeout_atomic(eth->base + ZX279133_RED_IND_DONE, val,
+				  val & ZX279133_RED_IND_DONE_BIT, 1, 1000);
 
-	writel(gate, eth->base + ZX279133_RED_AUTO_GATE_REG);
+	zx279133_nppt_gate_put(eth, gate);
+	mutex_unlock(&eth->np_ind_lock);
 }
 
 /*
@@ -494,6 +496,18 @@ static void zx279133_red_buffer_prepare(struct zx279133_eth *eth)
 		} else if (q >= 360 && q < 376) {
 			in_guard = 0x80;
 			in_max = 0x0400;
+			out_max = 0x0e00;
+		} else if (!eth->is_zx279132 && q >= 391 && q <= 396) {
+			/*
+			 * OEM f7005mv3/np.ko tm_red_buffer_initial @ 0xdb4b8:
+			 * outside_qbuf_133 (.rodata+0x107c0) = (0x20, 0x0e00),
+			 * inside_qbuf_133  (.rodata+0xf928)  = (0x0,  0x0).
+			 * ZX279133 WOE TX queues Q391..396 MUST use zero
+			 * internal SRAM (RAM 2 = 0) so bursts stay 100% in the
+			 * external DDR BMU pool without exhausting shared SRAM.
+			 */
+			in_guard = 0;
+			in_max = 0;
 			out_max = 0x0e00;
 		}
 
@@ -627,7 +641,159 @@ static void zx279133_red_restore(struct zx279133_eth *eth)
 	} else {
 		zx279133_red_np1_restore(eth);
 	}
+	eth->wifi_red_relaxed = false;
 	eth->red_prepared = false;
+}
+
+static void zx279133_tm_red_set_queue_limits(struct zx279133_eth *eth, u32 q,
+					     u32 in_guard, u32 in_max,
+					     u32 out_max)
+{
+	u32 word;
+
+	word = 0x20U | (out_max << 12);
+	zx279133_red_ind_write(eth, 0, q, &word, 1);
+	word = in_guard | (in_max << 14);
+	zx279133_red_ind_write(eth, 2, q, &word, 1);
+}
+
+/*
+ * Dual-layer TM RED relaxation for hardware WOE burst absorption (eliminates
+ * ~6.58% downlink tail drop on 5G 160 MHz bursts):
+ *  - ZX279132: relax DN_IN_SHARE_MAX (0x20064), CW_IN_SHARE_MAX (0x20068),
+ *    and CW_DESC_WM (0x20088[15:0]) to 0x1000, plus Q377=0x0c00 & Q378=0x1000.
+ *  - ZX279133: NEVER touch 0x20068 (absent on 133); relax DN_IN_SHARE_MAX
+ *    (0x20064), WOE_IN_SHARE_MAX (0x20348), and IDM_DESC_WM (0x20088=0xffff1000),
+ *    and align all 6 WOE TX queues Q391..396 to OEM tm_red_buffer_initial
+ *    (outside_qbuf_133 .rodata+0x107c0: out_max=0x0e00=3584, Q393=0x1000;
+ *    inside_qbuf_133 .rodata+0xf928: in_guard=0, in_max=0 in RAM 2).
+ * Restores exact saved OEM registers and queue thresholds on disable.
+ */
+int zx279133_tm_woe_red_relax_locked(struct zx279133_eth *eth, bool enable)
+{
+	u32 q_woe0 = eth->is_zx279132 ? ZTE_TM_RED_Q_WOE0 : ZX133_TM_RED_Q_WOE0;
+	u32 q_woe1 = eth->is_zx279132 ? ZTE_TM_RED_Q_WOE1 : ZX133_TM_RED_Q_WOE1;
+	u32 r, val;
+
+	lockdep_assert_held(&eth->datapath_lock);
+	if (!eth->red_prepared)
+		return -ENODEV;
+
+	if (enable) {
+		if (eth->wifi_red_relaxed)
+			return 0;
+
+		if (eth->is_zx279132) {
+			eth->wifi_red_saved[0] =
+				readl(eth->base + ZX279133_RED_DOWN_IN_SHARE_MAX);
+			eth->wifi_red_saved[1] =
+				readl(eth->base + ZX279132_RED_CW_IN_SHARE_MAX);
+			eth->wifi_red_saved[2] =
+				readl(eth->base + ZX279133_RED_IDM_DESC_WATERMARK);
+
+			val = (eth->wifi_red_saved[0] & ~ZX279133_RED_SHARE14_MASK) |
+			      0x1000U;
+			writel(val, eth->base + ZX279133_RED_DOWN_IN_SHARE_MAX);
+			val = (eth->wifi_red_saved[1] & ~ZX279133_RED_SHARE14_MASK) |
+			      0x1000U;
+			writel(val, eth->base + ZX279132_RED_CW_IN_SHARE_MAX);
+			val = (eth->wifi_red_saved[2] & ~ZX279133_RED_LOW16_MASK) |
+			      0x1000U;
+			writel(val, eth->base + ZX279133_RED_IDM_DESC_WATERMARK);
+
+			zx279133_tm_red_set_queue_limits(eth, q_woe0,
+							 0x40U, 0x0c00U, 0x0c00U);
+			zx279133_tm_red_set_queue_limits(eth, q_woe1,
+							 0x40U, 0x1000U, 0x1000U);
+		} else {
+			eth->wifi_red_saved[0] =
+				readl(eth->base + ZX279133_RED_DOWN_IN_SHARE_MAX);
+			eth->wifi_red_saved[1] =
+				readl(eth->base + ZX279133_RED_WOE_IN_SHARE_MAX);
+			eth->wifi_red_saved[2] =
+				readl(eth->base + ZX279133_RED_IDM_DESC_WATERMARK);
+
+			val = (eth->wifi_red_saved[0] & ~ZX279133_RED_SHARE14_MASK) |
+			      0x1000U;
+			writel(val, eth->base + ZX279133_RED_DOWN_IN_SHARE_MAX);
+			val = (eth->wifi_red_saved[1] & ~ZX279133_RED_SHARE15_MASK) |
+			      0x1000U;
+			writel(val, eth->base + ZX279133_RED_WOE_IN_SHARE_MAX);
+			/* OEM f7005mv3 woeOtherSetting sets [31:16]=0xffff on 133 */
+			val = 0xffff1000U;
+			writel(val, eth->base + ZX279133_RED_IDM_DESC_WATERMARK);
+
+			for (r = 0; r < 6U; r++)
+				zx279133_tm_red_set_queue_limits(
+					eth, ZX133_TM_RED_Q_WOE0 + r,
+					0U, 0U, 0x0e00U);
+			zx279133_tm_red_set_queue_limits(eth, q_woe1,
+							 0U, 0U, 0x1000U);
+		}
+
+		eth->wifi_red_relaxed = true;
+		return 0;
+	}
+
+	if (!eth->wifi_red_relaxed)
+		return 0;
+
+	if (eth->is_zx279132) {
+		writel(eth->wifi_red_saved[0],
+		       eth->base + ZX279133_RED_DOWN_IN_SHARE_MAX);
+		writel(eth->wifi_red_saved[1],
+		       eth->base + ZX279132_RED_CW_IN_SHARE_MAX);
+		writel(eth->wifi_red_saved[2],
+		       eth->base + ZX279133_RED_IDM_DESC_WATERMARK);
+		zx279133_tm_red_set_queue_limits(eth, q_woe0,
+						 0x20U, 0x0834U, 0x0c00U);
+		zx279133_tm_red_set_queue_limits(eth, q_woe1,
+						 0x20U, 0x0834U, 0x0c00U);
+	} else {
+		writel(eth->wifi_red_saved[0],
+		       eth->base + ZX279133_RED_DOWN_IN_SHARE_MAX);
+		writel(eth->wifi_red_saved[1],
+		       eth->base + ZX279133_RED_WOE_IN_SHARE_MAX);
+		writel(eth->wifi_red_saved[2],
+		       eth->base + ZX279133_RED_IDM_DESC_WATERMARK);
+		for (r = 0; r < 6U; r++)
+			zx279133_tm_red_set_queue_limits(
+				eth, ZX133_TM_RED_Q_WOE0 + r,
+				0U, 0U, 0x0e00U);
+	}
+
+	eth->wifi_red_relaxed = false;
+	return 0;
+}
+
+void zx279133_tm_woe_red_stats(struct zx279133_eth *eth, u32 woe_id,
+			       u32 *enq, u32 *prob, u32 *pass, u32 *tail)
+{
+	if (!eth || !eth->red_prepared || woe_id > 1U) {
+		*enq = 0;
+		*prob = 0;
+		*pass = 0;
+		*tail = 0;
+		return;
+	}
+
+	if (woe_id == 0U) {
+		*enq = readl(eth->base + ZX132_TM_RED_WOE0_ENQ);
+		*prob = readl(eth->base + ZX132_TM_RED_WOE0_PROB);
+		*pass = readl(eth->base + ZX132_TM_RED_WOE0_PASS);
+		*tail = readl(eth->base + ZX132_TM_RED_WOE0_TAIL);
+	} else if (eth->is_zx279132) {
+		*enq = readl(eth->base + ZX132_TM_RED_WOE1_ENQ);
+		*prob = readl(eth->base + ZX132_TM_RED_WOE1_PROB);
+		*pass = readl(eth->base + ZX132_TM_RED_WOE1_PASS);
+		*tail = readl(eth->base + ZX132_TM_RED_WOE1_TAIL);
+	} else {
+		/* ZX279133 Band 1 uses WOE ring 2 (Q393): 0x20380/90/a0/b0 */
+		*enq = readl(eth->base + ZX133_TM_RED_WOE1_ENQ);
+		*prob = readl(eth->base + ZX133_TM_RED_WOE1_PROB);
+		*pass = readl(eth->base + ZX133_TM_RED_WOE1_PASS);
+		*tail = readl(eth->base + ZX133_TM_RED_WOE1_TAIL);
+	}
 }
 
 static const u32 zx279133_ssch_offsets[] = {
@@ -706,10 +872,7 @@ static int zx279133_ssch_prepare(struct zx279133_eth *eth)
 	writel(0, eth->base + ZX279133_SSCH_QUEUE_ENABLE1);
 
 	mutex_lock(&eth->np_ind_lock);
-	gate = readl(eth->base + ZX279133_SCH_AUTO_GATE_REG);
-	if (gate & ZX279133_SCH_AUTO_GATE_BIT)
-		writel(gate & ~ZX279133_SCH_AUTO_GATE_BIT,
-		       eth->base + ZX279133_SCH_AUTO_GATE_REG);
+	gate = zx279133_nppt_gate_get(eth, ZX279133_SCH_AUTO_GATE_BIT);
 
 	for (i = 0; i < ZX279133_SSCH_QUEUE_COUNT; i++) {
 		u32 ssch_q_weight = (i < 64U) ? 0x1000U : 0x100U;
@@ -734,12 +897,7 @@ static int zx279133_ssch_prepare(struct zx279133_eth *eth)
 	}
 
 out_gate:
-	if (gate & ZX279133_SCH_AUTO_GATE_BIT) {
-		u32 cur = readl(eth->base + ZX279133_SCH_AUTO_GATE_REG);
-
-		writel(cur | ZX279133_SCH_AUTO_GATE_BIT,
-		       eth->base + ZX279133_SCH_AUTO_GATE_REG);
-	}
+	zx279133_nppt_gate_put(eth, gate);
 	mutex_unlock(&eth->np_ind_lock);
 	if (ret)
 		return dev_err_probe(eth->dev, ret,
@@ -940,10 +1098,7 @@ static int zx279133_usch_prepare(struct zx279133_eth *eth)
 		       eth->base + ZX279133_USCH_QUESCH_MOUNT(tcont));
 
 	mutex_lock(&eth->np_ind_lock);
-	gate = readl(eth->base + ZX279133_SCH_AUTO_GATE_REG);
-	if (gate & ZX279133_SCH_AUTO_GATE_BIT)
-		writel(gate & ~ZX279133_SCH_AUTO_GATE_BIT,
-		       eth->base + ZX279133_SCH_AUTO_GATE_REG);
+	gate = zx279133_nppt_gate_get(eth, ZX279133_SCH_AUTO_GATE_BIT);
 
 	for (tcont = 0; tcont < ZX279133_USCH_TCONT_COUNT; tcont++) {
 		ret = zx279133_usch_ind_write_locked(eth, 0, tcont, 0x00U);
@@ -997,12 +1152,7 @@ static int zx279133_usch_prepare(struct zx279133_eth *eth)
 	}
 
 out_gate:
-	if (gate & ZX279133_SCH_AUTO_GATE_BIT) {
-		u32 cur = readl(eth->base + ZX279133_SCH_AUTO_GATE_REG);
-
-		writel(cur | ZX279133_SCH_AUTO_GATE_BIT,
-		       eth->base + ZX279133_SCH_AUTO_GATE_REG);
-	}
+	zx279133_nppt_gate_put(eth, gate);
 	mutex_unlock(&eth->np_ind_lock);
 	if (ret)
 		return dev_err_probe(eth->dev, ret,

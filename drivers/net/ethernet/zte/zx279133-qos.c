@@ -121,8 +121,10 @@ int zx279133_qos_set_split_enabled(struct zx279133_eth *eth, bool val)
 	}
 	if (zx279133_qos_recalc_qmask_locked(eth))
 		changed = true;
-	if (changed && eth->hardware_prepared)
+	if (changed && eth->hardware_prepared) {
 		zx279133_flow_offload_sqm_sync(eth, READ_ONCE(experimental_sqm));
+		zx279133_wifi_sync_global_locked(eth);
+	}
 	mutex_unlock(&eth->datapath_lock);
 	mutex_unlock(&zx279133_sqm_flag_lock);
 	return 0;

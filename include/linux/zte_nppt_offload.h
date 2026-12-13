@@ -18,7 +18,10 @@ struct seq_file;
  */
 #define ZX279133_FAST_STAT_DEPTH	1024
 #define ZX279133_FAST_STAT_COUNTERS (2U * ZX279133_FAST_STAT_DEPTH)
-#define ZX279133_FAST_AGE_DEPTH	BIT(18)
+#define ZX279133_SE_AGE_HW_DEPTH	BIT(18)
+#define ZX279133_HOST_AGE_DEPTH		8192U
+#define ZX279133_FAST_AGE_DEPTH		(ZX279133_SE_AGE_HW_DEPTH - ZX279133_HOST_AGE_DEPTH)
+#define ZX279133_HOST_AGE_BASE		ZX279133_FAST_AGE_DEPTH
 #define ZX279133_WANID_PPPOE_PUSH	1
 #define ZX279133_WANID_PPPOE_POP	2
 #define ZX279133_WANID_4IN6_ENCAP	1
@@ -46,6 +49,7 @@ struct seq_file;
 /* mcode_intel.bin SDT 0x02/0x14/0x15/0x19 IPv4-in-IPv6 (4in6) encap/decap. */
 #define ZTE_NPPT_CAP_TUN_4IN6		BIT_ULL(11)
 #define ZTE_NPPT_CAP_IPV6_VID_KEY	BIT_ULL(12)
+#define ZTE_NPPT_CAP_WIFI_OFFLOAD	BIT_ULL(13)
 
 enum zx279133_flow_port {
 	ZX279133_FLOW_PORT_NONE,
@@ -152,6 +156,8 @@ void zte_nppt_zcam_release(struct zte_nppt *np, u8 block, u8 cell, u8 addr);
  */
 int zte_nppt_zcam_write(struct zte_nppt *np, u8 block, u8 cell, u8 addr,
 			const u32 *words, unsigned int count);
+int zte_nppt_zcam_read(struct zte_nppt *np, u8 block, u8 cell, u8 addr,
+		       u32 *words, unsigned int count);
 int zte_nppt_ddr_write(struct zte_nppt *np, u32 bucket, const u32 *words);
 #ifdef CONFIG_DEBUG_FS
 /* One 64-byte row in logical writer order; caller holds begin/end. */
@@ -190,4 +196,5 @@ int zte_nppt_qos_status(struct zte_nppt *np, struct zte_npu_qos_status *st);
 int zte_nppt_qos_op(struct zte_nppt *np, const struct zte_npu_qos_op_req *req);
 int zte_nppt_sync_wan_ports(struct zte_nppt *np, struct zte_npu_wan_ports_req *req);
 int zte_nppt_tun_op(struct zte_nppt *np, struct zte_npu_tun_op_req *req);
+bool zte_nppt_is_wifi_dev(struct zte_nppt *np, struct net_device *dev);
 #endif
