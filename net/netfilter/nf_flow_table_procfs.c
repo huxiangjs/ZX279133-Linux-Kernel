@@ -96,11 +96,28 @@ int nf_flow_table_init_proc(struct net *net)
 		return -ENOMEM;
 	}
 #endif
+#ifdef CONFIG_NF_FLOW_TABLE_SQM
+	pde = proc_create_net_single_write("nf_sqm_learn", 0600, net->proc_net,
+					   nf_flow_sqm_seq_show,
+					   nf_flow_sqm_proc_write, net);
+	if (!pde) {
+#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
+		remove_proc_entry("nf_flowtable_summary", net->proc_net);
+		remove_proc_entry("nf_flowtable_clients", net->proc_net);
+#endif
+		remove_proc_entry("nf_flowtable_hw", net->proc_net);
+		remove_proc_entry("nf_flowtable", net->proc_net_stat);
+		return -ENOMEM;
+	}
+#endif
 	return 0;
 }
 
 void nf_flow_table_fini_proc(struct net *net)
 {
+#ifdef CONFIG_NF_FLOW_TABLE_SQM
+	remove_proc_entry("nf_sqm_learn", net->proc_net);
+#endif
 	remove_proc_entry("nf_flowtable_hw", net->proc_net);
 	remove_proc_entry("nf_flowtable", net->proc_net_stat);
 #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS

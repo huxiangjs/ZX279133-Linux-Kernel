@@ -16,8 +16,10 @@
 #include <net/netfilter/nf_conntrack_acct.h>
 #include <net/netfilter/nf_conntrack_core.h>
 #include <net/netfilter/nf_conntrack_tuple.h>
+#include <linux/if_arp.h>
+#include <linux/if_vlan.h>
 
-#define NF_FLOW_RULE_ACTION_MAX	24
+#define NF_FLOW_RULE_ACTION_MAX	32
 #define NF_FLOW_HW_RETRY_MAX_SHIFT 5
 
 struct nf_flow_hw_result {
@@ -749,6 +751,9 @@ nf_flow_rule_route_common(struct net *net, const struct flow_offload *flow,
 		}
 	}
 
+	if (nf_flow_sqm_rule_actions(net, flow, dir, flow_rule) < 0)
+		return -1;
+
 	return 0;
 }
 
@@ -939,46 +944,70 @@ static void nf_flow_stats_scope_put(const struct flow_stats_scope *scope)
 	module_put(THIS_MODULE);
 }
 
+static bool nf_flow_hw_lower_tstats_dev(struct net_device *dev)
+{
+	struct list_head *iter;
+
+	if (!dev || dev->pcpu_stat_type != NETDEV_PCPU_STAT_TSTATS)
+		return false;
+	if (dev->type != ARPHRD_ETHER || (dev->flags & IFF_LOOPBACK))
+		return false;
+	if (netif_is_bridge_master(dev) || is_vlan_dev(dev) ||
+	    (dev->priv_flags & (IFF_MACVLAN | IFF_BONDING)))
+		return false;
+	iter = &dev->adj_list.lower;
+	return !netdev_next_lower_dev_rcu(dev, &iter);
+}
+
 static void nf_flow_stats_scope_account(const struct flow_stats_scope *scope,
 				      u64 packets, u64 bytes)
 {
 	struct net *net;
+	u32 path0 = scope->path[0] & 0x0000ffffU;
+	u32 path1 = scope->path[1] & 0x0000ffffU;
+	u32 path2 = scope->path[2] & 0x0000ffffU;
+	u32 path3 = scope->path[3] & 0x0000ffffU;
 	int d;
 
 	/* Aggregate endpoint bytes never enter an arbitrary Conntrack record. */
 	nf_flow_clients_account_scope(scope->src, scope->dst, bytes);
 
-	/* A physical path has no bypassed upper device to account for. */
-	if ((!scope->path[1] || scope->path[1] == scope->path[0]) &&
-	    (!scope->path[3] || scope->path[3] == scope->path[2]))
-		return;
-
 	rcu_read_lock();
 	net = nf_flow_clients_scope_net(scope->owner);
+	if (net)
+		nf_flow_sqm_account_scope(net, scope->path, packets, bytes);
+
 	if (!net)
 		goto unlock;
 	for (d = 0; d < 2; d++) {
-		struct pcpu_sw_netstats *tstats;
-		struct net_device *dev;
-		u32 lower = scope->path[d * 2], upper = scope->path[d * 2 + 1];
+		u32 lower = d ? path2 : path0;
+		u32 upper = d ? path3 : path1;
+		u32 ifidxs[2] = { lower, (upper && upper != lower) ? upper : 0 };
+		int k;
 
-		if (!upper || upper == lower)
-			continue;
-		dev = dev_get_by_index_rcu(net, upper);
-		if (!dev || dev->pcpu_stat_type != NETDEV_PCPU_STAT_TSTATS)
-			continue;
-		local_bh_disable();
-		tstats = this_cpu_ptr(dev->tstats);
-		u64_stats_update_begin(&tstats->syncp);
-		if (!d) {
-			u64_stats_add(&tstats->tx_packets, packets);
-			u64_stats_add(&tstats->tx_bytes, bytes);
-		} else {
-			u64_stats_add(&tstats->rx_packets, packets);
-			u64_stats_add(&tstats->rx_bytes, bytes);
+		for (k = 0; k < 2; k++) {
+			struct pcpu_sw_netstats *tstats;
+			struct net_device *dev;
+
+			if (!ifidxs[k])
+				continue;
+			dev = dev_get_by_index_rcu(net, ifidxs[k]);
+			if (k == 0 ? !nf_flow_hw_lower_tstats_dev(dev) :
+				     (!dev || dev->pcpu_stat_type != NETDEV_PCPU_STAT_TSTATS))
+				continue;
+			local_bh_disable();
+			tstats = this_cpu_ptr(dev->tstats);
+			u64_stats_update_begin(&tstats->syncp);
+			if (!d) {
+				u64_stats_add(&tstats->tx_packets, packets);
+				u64_stats_add(&tstats->tx_bytes, bytes);
+			} else {
+				u64_stats_add(&tstats->rx_packets, packets);
+				u64_stats_add(&tstats->rx_bytes, bytes);
+			}
+			u64_stats_update_end(&tstats->syncp);
+			local_bh_enable();
 		}
-		u64_stats_update_end(&tstats->syncp);
-		local_bh_enable();
 	}
 unlock:
 	rcu_read_unlock();
@@ -1007,17 +1036,35 @@ static bool nf_flow_hw_dir_due(const struct nf_flow_hw_dir *hw)
 		nf_flow_timeout_delta(READ_ONCE(hw->retry_at)) <= 0);
 }
 
-static bool nf_flow_hw_add_needed(struct flow_offload *flow)
+static bool nf_flow_hw_add_needed(struct nf_flowtable *flowtable,
+				  struct flow_offload *flow)
 {
-	u8 wanted = test_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags) ? 3 : 1;
-	bool needed;
+	struct net *net = read_pnet(&flowtable->net);
+	bool bidir = test_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags);
+	u8 wanted = 0;
+	bool needed = false;
+
+	if (nf_flow_sqm_sync_needed(net, flow))
+		return true;
+
+	if (nf_flow_sqm_dir_allow_hw(net, flow, FLOW_OFFLOAD_DIR_ORIGINAL)) {
+		wanted |= BIT(FLOW_OFFLOAD_DIR_ORIGINAL);
+		needed |= nf_flow_hw_dir_due(&flow->hw[FLOW_OFFLOAD_DIR_ORIGINAL]);
+	} else if (READ_ONCE(flow->hw_mask) & BIT(FLOW_OFFLOAD_DIR_ORIGINAL)) {
+		return true;
+	}
+
+	if (bidir) {
+		if (nf_flow_sqm_dir_allow_hw(net, flow, FLOW_OFFLOAD_DIR_REPLY)) {
+			wanted |= BIT(FLOW_OFFLOAD_DIR_REPLY);
+			needed |= nf_flow_hw_dir_due(&flow->hw[FLOW_OFFLOAD_DIR_REPLY]);
+		} else if (READ_ONCE(flow->hw_mask) & BIT(FLOW_OFFLOAD_DIR_REPLY)) {
+			return true;
+		}
+	}
 
 	if (READ_ONCE(flow->hw_mask) == wanted)
 		return false;
-	/* A lockless queue hint; the serialized worker checks it again. */
-	needed = nf_flow_hw_dir_due(&flow->hw[FLOW_OFFLOAD_DIR_ORIGINAL]);
-	if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags))
-		needed |= nf_flow_hw_dir_due(&flow->hw[FLOW_OFFLOAD_DIR_REPLY]);
 	return needed;
 }
 
@@ -1128,26 +1175,38 @@ static int nf_flow_offload_tuple(struct nf_flowtable *flowtable,
 #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
 	/* Endpoint records live until netns teardown; drivers only compare tokens.
 	 * Do not group different flowtables, endpoint directions or PPP devices.
+	 * Suspect high-port flows holding an SQM probe use a dedicated counter.
 	 */
-	cls_flow.stats_scope.src = flow->client_ip[!dir] ?: flow->client[!dir];
-	cls_flow.stats_scope.dst = flow->client_ip[dir] ?: flow->client[dir];
-	if (cls_flow.stats_scope.src || cls_flow.stats_scope.dst) {
-		int d;
+	if (
+#ifdef CONFIG_NF_FLOW_TABLE_SQM
+	    !READ_ONCE(flow->sqm_hw_probe) &&
+#endif
+	    true) {
+		struct net *ft_net = read_pnet(&flowtable->net);
 
-		cls_flow.stats_scope.owner = nf_flow_clients_scope_owner(read_pnet(&flowtable->net));
-		cls_flow.stats_scope.domain = flowtable;
-		cls_flow.stats_scope.get = nf_flow_stats_scope_get;
-		cls_flow.stats_scope.put = nf_flow_stats_scope_put;
-		cls_flow.stats_scope.account = nf_flow_stats_scope_account;
-		for (d = 0; d < FLOW_OFFLOAD_DIR_MAX; d++) {
-			const struct flow_offload_tuple *t = &flow->tuplehash[d ^ dir].tuple;
+		cls_flow.stats_scope.src = flow->client_ip[!dir] ?: flow->client[!dir];
+		cls_flow.stats_scope.dst = flow->client_ip[dir] ?: flow->client[dir];
+		if (cls_flow.stats_scope.src || cls_flow.stats_scope.dst) {
+			int d;
 
-			if (t->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT) {
-				cls_flow.stats_scope.path[d * 2] = t->out.ifidx;
-				cls_flow.stats_scope.path[d * 2 + 1] = t->out.encap_ifidx;
-			} else if (t->xmit_type == FLOW_OFFLOAD_XMIT_NEIGH) {
-				cls_flow.stats_scope.path[d * 2] = t->dst_cache->dev->ifindex;
+			cls_flow.stats_scope.owner = nf_flow_clients_scope_owner(ft_net);
+			cls_flow.stats_scope.domain = flowtable;
+			cls_flow.stats_scope.get = nf_flow_stats_scope_get;
+			cls_flow.stats_scope.put = nf_flow_stats_scope_put;
+			cls_flow.stats_scope.account = nf_flow_stats_scope_account;
+			for (d = 0; d < FLOW_OFFLOAD_DIR_MAX; d++) {
+				const struct flow_offload_tuple *t = &flow->tuplehash[d ^ dir].tuple;
+
+				if (t->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT) {
+					cls_flow.stats_scope.path[d * 2] = t->out.ifidx;
+					cls_flow.stats_scope.path[d * 2 + 1] = t->out.encap_ifidx;
+				} else if (t->xmit_type == FLOW_OFFLOAD_XMIT_NEIGH &&
+					   t->dst_cache && t->dst_cache->dev) {
+					cls_flow.stats_scope.path[d * 2] = t->dst_cache->dev->ifindex;
+				}
 			}
+			nf_flow_sqm_pack_scope(ft_net, flow, dir,
+					       cls_flow.stats_scope.path);
 		}
 	}
 #endif
@@ -1214,6 +1273,49 @@ static int flow_offload_tuple_del(struct flow_offload_work *offload,
 			      &offload->flowtable->flow_block.cb_list, result);
 }
 
+static void nf_flow_hw_lower_acct(const struct flow_offload *flow,
+				  enum flow_offload_tuple_dir dir,
+				  u64 packets, u64 bytes)
+{
+	struct net *net = nf_ct_net(flow->ct);
+	int d;
+
+	if (!net)
+		return;
+	rcu_read_lock();
+	for (d = 0; d < 2; d++) {
+		const struct flow_offload_tuple *t =
+			&flow->tuplehash[d ? !dir : dir].tuple;
+		struct pcpu_sw_netstats *tstats;
+		struct net_device *dev;
+		u32 ifidx = 0;
+
+		if (t->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT)
+			ifidx = t->out.ifidx;
+		else if (t->xmit_type == FLOW_OFFLOAD_XMIT_NEIGH &&
+			 t->dst_cache && t->dst_cache->dev)
+			ifidx = t->dst_cache->dev->ifindex;
+		if (!ifidx)
+			continue;
+		dev = dev_get_by_index_rcu(net, ifidx);
+		if (!nf_flow_hw_lower_tstats_dev(dev))
+			continue;
+		local_bh_disable();
+		tstats = this_cpu_ptr(dev->tstats);
+		u64_stats_update_begin(&tstats->syncp);
+		if (!d) {
+			u64_stats_add(&tstats->tx_packets, packets);
+			u64_stats_add(&tstats->tx_bytes, bytes);
+		} else {
+			u64_stats_add(&tstats->rx_packets, packets);
+			u64_stats_add(&tstats->rx_bytes, bytes);
+		}
+		u64_stats_update_end(&tstats->syncp);
+		local_bh_enable();
+	}
+	rcu_read_unlock();
+}
+
 static void flow_offload_stats_account(struct flow_offload_work *offload,
 				       int dir, const struct flow_stats *stats)
 {
@@ -1222,8 +1324,10 @@ static void flow_offload_stats_account(struct flow_offload_work *offload,
 	if (offload->flowtable->flags & NF_FLOWTABLE_COUNTER)
 		nf_ct_acct_add(offload->flow->ct, dir, stats->pkts, stats->bytes);
 	nf_flow_clients_account(offload->flow, dir, stats->bytes, true);
+	nf_flow_sqm_account(offload->flow, dir, stats->pkts, stats->bytes, true);
 	nf_flow_encap_tx_acct(offload->flow, dir, stats->pkts, stats->bytes);
 	nf_flow_encap_rx_acct(offload->flow, dir, stats->pkts, stats->bytes);
+	nf_flow_hw_lower_acct(offload->flow, dir, stats->pkts, stats->bytes);
 }
 
 static void flow_offload_work_add(struct flow_offload_work *offload)
@@ -1233,18 +1337,72 @@ static void flow_offload_work_add(struct flow_offload_work *offload)
 	struct nf_flow_hw_result result;
 	struct nf_flow_rule *rule;
 	struct flow_stats stats;
+	u32 want_tok, cur_tok = 0;
+	bool qos_sync, all_settled = true;
 	int dir;
 
-	if (test_bit(NF_FLOW_TEARDOWN, &flow->flags) ||
+	if (nf_flow_sqm_should_teardown(net, flow))
+		flow_offload_teardown(flow);
+
+	if (nf_flowtable_closing(offload->flowtable) ||
+	    test_bit(NF_FLOW_TEARDOWN, &flow->flags) ||
 	    test_bit(NF_FLOW_CLOSING, &flow->flags) ||
+	    test_bit(NF_FLOW_WANT_DEL, &flow->flags) ||
 	    test_bit(NF_FLOW_HW_DYING, &flow->flags))
 		return;
+
+	want_tok = nf_flow_sqm_qos_token(net, flow);
+#ifdef CONFIG_NF_FLOW_TABLE_SQM
+	cur_tok = READ_ONCE(flow->sqm_qos_token);
+#endif
+	qos_sync = want_tok != cur_tok;
+
 	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
+		u8 state;
+
 		if (dir == FLOW_OFFLOAD_DIR_REPLY &&
 		    !test_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags))
 			break;
-		if (!nf_flow_hw_dir_due(&flow->hw[dir]))
+
+		state = READ_ONCE(flow->hw[dir].state);
+		if (!nf_flow_sqm_dir_allow_hw(net, flow, dir)) {
+			if (state == NF_FLOW_HW_INSTALLED) {
+				int ret;
+
+				memset(&stats, 0, sizeof(stats));
+				memset(&result, 0, sizeof(result));
+				ret = flow_offload_tuple_del(offload, dir,
+							     &stats, &result);
+				flow_offload_stats_account(offload, dir, &stats);
+				spin_lock_bh(&flow->hw_lock);
+				if (ret < 0 && ret != -ENOENT && ret != -ENODEV) {
+					flow->hw[dir].error = ret;
+					strscpy(flow->hw[dir].reason, result.reason,
+						sizeof(flow->hw[dir].reason));
+					WRITE_ONCE(flow->hw[dir].state,
+						   NF_FLOW_HW_QUARANTINED);
+					all_settled = false;
+				} else {
+					flow->hw[dir].error = 0;
+					strscpy(flow->hw[dir].reason,
+						"SQM software fallback",
+						sizeof(flow->hw[dir].reason));
+					WRITE_ONCE(flow->hw[dir].state,
+						   NF_FLOW_HW_REMOVED);
+					WRITE_ONCE(flow->hw_mask,
+						   flow->hw_mask & ~BIT(dir));
+				}
+				WRITE_ONCE(flow->hw[dir].retry_at, 0);
+				spin_unlock_bh(&flow->hw_lock);
+			}
 			continue;
+		}
+
+		if (!nf_flow_hw_dir_due(&flow->hw[dir]) &&
+		    !(qos_sync && (state == NF_FLOW_HW_INSTALLED ||
+				   state == NF_FLOW_HW_REMOVED)))
+			continue;
+
 		memset(&result, 0, sizeof(result));
 		rule = nf_flow_offload_rule_alloc(net, offload, dir, &result);
 		if (!IS_ERR(rule)) {
@@ -1254,7 +1412,42 @@ static void flow_offload_work_add(struct flow_offload_work *offload)
 			__nf_flow_offload_destroy(rule);
 		}
 		nf_flow_hw_record(flow, dir, &result, true);
+		if (dir != FLOW_OFFLOAD_DIR_ORIGINAL &&
+		    READ_ONCE(flow->hw[dir].state) == NF_FLOW_HW_RETRY)
+			all_settled = false;
 	}
+	if (READ_ONCE(flow->hw[FLOW_OFFLOAD_DIR_ORIGINAL].state) ==
+	    NF_FLOW_HW_RETRY) {
+		if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags) &&
+		    READ_ONCE(flow->hw[FLOW_OFFLOAD_DIR_REPLY].state) ==
+		    NF_FLOW_HW_INSTALLED &&
+		    nf_flow_sqm_dir_allow_hw(net, flow,
+					     FLOW_OFFLOAD_DIR_ORIGINAL)) {
+			memset(&result, 0, sizeof(result));
+			rule = nf_flow_offload_rule_alloc(
+				net, offload, FLOW_OFFLOAD_DIR_ORIGINAL, &result);
+			if (!IS_ERR(rule)) {
+				memset(&stats, 0, sizeof(stats));
+				flow_offload_tuple_add(
+					offload, rule,
+					FLOW_OFFLOAD_DIR_ORIGINAL,
+					&result, &stats);
+				flow_offload_stats_account(
+					offload, FLOW_OFFLOAD_DIR_ORIGINAL,
+					&stats);
+				__nf_flow_offload_destroy(rule);
+			}
+			nf_flow_hw_record(flow, FLOW_OFFLOAD_DIR_ORIGINAL,
+					  &result, true);
+		}
+		if (READ_ONCE(flow->hw[FLOW_OFFLOAD_DIR_ORIGINAL].state) ==
+		    NF_FLOW_HW_RETRY)
+			all_settled = false;
+	}
+#ifdef CONFIG_NF_FLOW_TABLE_SQM
+	if (all_settled)
+		WRITE_ONCE(flow->sqm_qos_token, want_tok);
+#endif
 	nf_flow_hw_sync(flow);
 }
 
@@ -1369,13 +1562,18 @@ static void flow_offload_work_del(struct flow_offload_work *offload)
 	set_bit(NF_FLOW_HW_DEAD, &flow->flags);
 }
 
+static void flow_offload_queue_work(struct flow_offload_work *offload);
+
 static void flow_offload_work_handler(struct work_struct *work)
 {
 	struct flow_offload_work *offload;
+	struct nf_flowtable *flowtable;
 	struct net *net;
+	bool kick_gc;
 
 	offload = container_of(work, struct flow_offload_work, work);
-	net = read_pnet(&offload->flowtable->net);
+	flowtable = offload->flowtable;
+	net = read_pnet(&flowtable->net);
 	switch (offload->cmd) {
 		case FLOW_CLS_REPLACE:
 			flow_offload_work_add(offload);
@@ -1392,8 +1590,36 @@ static void flow_offload_work_handler(struct work_struct *work)
 		default:
 			WARN_ON_ONCE(1);
 	}
-	smp_mb__before_atomic();
-	clear_bit(NF_FLOW_PENDING, &offload->flow->flags);
+	kick_gc = (offload->cmd == FLOW_CLS_DESTROY) ||
+		  test_bit(NF_FLOW_TEARDOWN, &offload->flow->flags);
+	for (;;) {
+		if (offload->cmd != FLOW_CLS_DESTROY &&
+		    !test_bit(NF_FLOW_HW_DEAD, &offload->flow->flags) &&
+		    test_and_clear_bit(NF_FLOW_WANT_DEL,
+				       &offload->flow->flags)) {
+			set_bit(NF_FLOW_HW_DYING, &offload->flow->flags);
+			if (offload->cmd == FLOW_CLS_STATS) {
+				offload->cmd = FLOW_CLS_DESTROY;
+				INIT_WORK(&offload->work,
+					  flow_offload_work_handler);
+				flow_offload_queue_work(offload);
+				return;
+			}
+			flow_offload_work_del(offload);
+			kick_gc = true;
+		}
+		smp_mb__before_atomic();
+		clear_bit(NF_FLOW_PENDING, &offload->flow->flags);
+		smp_mb__after_atomic();
+		if (offload->cmd == FLOW_CLS_DESTROY ||
+		    test_bit(NF_FLOW_HW_DEAD, &offload->flow->flags) ||
+		    !test_bit(NF_FLOW_WANT_DEL, &offload->flow->flags) ||
+		    test_and_set_bit(NF_FLOW_PENDING, &offload->flow->flags))
+			break;
+	}
+	if (kick_gc && !nf_flowtable_closing(flowtable))
+		mod_delayed_work(system_power_efficient_wq,
+				 &flowtable->gc_work, 0);
 
 	kfree(offload);
 }
@@ -1472,12 +1698,14 @@ void nf_flow_offload_refresh(struct nf_flowtable *flowtable,
 {
 	struct flow_offload_work *offload;
 
-	if (test_bit(NF_FLOW_TEARDOWN, &flow->flags) ||
+	if (nf_flowtable_closing(flowtable) ||
+	    test_bit(NF_FLOW_TEARDOWN, &flow->flags) ||
 	    test_bit(NF_FLOW_CLOSING, &flow->flags) ||
+	    test_bit(NF_FLOW_WANT_DEL, &flow->flags) ||
 	    test_bit(NF_FLOW_HW_DYING, &flow->flags) ||
 	    test_bit(NF_FLOW_HW_DEAD, &flow->flags) ||
 	    test_bit(NF_FLOW_PENDING, &flow->flags) ||
-	    !nf_flow_hw_add_needed(flow))
+	    !nf_flow_hw_add_needed(flowtable, flow))
 		return;
 
 	offload = nf_flow_offload_work_alloc(flowtable, flow, FLOW_CLS_REPLACE);
@@ -1490,7 +1718,8 @@ void nf_flow_offload_refresh(struct nf_flowtable *flowtable,
 void nf_flow_offload_add(struct nf_flowtable *flowtable,
 			 struct flow_offload *flow)
 {
-	if (nf_flow_offload_unsupported(flow))
+	if (nf_flowtable_closing(flowtable) ||
+	    nf_flow_offload_unsupported(flow))
 		return;
 
 	set_bit(NF_FLOW_HW, &flow->flags);
@@ -1545,6 +1774,10 @@ void nf_flow_offload_stats(struct nf_flowtable *flowtable,
 		 */
 		interval = max_t(u64, 1, timeout >= 10 * HZ ?
 				 timeout / 2 : timeout / 10);
+#ifdef CONFIG_NF_FLOW_TABLE_SQM
+		if (READ_ONCE(flow->sqm_hw_probe))
+			interval = min_t(u64, interval, HZ);
+#endif
 		if (!next) {
 			/* Fresh rules already have an installation timestamp. Avoid
 			 * an immediate age transaction for every short-lived BT flow.

@@ -274,6 +274,7 @@ static void flow_offload_free_rcu(struct rcu_head *rcu_head)
 void flow_offload_free(struct flow_offload *flow)
 {
 	nf_flow_clients_deactivate(flow);
+	nf_flow_sqm_flow_deactivate(flow);
 	switch (flow->type) {
 	case NF_FLOW_OFFLOAD_ROUTE:
 		flow_offload_route_release(flow);
@@ -342,14 +343,20 @@ int flow_offload_add(struct nf_flowtable *flow_table, struct flow_offload *flow)
 {
 	int err;
 
+	if (unlikely(nf_flowtable_closing(flow_table)))
+		return -ENODEV;
+
 	nf_flow_clients_bind(flow);
+	nf_flow_sqm_flow_bind(flow_table, flow);
 	flow->timeout = nf_flowtable_time_stamp + flow_offload_get_timeout(flow);
 
 	err = rhashtable_insert_fast(&flow_table->rhashtable,
 				     &flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].node,
 				     nf_flow_offload_rhash_params);
-	if (err < 0)
+	if (err < 0) {
+		nf_flow_sqm_flow_deactivate(flow);
 		return err;
+	}
 
 	/* GC only iterates original-direction entries; publish original last. */
 	err = rhashtable_insert_fast(&flow_table->rhashtable,
@@ -359,6 +366,7 @@ int flow_offload_add(struct nf_flowtable *flow_table, struct flow_offload *flow)
 		rhashtable_remove_fast(&flow_table->rhashtable,
 				       &flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].node,
 				       nf_flow_offload_rhash_params);
+		nf_flow_sqm_flow_deactivate(flow);
 		return err;
 	}
 
@@ -479,6 +487,7 @@ void flow_offload_teardown(struct flow_offload *flow)
 	if (!test_and_set_bit(NF_FLOW_TEARDOWN, &flow->flags))
 		flow_offload_fixup_ct(flow);
 	nf_flow_clients_deactivate(flow);
+	nf_flow_sqm_flow_deactivate(flow);
 }
 EXPORT_SYMBOL_GPL(flow_offload_teardown);
 
@@ -656,8 +665,11 @@ static void nf_flow_offload_gc_step(struct nf_flowtable *flow_table,
 {
 	bool teardown;
 
-	if (test_bit(NF_FLOW_PENDING, &flow->flags))
+	if (test_bit(NF_FLOW_PENDING, &flow->flags)) {
+		if (nf_flow_sqm_should_teardown(read_pnet(&flow_table->net), flow))
+			flow_offload_teardown(flow);
 		return;
+	}
 
 	teardown = test_bit(NF_FLOW_TEARDOWN, &flow->flags);
 
@@ -665,15 +677,18 @@ static void nf_flow_offload_gc_step(struct nf_flowtable *flow_table,
 	    nf_ct_is_dying(flow->ct) ||
 	    !nf_flow_dst_check(&flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple) ||
 	    !nf_flow_dst_check(&flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple) ||
-	    nf_flow_custom_gc(flow_table, flow)) {
+	    nf_flow_custom_gc(flow_table, flow) ||
+	    nf_flow_sqm_should_teardown(read_pnet(&flow_table->net), flow)) {
 		flow_offload_teardown(flow);
 		teardown = true;
 	} else if (!teardown) {
 		nf_flow_table_extend_ct_timeout(flow->ct);
 	}
 
-	if (teardown || test_bit(NF_FLOW_CLOSING, &flow->flags))
+	if (teardown || test_bit(NF_FLOW_CLOSING, &flow->flags)) {
 		nf_flow_clients_deactivate(flow);
+		nf_flow_sqm_flow_deactivate(flow);
+	}
 	if (teardown) {
 		if (test_bit(NF_FLOW_HW, &flow->flags)) {
 			if (!test_bit(NF_FLOW_HW_DYING, &flow->flags))
@@ -705,6 +720,21 @@ void nf_flow_table_gc_run(struct nf_flowtable *flow_table)
 	nf_flow_table_iterate(flow_table, nf_flow_offload_gc_step, NULL);
 }
 
+void nf_flow_table_kick_gc(struct net *net)
+{
+	struct nf_flowtable *flowtable;
+
+	mutex_lock(&flowtable_lock);
+	list_for_each_entry(flowtable, &flowtables, list) {
+		if (net_eq(read_pnet(&flowtable->net), net) &&
+		    !nf_flowtable_closing(flowtable))
+			mod_delayed_work(system_power_efficient_wq,
+					 &flowtable->gc_work, 0);
+	}
+	mutex_unlock(&flowtable_lock);
+}
+EXPORT_SYMBOL_GPL(nf_flow_table_kick_gc);
+
 static void nf_flow_offload_work_gc(struct work_struct *work)
 {
 	struct nf_flowtable *flow_table;
@@ -720,7 +750,7 @@ static void nf_flow_offload_work_gc(struct work_struct *work)
 	now = ktime_to_ms(ktime_get_boottime());
 	sample = !flow_table->clients_polled_ms ||
 		 now - flow_table->clients_polled_ms >= 3000;
-	if (sample)
+	if (sample || flow_table->clients_aggregate_stats)
 		flow_table->clients_aggregate_stats =
 			nf_flow_offload_stats_aggregate(flow_table);
 	nf_flow_table_iterate(flow_table, nf_flow_offload_gc_step,
@@ -1043,12 +1073,18 @@ static int nf_flow_table_init_net(struct net *net)
 		free_percpu(net->ft.stat);
 		return -ENOMEM;
 	}
+	if (nf_flow_sqm_init_net(net)) {
+		nf_flow_clients_free_net(net);
+		free_percpu(net->ft.stat);
+		return -ENOMEM;
+	}
 	return 0;
 }
 
 static void nf_flow_table_fini_net(struct net *net)
 {
 	nf_flow_clients_free_net(net);
+	nf_flow_sqm_free_net(net);
 	free_percpu(net->ft.stat);
 }
 

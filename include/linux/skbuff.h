@@ -1036,6 +1036,9 @@ struct sk_buff {
 #if defined(CONFIG_NET_SCHED) || defined(CONFIG_NET_XGRESS)
 	__u16			tc_index;	/* traffic control index */
 #endif
+#ifdef CONFIG_NF_FLOW_TABLE_SQM
+	__u16			zte_sqm_hint;
+#endif
 
 	union {
 		__wsum		csum;

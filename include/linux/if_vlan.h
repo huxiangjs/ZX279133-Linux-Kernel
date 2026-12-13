@@ -213,6 +213,9 @@ vlan_dev_get_egress_qos_mask(struct net_device *dev, u32 skprio)
 	struct vlan_priority_tci_mapping *mp;
 	u16 vlan_qos = 0;
 
+	if ((skprio & 0xfffffff8U) == 0x53510000U)
+		skprio &= 0x7U;
+
 	rcu_read_lock();
 
 	mp = rcu_dereference(vlan_dev_priv(dev)->egress_priority_map[skprio & 0xF]);

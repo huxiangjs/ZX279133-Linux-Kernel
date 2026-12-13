@@ -15,6 +15,8 @@
 #include <linux/ppp_defs.h>
 
 struct nf_flow_client;
+struct nf_conn;
+struct sk_buff;
 struct file;
 struct seq_file;
 struct nf_flowtable;
@@ -257,6 +259,29 @@ struct flow_offload {
 	u8 client_hw_mask;
 	bool client_active;
 #endif
+#ifdef CONFIG_NF_FLOW_TABLE_SQM
+	u32 sqm_qos_token;
+	atomic64_t sqm_bytes[FLOW_OFFLOAD_DIR_MAX];
+	atomic64_t sqm_pkts[FLOW_OFFLOAD_DIR_MAX];
+	atomic64_t sqm_pend_bytes[FLOW_OFFLOAD_DIR_MAX];
+	atomic64_t sqm_pend_pkts[FLOW_OFFLOAD_DIR_MAX];
+	unsigned long sqm_mac_flush_ts;
+	unsigned long sqm_probe_ts;
+	u16 sqm_cap_cookie;
+	u8 sqm_bound_queue;
+	u8 sqm_probe_polls;
+	u8 sqm_mac_slot;
+	u8 sqm_cat_id;
+	u16 sqm_app_id;
+	u16 sqm_cap_id;
+	u16 sqm_mac_gen;
+	u32 sqm_pre_pol_mark;
+	u8 sqm_mac_pol_applied;
+	bool sqm_bound;
+	bool sqm_hw_probe;
+	bool sqm_web_probe;
+	bool sqm_ack_demote;
+#endif
 };
 
 static inline bool nf_flow_offload_has_hw(const struct flow_offload *flow)
@@ -387,6 +412,7 @@ void nf_flow_encap_rx_acct(const struct flow_offload *flow,
 struct flow_offload_tuple_rhash *flow_offload_lookup(struct nf_flowtable *flow_table,
 						     struct flow_offload_tuple *tuple);
 void nf_flow_table_gc_run(struct nf_flowtable *flow_table);
+void nf_flow_table_kick_gc(struct net *net);
 void nf_flow_table_gc_cleanup(struct nf_flowtable *flowtable,
 			      struct net_device *dev);
 void nf_flow_table_cleanup(struct net_device *dev);
@@ -519,6 +545,345 @@ static inline void nf_flow_clients_stats_error(struct flow_offload *f) {}
 static inline void nf_flow_clients_account(struct flow_offload *f, int d, u64 b, bool h) {}
 static inline int nf_flow_clients_init_net(struct net *n) { return 0; }
 static inline void nf_flow_clients_free_net(struct net *n) {}
+#endif
+
+#define NF_SQM_SKB_PRIO_MASK	0xfffffff8U
+#define NF_SQM_SKB_PRIO_MAGIC	0x53510000U
+
+static inline u32 nf_sqm_encode_skb_prio(u8 q)
+{
+	return NF_SQM_SKB_PRIO_MAGIC | (q & 7U);
+}
+
+#ifdef CONFIG_NF_FLOW_TABLE_SQM
+bool nf_flow_sqm_observe(struct net *net, struct sk_buff *skb,
+			 struct nf_conn *ct, enum ip_conntrack_dir dir,
+			 const struct net_device *indev,
+			 const struct net_device *outdev,
+			 unsigned int thoff);
+void nf_flow_sqm_stamp_ct_skb(struct net *net, const struct nf_conn *ct,
+			      struct sk_buff *skb);
+void nf_flow_sqm_flow_bind(struct nf_flowtable *flowtable,
+			   struct flow_offload *flow);
+void nf_flow_sqm_flow_deactivate(struct flow_offload *flow);
+void nf_flow_sqm_account(struct flow_offload *flow, int dir,
+			 u64 pkts, u64 bytes, bool hw);
+void nf_flow_sqm_stamp_skb(struct flow_offload *flow, int dir,
+			   struct sk_buff *skb);
+void nf_flow_sqm_account_queue(struct net *net, u8 queue, u64 pkts, u64 bytes);
+void nf_flow_sqm_pack_scope(struct net *net, const struct flow_offload *flow,
+			    enum flow_offload_tuple_dir dir, u32 path[4]);
+void nf_flow_sqm_account_scope(struct net *net, const u32 path[4],
+			       u64 pkts, u64 bytes);
+u8 nf_flow_sqm_stats_tag(struct net *net, const struct flow_offload *flow);
+u32 nf_flow_sqm_qos_token(struct net *net, const struct flow_offload *flow);
+bool nf_flow_sqm_should_teardown(struct net *net, struct flow_offload *flow);
+bool nf_flow_sqm_sync_needed(struct net *net, struct flow_offload *flow);
+bool nf_flow_sqm_dir_allow_hw(struct net *net, const struct flow_offload *flow,
+			      enum flow_offload_tuple_dir dir);
+int nf_flow_sqm_rule_actions(struct net *net, const struct flow_offload *flow,
+			     enum flow_offload_tuple_dir dir,
+			     struct nf_flow_rule *flow_rule);
+struct nf_sqm_hw_accel_ops {
+	void (*sync_port_hint)(u16 port, u8 hint);
+	u32 (*cap_buckets_max)(void);
+	u32 (*seddr_mb)(void);
+	u64 (*port_hw_hits)(void);
+};
+
+struct nf_sqm_wl_rec {
+	u8  family;
+	u8  prefixlen;
+	u16 pad;
+	u8  addr[16];
+};
+
+struct nf_sqm_app_hit_rec {
+	u8   kind;	/* 0 = sni, 1 = sig, 2 = hw_dpi */
+	u8   queue;
+	u16  app_id;
+	u32  hits;
+	char name[64];
+};
+
+struct nf_sqm_flow_cap_rec {
+	u32 id;
+	u32 flows;
+	u32 ttl_s;
+	u8  scope;	/* 0 = flow, 1 = group */
+	u8  family;	/* 0 = dual-stack L7/MAC, AF_INET, AF_INET6 */
+	u8  proto;
+	u8  has_peer;	/* bit0 = peer_ip, bit1 = any_lan, bit2 = has_mac */
+	u16 lport;
+	u16 pport;
+	u8  cat_id;
+	u8  pad0;
+	u16 app_id;
+	u8  mac[6];
+	u16 pad1;
+	u8  lan_addr[16];
+	u8  peer_addr[16];
+	u64 up_kbps;
+	u64 down_kbps;
+};
+
+struct nf_sqm_client_rec {
+	u8  family;
+	u8  active;
+	u8  reason;
+	u8  pad;
+	u16 fanout;
+	u16 pad2;
+	u32 bt_hits;
+	u32 ttl_s;
+	u8  addr[16];
+};
+
+struct nf_sqm_port_rec {
+	u8  family;
+	u8  source;
+	u16 port;
+	u32 hits;
+	u32 ttl_s;
+	u32 pad;
+	u8  addr[16];
+};
+
+struct nf_sqm_qstat_rec {
+	s32 flows;
+	u32 pad;
+	u64 pkts;
+	u64 bytes;
+};
+
+struct nf_sqm_snap_kreq {
+	u8  enabled;
+	u8  sensitivity;
+	u8  ds_bt_mode;
+	u8  ds_bt_active;
+	u8  trust_dscp;
+	u8  wash_dscp_up;
+	u8  wash_dscp_down;
+	u8  hi_prio_level;
+	u32 obs_pkts;
+	u32 fanout_thresh;
+	u32 port_ttl;
+	u32 p2p_ttl;
+	u32 udp_game_max_pps;
+	u32 ack_demote_ratio;
+	u32 domain_rules;
+	u32 sig_rules;
+	s32 active_probes;
+	u32 whitelist_count;
+	u32 learned_ports;
+	u32 active_p2p_clients;
+	u32 policy_gen;
+	u32 flow_caps;
+	u32 cap_buckets;
+	u32 cap_buckets_max;
+	u32 seddr_mb;
+	u32 probes_max;
+	u32 custom_rules;
+	u64 ds_bt_rate_kbps;
+	u64 ds_bulk_rate_kbps;
+	u64 elephant_mb;
+	u64 port_hw_hits;
+	char wan_dev[16];
+	u64 counters[16];
+	struct nf_sqm_qstat_rec queues[8];
+
+	u32 max_whitelist;
+	u32 out_whitelist;
+	struct nf_sqm_wl_rec *whitelist;
+
+	u32 max_app_hits;
+	u32 out_app_hits;
+	struct nf_sqm_app_hit_rec *app_hits;
+
+	u32 max_flow_caps;
+	u32 out_flow_caps;
+	struct nf_sqm_flow_cap_rec *flow_caps_out;
+
+	u32 max_clients;
+	u32 out_clients;
+	struct nf_sqm_client_rec *clients;
+
+	u32 max_ports;
+	u32 out_ports;
+	struct nf_sqm_port_rec *ports;
+};
+
+int nf_flow_sqm_init_net(struct net *net);
+void nf_flow_sqm_free_net(struct net *net);
+void nf_flow_sqm_set_hw_ops(const struct nf_sqm_hw_accel_ops *ops);
+int nf_flow_sqm_ctl_cmd(struct net *net, const char *buf, size_t size);
+bool nf_flow_sqm_enforce_l7(struct net *net, struct nf_conn *ct);
+struct nf_sqm_mac_app_rec {
+	u8  cat_id;
+	u8  queue;
+	u16 app_id;
+	u32 hits;
+	u32 active_sec;
+	u32 pad;
+	u64 bytes;
+};
+
+struct nf_sqm_mac_rec {
+	u8  mac[6];
+	u8  policy_state;
+	u8  is_p2p;	/* bit0 = p2p, bit1 = pcdn, bit2 = quota_hit */
+	u32 ipv4_be;
+	u32 idle_sec;
+	u64 rx_bytes;
+	u64 tx_bytes;
+	u64 rx_pkts;
+	u64 tx_pkts;
+	u64 slot_bytes[48];
+	struct nf_sqm_mac_app_rec apps[24];
+};
+
+struct nf_sqm_mac_rule_rec {
+	u8  mac[6];
+	u8  action;	/* 1=block, 2=low, 3=vip, 4=queue */
+	u8  days_mask;
+	u16 start_min;
+	u16 end_min;
+	u8  active_now;
+	u8  flags;
+	u16 cat_mask;
+	u16 app_ids[8];
+	u32 quota_min;
+	u32 quota_mb;
+	u32 used_sec;
+	u32 used_mb;
+	u64 up_kbps;
+	u64 down_kbps;
+};
+
+struct nf_sqm_audit_rec {
+	u32 age_sec;
+	u8  mac[6];
+	u8  event;
+	u8  cat_id;
+	u16 app_id;
+	u16 action_val;
+	u64 bytes_or_lim;
+};
+
+struct nf_sqm_mac_snap_kreq {
+	s32 tz_offset_min;
+	u16 cur_slot;
+	u16 cur_wday;
+	u32 cur_min_of_day;
+	u32 max_macs;
+	u32 out_macs;
+	struct nf_sqm_mac_rec *macs;
+	u32 max_rules;
+	u32 out_rules;
+	struct nf_sqm_mac_rule_rec *rules;
+	u32 max_audits;
+	u32 out_audits;
+	struct nf_sqm_audit_rec *audits;
+};
+
+static inline bool nf_flow_sqm_mark_is_fast(u32 mark)
+{
+	return (mark & 0xffff0000U) == 0x53510000U &&
+	       (mark & 0xc0U) == 0xc0U;
+}
+
+int nf_flow_sqm_fill_snap(struct net *net, struct nf_sqm_snap_kreq *kreq);
+int nf_flow_sqm_fill_mac_snap(struct net *net,
+			      struct nf_sqm_mac_snap_kreq *kreq);
+#ifdef CONFIG_NF_FLOW_TABLE_PROCFS
+int nf_flow_sqm_seq_show(struct seq_file *seq, void *v);
+int nf_flow_sqm_proc_write(struct file *file, char *buf, size_t size);
+#endif
+#else
+struct nf_sqm_hw_accel_ops;
+struct nf_sqm_snap_kreq;
+struct nf_sqm_mac_snap_kreq;
+static inline bool nf_flow_sqm_mark_is_fast(u32 mark) { return false; }
+static inline void nf_flow_sqm_set_hw_ops(const struct nf_sqm_hw_accel_ops *ops) {}
+static inline int nf_flow_sqm_ctl_cmd(struct net *net, const char *buf, size_t size)
+{
+	return -EOPNOTSUPP;
+}
+static inline int nf_flow_sqm_fill_snap(struct net *net, struct nf_sqm_snap_kreq *kreq)
+{
+	return -EOPNOTSUPP;
+}
+static inline int nf_flow_sqm_fill_mac_snap(struct net *net,
+					    struct nf_sqm_mac_snap_kreq *kreq)
+{
+	return -EOPNOTSUPP;
+}
+static inline bool nf_flow_sqm_enforce_l7(struct net *net, struct nf_conn *ct)
+{
+	return true;
+}
+static inline bool nf_flow_sqm_observe(struct net *net, struct sk_buff *skb,
+				       struct nf_conn *ct,
+				       enum ip_conntrack_dir dir,
+				       const struct net_device *indev,
+				       const struct net_device *outdev,
+				       unsigned int thoff)
+{
+	return true;
+}
+static inline void nf_flow_sqm_flow_bind(struct nf_flowtable *ft,
+					 struct flow_offload *f) {}
+static inline void nf_flow_sqm_flow_deactivate(struct flow_offload *f) {}
+static inline void nf_flow_sqm_stamp_ct_skb(struct net *net,
+					    const struct nf_conn *ct,
+					    struct sk_buff *skb) {}
+static inline void nf_flow_sqm_account(struct flow_offload *f, int d,
+				       u64 p, u64 b, bool hw) {}
+static inline void nf_flow_sqm_stamp_skb(struct flow_offload *f, int d,
+					 struct sk_buff *skb) {}
+static inline void nf_flow_sqm_account_queue(struct net *n, u8 q,
+					     u64 p, u64 b) {}
+static inline void nf_flow_sqm_pack_scope(struct net *n,
+					  const struct flow_offload *f,
+					  enum flow_offload_tuple_dir d,
+					  u32 path[4]) {}
+static inline void nf_flow_sqm_account_scope(struct net *n, const u32 path[4],
+					     u64 p, u64 b) {}
+static inline u8 nf_flow_sqm_stats_tag(struct net *n,
+				       const struct flow_offload *f)
+{
+	return 0;
+}
+static inline u32 nf_flow_sqm_qos_token(struct net *n,
+					const struct flow_offload *f)
+{
+	return 0;
+}
+static inline bool nf_flow_sqm_should_teardown(struct net *n,
+					       struct flow_offload *f)
+{
+	return false;
+}
+static inline bool nf_flow_sqm_sync_needed(struct net *n,
+					   struct flow_offload *f)
+{
+	return false;
+}
+static inline bool nf_flow_sqm_dir_allow_hw(struct net *n,
+					    const struct flow_offload *f,
+					    enum flow_offload_tuple_dir d)
+{
+	return true;
+}
+static inline int nf_flow_sqm_rule_actions(struct net *n,
+					   const struct flow_offload *f,
+					   enum flow_offload_tuple_dir d,
+					   struct nf_flow_rule *r)
+{
+	return 0;
+}
+static inline int nf_flow_sqm_init_net(struct net *n) { return 0; }
+static inline void nf_flow_sqm_free_net(struct net *n) {}
 #endif
 
 #ifdef CONFIG_NF_FLOW_TABLE_PROCFS

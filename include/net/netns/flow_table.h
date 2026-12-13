@@ -11,6 +11,7 @@ struct nf_flow_table_stat {
 };
 
 struct nf_flow_clients;
+struct nf_sqm_net;
 
 struct netns_ft {
 	struct nf_flow_table_stat __percpu *stat;
@@ -21,6 +22,9 @@ struct netns_ft {
 	u64 clients_sequence;
 	u64 clients_elapsed_ms;
 	u32 clients_errors;
+#endif
+#ifdef CONFIG_NF_FLOW_TABLE_SQM
+	struct nf_sqm_net __rcu *sqm;
 #endif
 };
 #endif

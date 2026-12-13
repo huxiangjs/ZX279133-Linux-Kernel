@@ -513,6 +513,8 @@ static int nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
 	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
 		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
 	nf_flow_clients_account(flow, dir, skb->len, false);
+	nf_flow_sqm_account(flow, dir, 1, skb->len, false);
+	nf_flow_sqm_stamp_skb(flow, dir, skb);
 	/* Sending through the upper device counts there, receiving does not. */
 	if (tuplehash->tuple.encap_num)
 		nf_flow_encap_rx_acct(flow, dir, 1, skb->len);
@@ -1113,6 +1115,8 @@ static int nf_flow_offload_ipv6_forward(struct nf_flowtable_ctx *ctx,
 	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
 		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
 	nf_flow_clients_account(flow, dir, skb->len, false);
+	nf_flow_sqm_account(flow, dir, 1, skb->len, false);
+	nf_flow_sqm_stamp_skb(flow, dir, skb);
 	/* Sending through the upper device counts there, receiving does not. */
 	if (tuplehash->tuple.encap_num)
 		nf_flow_encap_rx_acct(flow, dir, 1, skb->len);

@@ -246,3 +246,4 @@ GCOV_PROFILE := y
 endif
 
 nf_flow_table-$(CONFIG_NF_FLOW_TABLE_CLIENT_STATS) += nf_flow_table_clients.o
+nf_flow_table-$(CONFIG_NF_FLOW_TABLE_SQM) += nf_flow_table_sqm.o

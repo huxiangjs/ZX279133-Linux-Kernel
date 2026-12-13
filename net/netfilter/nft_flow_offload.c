@@ -102,10 +102,13 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
 	if (!nf_ct_is_confirmed(ct))
 		goto out;
 
-	if (test_and_set_bit(IPS_OFFLOAD_BIT, &ct->status))
+	dir = CTINFO2DIR(ctinfo);
+	if (!nf_flow_sqm_observe(nft_net(pkt), pkt->skb, ct, dir,
+				 nft_in(pkt), nft_out(pkt), nft_thoff(pkt)))
 		goto out;
 
-	dir = CTINFO2DIR(ctinfo);
+	if (test_and_set_bit(IPS_OFFLOAD_BIT, &ct->status))
+		goto out;
 	if (nft_flow_route(pkt, ct, &route, dir, priv->flowtable) < 0)
 		goto err_flow_route;
 

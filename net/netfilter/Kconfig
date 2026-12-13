@@ -735,6 +735,16 @@ config NF_FLOW_TABLE_CLIENT_STATS
 	  in the kernel. Sampling is on demand, at most once every three seconds.
 	  No user-space sampler or per-packet MAC lookup is required.
 
+config NF_FLOW_TABLE_SQM
+	bool "Smart SQM classification and P2P/BT learning for flow offload"
+	depends on NF_FLOW_TABLE && NF_CONNTRACK_MARK
+	default y
+	select NF_FLOW_TABLE_PROCFS if PROC_FS
+	help
+	  Classify TCP/UDP flows during a bounded slow-path observation window,
+	  learn BitTorrent/DHT/uTP ports and high-port peer fan-out per client,
+	  and synchronize hardware egress queues and shared policers live.
+
 config NF_FLOW_TABLE_PROCFS
 	bool "Supply flow table statistics in procfs"
 	depends on NF_FLOW_TABLE
