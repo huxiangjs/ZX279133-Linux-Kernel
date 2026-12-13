@@ -3742,6 +3742,16 @@ static int rtl8153_enable(struct r8152 *tp)
 	return rtl_enable(tp);
 }
 
+static void rtl_stop_tx_rx_urbs(struct r8152 *tp)
+{
+	int i;
+
+	for (i = 0; i < RTL8152_MAX_TX; i++)
+		usb_kill_urb(tp->tx_info[i].urb);
+
+	rtl_stop_rx(tp);
+}
+
 static void rtl_disable(struct r8152 *tp)
 {
 	u32 ocp_data;
@@ -3749,6 +3759,7 @@ static void rtl_disable(struct r8152 *tp)
 
 	if (test_bit(RTL8152_INACCESSIBLE, &tp->flags)) {
 		rtl_drop_queued_tx(tp);
+		rtl_stop_tx_rx_urbs(tp);
 		return;
 	}
 
@@ -3953,6 +3964,10 @@ static void r8153_u1u2en(struct r8152 *tp, bool enable)
 {
 	u8 u1u2[8];
 
+	/* Never enable device-side U1/U2 LPM on non-LPM hosts or NO_LPM devices */
+	if (enable && !tp->udev->lpm_capable)
+		enable = false;
+
 	if (enable)
 		memset(u1u2, 0xff, sizeof(u1u2));
 	else
@@ -3963,6 +3978,9 @@ static void r8153_u1u2en(struct r8152 *tp, bool enable)
 
 static void r8153b_u1u2en(struct r8152 *tp, bool enable)
 {
+	if (enable && !tp->udev->lpm_capable)
+		enable = false;
+
 	if (enable)
 		ocp_word_set_bits(tp, MCU_TYPE_USB, USB_LPM_CONFIG,
 				  LPM_U1U2_EN);
@@ -3973,6 +3991,9 @@ static void r8153b_u1u2en(struct r8152 *tp, bool enable)
 
 static void r8153_u2p3en(struct r8152 *tp, bool enable)
 {
+	if (enable && !tp->udev->lpm_capable)
+		enable = false;
+
 	if (enable)
 		ocp_word_set_bits(tp, MCU_TYPE_USB, USB_U2P3_CTRL, U2P3_ENABLE);
 	else
@@ -3981,6 +4002,9 @@ static void r8153_u2p3en(struct r8152 *tp, bool enable)
 
 static int r8157_u2p3en(struct r8152 *tp, bool enable)
 {
+	if (enable && !tp->udev->lpm_capable)
+		enable = false;
+
 	if (enable)
 		return rtl_ip_set_bits(tp, USB_U2P3_V2_CTRL, U2P3_V2_ENABLE);
 	else
@@ -6640,6 +6664,7 @@ static void rtl8152_down(struct r8152 *tp)
 {
 	if (test_bit(RTL8152_INACCESSIBLE, &tp->flags)) {
 		rtl_drop_queued_tx(tp);
+		rtl_stop_tx_rx_urbs(tp);
 		return;
 	}
 
@@ -6685,6 +6710,7 @@ static void rtl8153_down(struct r8152 *tp)
 {
 	if (test_bit(RTL8152_INACCESSIBLE, &tp->flags)) {
 		rtl_drop_queued_tx(tp);
+		rtl_stop_tx_rx_urbs(tp);
 		return;
 	}
 
@@ -6723,6 +6749,7 @@ static void rtl8153b_down(struct r8152 *tp)
 {
 	if (test_bit(RTL8152_INACCESSIBLE, &tp->flags)) {
 		rtl_drop_queued_tx(tp);
+		rtl_stop_tx_rx_urbs(tp);
 		return;
 	}
 
@@ -6889,6 +6916,7 @@ static void rtl8156_down(struct r8152 *tp)
 {
 	if (test_bit(RTL8152_INACCESSIBLE, &tp->flags)) {
 		rtl_drop_queued_tx(tp);
+		rtl_stop_tx_rx_urbs(tp);
 		return;
 	}
 
@@ -7189,7 +7217,7 @@ static int rtl8152_close(struct net_device *netdev)
 	res = usb_autopm_get_interface(tp->intf);
 	if (res < 0 || test_bit(RTL8152_INACCESSIBLE, &tp->flags)) {
 		rtl_drop_queued_tx(tp);
-		rtl_stop_rx(tp);
+		rtl_stop_tx_rx_urbs(tp);
 	} else {
 		mutex_lock(&tp->control);
 
