@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config CRYPTO_DEV_ZX279133_IPSEC
+	tristate "ZTE ZX279133 BTTL SEC crypto, /dev/crypto, /dev/zx279133-sec and TRNG"
+	depends on ARM64 || COMPILE_TEST
+	depends on OF && HAS_IOMEM && HAS_DMA
+	select CRYPTO_AEAD
+	select CRYPTO_SKCIPHER
+	select CRYPTO_HASH
+	select CRYPTO_LIB_AES
+	select CRYPTO_SHA256
+	select HW_RANDOM
+	help
+	  Support for the ZTE ZX279133/ZX279132 BTTL SEC multi-queue packet
+	  cryptographic engine, standard cryptodev-compatible /dev/crypto node,
+	  /dev/zx279133-sec WC-arena zero-copy userspace batch interface, and
+	  companion hardware True Random Number Generator (TRNG).
+
+	  Queue 0 (PD0) accelerates Linux Crypto API consumers (XFRM/IPsec, kTLS,
+	  OpenVPN DCO, dm-crypt, ksmbd, MACsec) across AES (GCM/RFC4106/CCM/CBC/
+	  CTR/ECB), SM4 (CBC/CTR/ECB), DES/3DES (CBC), and HMAC (MD5/SHA1/SHA224/
+	  SHA256/SHA384/SHA512/SM3). Secondary queue PD1..PD3 (with automatic
+	  1Q-Mux fallback) accelerates both /dev/crypto and /dev/zx279133-sec.
