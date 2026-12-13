@@ -32,3 +32,6 @@ obj-y		+= chips/ lpddr/ maps/ devices/ nand/ tests/
 obj-$(CONFIG_MTD_SPI_NOR)	+= spi-nor/
 obj-$(CONFIG_MTD_UBI)		+= ubi/
 obj-$(CONFIG_MTD_HYPERBUS)	+= hyperbus/
+
+# Composite DT concat driver must initialize after underlying MTD drivers.
+obj-$(CONFIG_MTD_OF_CONCAT)	+= mtd_of_concat.o

@@ -215,6 +215,15 @@ config MTD_VIRT_CONCAT
 	  entity. This allows for the creation of partitions larger than
 	  the individual physical chips, extending across chip boundaries.
 
+config MTD_OF_CONCAT
+	tristate "Device Tree virtual concatenated MTD device"
+	depends on OF
+	help
+	  This driver allows creation of a virtual MTD concat device from
+	  Device Tree nodes with compatible = "mtd-concat", concatenating
+	  multiple underlying MTD devices or partitions into a single master
+	  MTD device without requiring MTD_PARTITIONED_MASTER.
+
 source "drivers/mtd/chips/Kconfig"
 
 source "drivers/mtd/maps/Kconfig"
