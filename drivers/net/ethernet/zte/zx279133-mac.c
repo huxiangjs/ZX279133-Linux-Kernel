@@ -588,26 +588,31 @@ static int zx279133_xmac_baser_init(struct zx279133_eth *eth,
 	bool restart_uni = !eth->is_zx279132 && eth->zx201_tagging &&
 			   interface == PHY_INTERFACE_MODE_10GBASER;
 	u32 gate, value;
-	int ret;
+	int poll_ret, ret;
 
-	/* xmac_init_by_work_mode(1/4): reset/configure, then publish SOPC. */
+	/*
+	 * xmac_init_by_work_mode(1/4): disable SOPC auto clock-gating
+	 * (0x00b8 BIT(4)) before touching any SOPC register, reset/configure
+	 * XMAC, then publish SOPC enable and restore auto-gating.
+	 */
 	zx279133_xmac_set_enabled(eth, false);
+	gate = zx279133_nppt_gate_get(eth, BIT(4));
 	writel(0, eth->base + zx279133_xmac_sopc_send_reg(eth));
 
 	ret = zx279133_xpcs_init(eth);
 	if (ret)
-		return ret;
+		goto out_restore_gate;
 	if (restart_uni) {
 		ret = phy_power_off(eth->serdes);
 		if (ret)
-			return ret;
+			goto out_restore_gate;
 		eth->serdes_powered = false;
 	}
 	zx279133_xmac_reset(eth);
 	if (restart_uni) {
 		ret = phy_power_on(eth->serdes);
 		if (ret)
-			return ret;
+			goto out_restore_gate;
 		eth->serdes_powered = true;
 		usleep_range(2000, 2500);
 	}
@@ -616,31 +621,34 @@ static int zx279133_xmac_baser_init(struct zx279133_eth *eth,
 	else
 		ret = zx279133_xpcs_2500basex_quirk(eth);
 	if (ret)
-		return ret;
+		goto out_restore_gate;
 	ret = zx279133_xpcs_set_bypass(eth, true);
 	if (ret)
-		return ret;
+		goto out_restore_gate;
 
 	zx279133_xmac_program(eth,
 		interface == PHY_INTERFACE_MODE_10GBASER ? 0 : 6, DUPLEX_FULL);
 	ret = zx279132_xmac_post_uni_rearm(eth, "baser");
 	if (ret)
-		return ret;
-	gate = readl(eth->base + 0x00b8);
-	if (gate & BIT(4))
-		writel(gate & ~BIT(4), eth->base + 0x00b8);
+		goto out_restore_gate;
 	value = readl(eth->base + 0x343f0);
 	writel(value & ~zx279133_xmac_sopc_duplex_mask(eth),
 	       eth->base + 0x343f0);
-	readl_poll_timeout(eth->base + zx279133_xmac_sopc_ready_reg(eth),
-			   value, value & BIT(0), 100, 10000);
+	poll_ret = readl_poll_timeout(eth->base + zx279133_xmac_sopc_ready_reg(eth),
+				      value, value & BIT(0), 100, 10000);
+	if (poll_ret)
+		dev_warn(eth->dev,
+			 "%s: XMAC%u SOPC clear-ready timeout (0x%x=0x%08x)\n",
+			 phy_modes(interface), eth->primary_xmac_index,
+			 zx279133_xmac_sopc_ready_reg(eth), value);
 	usleep_range(4295, 4395);
 	writel(1, eth->base + zx279133_xmac_sopc_send_reg(eth));
-	if (gate & BIT(4))
-		writel(gate, eth->base + 0x00b8);
 	zx279133_xmac_set_enabled(eth, true);
+	ret = 0;
 
-	return 0;
+out_restore_gate:
+	zx279133_nppt_gate_put(eth, gate);
+	return ret;
 }
 
 static int zx279133_xmac_sgmii_init(struct zx279133_eth *eth, int speed,
@@ -648,33 +656,35 @@ static int zx279133_xmac_sgmii_init(struct zx279133_eth *eth, int speed,
 {
 	u32 gate, value;
 	u32 speed_code;
-	int ret;
+	int poll_ret, ret;
 
 	speed_code = zx279133_xmac_speed_code(speed);
 	if (speed_code == U32_MAX)
 		return -EOPNOTSUPP;
 
-	/* xmac_init_by_work_mode(3): reset/configure, then publish SOPC enable. */
+	/*
+	 * xmac_init_by_work_mode(3): disable SOPC auto clock-gating
+	 * (0x00b8 BIT(4)) before touching any SOPC register, reset/configure
+	 * XMAC, then publish SOPC enable and restore auto-gating.
+	 */
 	zx279133_xmac_set_enabled(eth, false);
+	gate = zx279133_nppt_gate_get(eth, BIT(4));
 	writel(0, eth->base + zx279133_xmac_sopc_send_reg(eth));
 	zx279133_xmac_reset(eth);
 
 	ret = zx279133_xpcs_sgmii_quirk(eth);
 	if (ret)
-		return ret;
+		goto out_restore_gate;
 
 	ret = zx279133_xpcs_set_bypass(eth, true);
 	if (ret)
-		return ret;
+		goto out_restore_gate;
 
 	zx279133_xmac_program(eth, speed_code, duplex);
 
 	ret = zx279132_xmac_post_uni_rearm(eth, "sgmii");
 	if (ret)
-		return ret;
-	gate = readl(eth->base + 0x00b8);
-	if (gate & BIT(4))
-		writel(gate & ~BIT(4), eth->base + 0x00b8);
+		goto out_restore_gate;
 	value = readl(eth->base + 0x343f0);
 	if (duplex == DUPLEX_HALF)
 		writel(value | zx279133_xmac_sopc_duplex_mask(eth),
@@ -682,23 +692,30 @@ static int zx279133_xmac_sgmii_init(struct zx279133_eth *eth, int speed,
 	else
 		writel(value & ~zx279133_xmac_sopc_duplex_mask(eth),
 		       eth->base + 0x343f0);
-	readl_poll_timeout(eth->base + zx279133_xmac_sopc_ready_reg(eth),
-			   value, value & BIT(0), 100, 10000);
+	poll_ret = readl_poll_timeout(eth->base + zx279133_xmac_sopc_ready_reg(eth),
+				      value, value & BIT(0), 100, 10000);
+	if (poll_ret)
+		dev_warn(eth->dev,
+			 "sgmii: XMAC%u SOPC clear-ready timeout (0x%x=0x%08x)\n",
+			 eth->primary_xmac_index,
+			 zx279133_xmac_sopc_ready_reg(eth), value);
 	/* Vendor xmac_init_by_work_mode(): __const_udelay(4295000). */
 	usleep_range(4295, 4395);
 	writel(1, eth->base + zx279133_xmac_sopc_send_reg(eth));
-	if (gate & BIT(4))
-		writel(gate, eth->base + 0x00b8);
 	zx279133_xmac_set_enabled(eth, true);
 	/* Re-apply after XMAC/SOPC; C45 AN bits are otherwise lost. */
 	ret = zx279133_xpcs_apply_sgmii_vend2(eth, speed, duplex, sgmii_an);
 	if (ret) {
 		zx279133_xmac_set_enabled(eth, false);
 		writel(0, eth->base + zx279133_xmac_sopc_send_reg(eth));
-		return ret;
+		goto out_restore_gate;
 	}
 
-	return 0;
+	ret = 0;
+
+out_restore_gate:
+	zx279133_nppt_gate_put(eth, gate);
+	return ret;
 }
 
 static int zx279133_mac_finish(struct phylink_config *config,
@@ -840,33 +857,33 @@ void zx279133_smac_init(struct zx279133_eth *eth, unsigned int smac_idx)
 	writel(val & ~BIT(18), runt_reg);
 
 	/* Disable SOPC auto gate (0x00b8 BIT(4) = 0) */
-	val = readl(eth->base + 0x00b8);
-	writel(val & ~BIT(4), eth->base + 0x00b8);
+	{
+		u32 gate = zx279133_nppt_gate_get(eth, BIT(4));
 
-	/* Disable SOPC send and SMAC TX/RX (BIT(0) | BIT(1)) */
-	writel(0, eth->base + ZX279133_SMAC_SOPC_SEND_ENABLE(smac_idx));
-	writel(0x00ba2200, smac + 0x0000);
+		/* Disable SOPC send and SMAC TX/RX (BIT(0) | BIT(1)) */
+		writel(0, eth->base + ZX279133_SMAC_SOPC_SEND_ENABLE(smac_idx));
+		writel(0x00ba2200, smac + 0x0000);
 
-	/* Pulse SMAC reset bit BIT(smac_idx) in 0x2c0004 */
-	zx279133_smac_stats_pre_reset(eth, smac_idx);
-	val = readl(reset);
-	writel(val & ~ZX279133_SMAC_RESET_BIT(smac_idx), reset);
-	usleep_range(1718, 1818);
-	writel(val | ZX279133_SMAC_RESET_BIT(smac_idx), reset);
-	zx279133_smac_stats_post_reset(eth, smac_idx);
+		/* Pulse SMAC reset bit BIT(smac_idx) in 0x2c0004 */
+		zx279133_smac_stats_pre_reset(eth, smac_idx);
+		val = readl(reset);
+		writel(val & ~ZX279133_SMAC_RESET_BIT(smac_idx), reset);
+		usleep_range(1718, 1818);
+		writel(val | ZX279133_SMAC_RESET_BIT(smac_idx), reset);
+		zx279133_smac_stats_post_reset(eth, smac_idx);
 
-	/* Vendor sub-register initialization from nppt_smac_init(0xda1c) */
-	writel(0x00003fff, smac + 0x0004);
-	writel(0x80000001, smac + 0x0008);
-	writel(0xffff0006, smac + 0x0018);
-	writel(0x00011200, smac + 0x00e0);
-	writel(readl(smac + 0x0b00) | BIT(9), smac + 0x0b00);
-	writel(readl(smac + 0x0d00) | BIT(1), smac + 0x0d00);
-	writel(readl(smac + 0x0d30) | BIT(5), smac + 0x0d30);
+		/* Vendor sub-register initialization from nppt_smac_init(0xda1c) */
+		writel(0x00003fff, smac + 0x0004);
+		writel(0x80000001, smac + 0x0008);
+		writel(0xffff0006, smac + 0x0018);
+		writel(0x00011200, smac + 0x00e0);
+		writel(readl(smac + 0x0b00) | BIT(9), smac + 0x0b00);
+		writel(readl(smac + 0x0d00) | BIT(1), smac + 0x0d00);
+		writel(readl(smac + 0x0d30) | BIT(5), smac + 0x0d30);
 
-	/* Re-enable SOPC auto gate */
-	val = readl(eth->base + 0x00b8);
-	writel(val | BIT(4), eth->base + 0x00b8);
+		/* Re-enable SOPC auto gate */
+		zx279133_nppt_gate_put(eth, gate);
+	}
 }
 
 void zx279133_smac_link_up(struct zx279133_eth *eth, unsigned int smac_idx,
@@ -874,13 +891,12 @@ void zx279133_smac_link_up(struct zx279133_eth *eth, unsigned int smac_idx,
 {
 	void __iomem *smac = eth->base + ZX279133_SMAC_BASE(smac_idx);
 	u32 conf = 0x00fa2203; /* Includes RX_EN (BIT 0) | TX_EN (BIT 1) */
-	u32 val;
+	u32 gate, val;
 
 	zx279133_smac_init(eth, smac_idx);
 
 	/* Disable SOPC auto gate while updating speed/duplex & SOPC state */
-	val = readl(eth->base + 0x00b8);
-	writel(val & ~BIT(4), eth->base + 0x00b8);
+	gate = zx279133_nppt_gate_get(eth, BIT(4));
 
 	/*
 	 * Vendor nppt_smac_config_speed_duplex(0xd330):
@@ -923,8 +939,7 @@ void zx279133_smac_link_up(struct zx279133_eth *eth, unsigned int smac_idx,
 	writel(1, eth->base + ZX279133_SMAC_SOPC_SEND_ENABLE(smac_idx));
 
 	/* Re-enable SOPC auto gate */
-	val = readl(eth->base + 0x00b8);
-	writel(val | BIT(4), eth->base + 0x00b8);
+	zx279133_nppt_gate_put(eth, gate);
 }
 
 void zx279133_smac_link_down(struct zx279133_eth *eth, unsigned int smac_idx)

@@ -1521,16 +1521,17 @@ enum zx279133_ethtool_stat {
 	ZX279133_STAT_RX_DROPPED,
 	ZX279133_STAT_TX_DROPPED,
 	ZX279133_STAT_RX_LENGTH,
+	ZX279133_STAT_XMAC_RX_FRAMES,
 	ZX279133_STAT_XMAC_TX_FRAMES,
 	ZX279133_STAT_XMAC_TX_GOOD,
 	ZX279133_STAT_SOPC_READY,
 	ZX279133_STAT_SOPC_SEND,
 	ZX279133_STAT_NPPT_XMAC_ERR,
 	ZX279133_STAT_SMCT_DONE,
-	ZX279133_STAT_SSCH5,
-	ZX279133_STAT_SOPC_RR5,
-	ZX279133_STAT_SOPC_TO_SMAC5,
-	ZX279133_STAT_SOPC_REQ_SMAC5,
+	ZX279133_STAT_SSCH_XMAC,
+	ZX279133_STAT_SOPC_RR_XMAC,
+	ZX279133_STAT_SOPC_TO_XMAC,
+	ZX279133_STAT_SOPC_REQ_XMAC,
 	ZX279133_STAT_IDM_TX_DONE,
 	ZX279133_STAT_TX_PENDING,
 	ZX279133_STAT_TX_DOORBELL_WRITES,
@@ -1596,16 +1597,17 @@ static const char zx279133_gstrings_stats[ZX279133_STAT_COUNT][ETH_GSTRING_LEN] 
 	"rx_dropped",
 	"tx_dropped",
 	"rx_length_errors",
+	"xmac_rx_frames",
 	"xmac_tx_frames",
 	"xmac_tx_good_frames",
 	"sopc_ready",
 	"sopc_send",
 	"nppt_xmac_err",
 	"smct_done",
-	"ssch5",
-	"sopc_rr5",
-	"sopc_to_smac5",
-	"sopc_req_smac5",
+	"ssch_xmac",
+	"sopc_rr_xmac",
+	"sopc_to_xmac",
+	"sopc_req_xmac",
 	"idm_tx_done",
 	"tx_pending",
 	"tx_doorbell_writes",
@@ -1720,7 +1722,11 @@ static void zx279133_get_ethtool_stats(struct net_device *ndev,
 	{
 		u32 xmac_base = eth->primary_xmac_index == 0 ?
 				ZX279133_XMAC0_BASE : ZX279133_XMAC1_BASE;
+		u32 sopc_mac = 4U + eth->primary_xmac_index;
 
+		data[ZX279133_STAT_XMAC_RX_FRAMES] =
+			zx279133_hw_stat(eth, xmac_base +
+					 ZX279133_XMAC_STAT_RX_FRAMES);
 		data[ZX279133_STAT_XMAC_TX_FRAMES] =
 			zx279133_hw_stat(eth, xmac_base +
 					 ZX279133_XMAC_STAT_TX_FRAMES);
@@ -1728,22 +1734,24 @@ static void zx279133_get_ethtool_stats(struct net_device *ndev,
 			zx279133_hw_stat(eth, xmac_base +
 					 ZX279133_XMAC_STAT_TX_GOOD);
 		data[ZX279133_STAT_SOPC_READY] =
-			zx279133_hw_stat(eth, eth->primary_xmac_index == 0 ?
-					 0x342a4 : ZX279133_XMAC1_SOPC_READY);
+			zx279133_hw_stat(eth,
+					 ZX279133_SMAC_SOPC_READY(sopc_mac));
 		data[ZX279133_STAT_SOPC_SEND] =
-			zx279133_hw_stat(eth, eth->primary_xmac_index == 0 ?
-					 0x342c0 : ZX279133_XMAC1_SOPC_SEND_ENABLE);
+			zx279133_hw_stat(eth,
+					 ZX279133_SMAC_SOPC_SEND_ENABLE(sopc_mac));
+		data[ZX279133_STAT_NPPT_XMAC_ERR] =
+			zx279133_hw_stat(eth, ZX279133_NPPT_XMAC_ERR);
+		data[ZX279133_STAT_SMCT_DONE] =
+			zx279133_hw_stat(eth, ZX279133_SMCT_DONE);
+		data[ZX279133_STAT_SSCH_XMAC] =
+			zx279133_hw_stat(eth, ZX279133_SSCH_PORT_CNT(sopc_mac));
+		data[ZX279133_STAT_SOPC_RR_XMAC] =
+			zx279133_hw_stat(eth, ZX279133_SOPC_RR(sopc_mac));
+		data[ZX279133_STAT_SOPC_TO_XMAC] =
+			zx279133_hw_stat(eth, ZX279133_SOPC_TO_SMAC(sopc_mac));
+		data[ZX279133_STAT_SOPC_REQ_XMAC] =
+			zx279133_hw_stat(eth, ZX279133_SOPC_REQ_SMAC(sopc_mac));
 	}
-	data[ZX279133_STAT_NPPT_XMAC_ERR] =
-		zx279133_hw_stat(eth, ZX279133_NPPT_XMAC_ERR);
-	data[ZX279133_STAT_SMCT_DONE] =
-		zx279133_hw_stat(eth, ZX279133_SMCT_DONE);
-	data[ZX279133_STAT_SSCH5] = zx279133_hw_stat(eth, ZX279133_SSCH5);
-	data[ZX279133_STAT_SOPC_RR5] = zx279133_hw_stat(eth, ZX279133_SOPC_RR5);
-	data[ZX279133_STAT_SOPC_TO_SMAC5] =
-		zx279133_hw_stat(eth, ZX279133_SOPC_TO_SMAC5);
-	data[ZX279133_STAT_SOPC_REQ_SMAC5] =
-		zx279133_hw_stat(eth, ZX279133_SOPC_REQ_SMAC5);
 	spin_lock_bh(&eth->tx_lock);
 	data[ZX279133_STAT_IDM_TX_DONE] =
 		eth->tx_prepared && READ_ONCE(eth->hardware_prepared) ?
