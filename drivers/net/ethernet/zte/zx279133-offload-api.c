@@ -16,6 +16,8 @@
 #include <linux/rtnetlink.h>
 #include <linux/rwsem.h>
 #include <linux/zte_nppt_offload.h>
+#include <linux/zte_nppt_woe.h>
+#include <net/flow_offload.h>
 #include <uapi/linux/zte_npu_ctl.h>
 #include <net/dsa.h>
 #include <net/dsa_zx279133_rtl8372n.h>
@@ -167,7 +169,8 @@ void zte_nppt_get_info(struct zte_nppt *np, struct zte_nppt_info *info)
 				 ZTE_NPPT_CAP_IPV6_VID_KEY : 0) |
 				(np->eth && np->eth->multi_port_mode ?
 				 ZTE_NPPT_CAP_MULTI_PORT : 0) |
-				(np->eth && np->eth->ppu_wifi_d15_loaded ?
+				(np->eth && (np->eth->ppu_wifi_d15_loaded ||
+					     np->eth->ppu_wifi_d18_loaded) ?
 				 ZTE_NPPT_CAP_WIFI_OFFLOAD : 0),
 		.ppu_version_major = np->eth ? np->eth->ppu_version_major : 0,
 		.ppu_version_minor = np->eth ? np->eth->ppu_version_minor : 0,
@@ -285,6 +288,44 @@ int zx279133_flow_offload_setup_tc(struct zx279133_eth *eth,
 	mutex_unlock(&eth->datapath_lock);
 	return ret;
 }
+
+int zte_nppt_woe_setup_ft(struct net_device *dev, void *data)
+{
+	struct flow_block_offload *bo = data;
+	struct zte_nppt *np = NULL, *iter;
+	int ret = -EOPNOTSUPP;
+
+	if (!dev || !bo)
+		return -EINVAL;
+
+	mutex_lock(&zte_nppt_devices_lock);
+	list_for_each_entry(iter, &zte_nppt_devices, list) {
+		if (iter->eth && zx279133_wifi_dev_owned(iter->eth, dev)) {
+			np = iter;
+			zte_nppt_get(np);
+			break;
+		}
+	}
+	mutex_unlock(&zte_nppt_devices_lock);
+	if (!np)
+		return ret;
+
+	/* Unregister AP flow_table callbacks before the NPU supplier detaches. */
+	if (bo->command == FLOW_BLOCK_BIND && dev->dev.parent &&
+	    !device_link_add(dev->dev.parent, np->dev,
+			     DL_FLAG_AUTOREMOVE_CONSUMER))
+		goto put;
+
+	mutex_lock(&np->access);
+	if (np->eth)
+		ret = zx279133_flow_offload_setup_tc(np->eth, dev,
+						     TC_SETUP_FT, data);
+	mutex_unlock(&np->access);
+put:
+	zte_nppt_put(np);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(zte_nppt_woe_setup_ft);
 
 /* All hardware events are called with the supplier datapath lock held. */
 bool zx279133_flow_offload_active(struct zx279133_eth *eth)

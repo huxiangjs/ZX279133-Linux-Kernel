@@ -1252,6 +1252,9 @@ struct zx279133_eth {
 	bool ppu_wifi_d15_loaded;
 	bool ppu_wifi_d16_loaded;
 	bool ppu_wifi_d17_loaded;
+	bool ppu_wifi_d18_loaded;
+	u8 woe_staid_v2_table_id;
+	u8 woe_staid_mac_table_id;
 	bool wifi_woe_hw_active;
 	bool wifi_woe_ppu_armed;
 	bool wifi_red_relaxed;
@@ -1286,6 +1289,7 @@ struct zx279133_eth {
 	atomic64_t wifi_trap63_rx_packets;
 	atomic64_t wifi_trap64_tx_packets;
 	const struct zte_woe_ops *woe_ops;
+	struct zte_nppt_woe __rcu *woe_rx_client;
 	struct zx279133_wifi_slot wifi_slots[ZX279133_WIFI_VPORT_COUNT];
 	struct notifier_block wifi_netdev_nb;
 	struct notifier_block wifi_switchdev_nb;

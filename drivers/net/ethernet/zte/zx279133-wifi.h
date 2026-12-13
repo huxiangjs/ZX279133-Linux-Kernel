@@ -232,4 +232,40 @@ void zx279133_idm_poll_wifi_rls_ring(struct zx279133_eth *eth, u32 ring);
 extern const struct zte_woe_ops zx279133_mtk_woe_ops;
 extern struct platform_driver zx279133_woe_driver;
 
+struct zte_nppt_woe;
+struct zx279133_idm_desc;
+
+struct zx279133_woe_ap_row {
+	u32 saved[4];
+	u32 installed[4];
+	bool dirty;
+};
+
+struct zx279133_woe_tid {
+	u32 saved[4][4];
+	u32 installed[4];
+	u8 dirty;
+};
+
+int zx279133_qca_woe_init(struct zx279133_eth *eth);
+bool zx279133_qca_woe_rx_raw_trap(struct zx279133_eth *eth, const __le32 *reo);
+bool zx279133_qca_woe_rx_copy(struct zx279133_eth *eth, struct napi_struct *napi,
+			      const struct zx279133_idm_desc *desc,
+			      struct sk_buff *skb);
+int zx279133_np_qca_woe_mode_sync_locked(struct zx279133_eth *eth, bool active);
+int zx279133_qca_woe_global_update(struct zx279133_eth *eth,
+				   struct zx279133_woe_ap_row *entry, bool add);
+int zx279133_qca_woe_global_sync_wmm(struct zx279133_eth *eth,
+				     struct zx279133_woe_ap_row *entry);
+int zx279133_qca_woe_ap_row_update(struct zx279133_eth *eth, u8 index,
+				   struct zx279133_woe_ap_row *entry,
+				   bool bssid, bool add);
+int zx279133_qca_woe_bssid_sync_flags(struct zx279133_eth *eth, u8 index,
+				      struct zx279133_woe_ap_row *entry);
+int zx279133_qca_woe_ap_ppuinit(struct zx279133_eth *eth, u8 port, bool is_wan,
+				u8 *dirty, bool add);
+int zx279133_qca_woe_tid_update(struct zx279133_eth *eth, u16 group,
+				struct zx279133_woe_tid *tid,
+				bool add, bool bssid);
+
 #endif /* _ZX279133_WIFI_H */

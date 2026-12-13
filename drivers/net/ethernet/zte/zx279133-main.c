@@ -1927,6 +1927,9 @@ static int zx279133_eth_probe(struct platform_device *pdev)
 	ret = zx279133_wanid_debugfs_init(eth);
 	if (ret)
 		return ret;
+	ret = zx279133_qca_woe_init(eth);
+	if (ret)
+		return ret;
 	ret = zx279133_wifi_init(eth);
 	if (ret)
 		return ret;

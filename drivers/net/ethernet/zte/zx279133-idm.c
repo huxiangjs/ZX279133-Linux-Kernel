@@ -1199,6 +1199,42 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
 			zx279133_stats_rx_length_error(eth, ndev);
 			goto reuse_buffer;
 		}
+		if (unlikely(eth->woe_ext_desc_32b &&
+			     (READ_ONCE(eth->wifi_woe_hw_active) ||
+			      READ_ONCE(eth->wifi_woe_ppu_armed) ||
+			      rcu_access_pointer(eth->woe_rx_client) != NULL))) {
+			u32 meta0_qca = le32_to_cpu(READ_ONCE(desc->metadata[0]));
+			u8 trap_qca = meta0_qca & 0xffU;
+			u8 src_qca = (word1 >> 16) & 0x3fU;
+
+			if (trap_qca == ZX279133_PPU_TRAP_WIFI_RX_ERR) {
+				atomic64_inc(&eth->wifi_trap62_rx_packets);
+				if (src_qca >= 49U && src_qca <= 54U &&
+				    len >= 32U) {
+					if (buffer.xsk) {
+						xsk_buff_set_size(buffer.xdp, len);
+						xsk_buff_dma_sync_for_cpu(buffer.xdp);
+						(void)zx279133_qca_woe_rx_raw_trap(
+							eth,
+							(const __le32 *)buffer.xdp->data);
+						zx279133_idm_rx_sync_xsk_for_device(
+							eth, buffer.xdp);
+					} else {
+						page_pool_dma_sync_for_cpu(
+							zx279133_rx_page_pool(page),
+							page, 0, len);
+						data = page_address(page) +
+						       ZX279133_IDM_RX_PAYLOAD_OFFSET;
+						(void)zx279133_qca_woe_rx_raw_trap(
+							eth,
+							(const __le32 *)data);
+						zx279133_idm_rx_sync_for_device(
+							eth, page, len);
+					}
+				}
+				goto reuse_buffer;
+			}
+		}
 		/*
 		 * A LAN port switched to WAN-type hands its frames for the CPU
 		 * to the WAN queues, whole, with its transport VID in word 1.
@@ -1229,7 +1265,8 @@ static int zx279133_idm_rx_process_queue(struct zx279133_eth *eth,
 			xsk_buff_set_size(xdp, len);
 			xsk_buff_dma_sync_for_cpu(xdp);
 			data = xdp->data;
-			if (!lan_source)
+			if (!lan_source &&
+			    ((word1 >> 16) & 0x3fU) < ZX279133_WIFI_VPORT_BASE)
 				xdp_prog = rcu_dereference_bh(eth->xdp_prog);
 			if (xdp_prog) {
 				xdp_ran = true;
@@ -1315,7 +1352,8 @@ xsk_recycle:
 		zx279133_idm_rx_prefetch_payload(page);
 		data = page_address(page) + ZX279133_IDM_RX_PAYLOAD_OFFSET;
 
-		if (!lan_source) {
+		if (!lan_source &&
+		    ((word1 >> 16) & 0x3fU) < ZX279133_WIFI_VPORT_BASE) {
 			struct bpf_prog *xdp_prog =
 				rcu_dereference_bh(eth->xdp_prog);
 
@@ -1385,12 +1423,14 @@ xsk_recycle:
 			bool wifi_rx_active =
 				static_branch_unlikely(&zte_wifi_offload_needed_key) ||
 				READ_ONCE(eth->wifi_woe_hw_active) ||
-				READ_ONCE(eth->wifi_woe_ppu_armed);
+				READ_ONCE(eth->wifi_woe_ppu_armed) ||
+				rcu_access_pointer(eth->woe_rx_client) != NULL;
 			bool skip_tun_wifi = false;
 
 			if (unlikely(wifi_rx_active) && !xdp_ran && tun_ctx) {
 				u32 m3_wifi = le32_to_cpu(READ_ONCE(desc->metadata[3]));
 				u8 trap_wifi = le32_to_cpu(READ_ONCE(desc->metadata[0])) & 0xffU;
+				u8 src_wifi = (word1 >> 16) & 0x3fU;
 
 				if (trap_wifi == ZX279133_PPU_TRAP_WIFI_TX ||
 				    trap_wifi == ZX279133_PPU_TRAP_WIFI_RX_ERR ||
@@ -1399,7 +1439,11 @@ xsk_recycle:
 				    (((word1 >> 16) & 0x3fU) >= 49U &&
 				     ((word1 >> 16) & 0x3fU) <= 54U) ||
 				    (m3_wifi & ZX279133_PPU_META3_WIFI_MASK) ==
-				    ZX279133_PPU_META3_WIFI_MAGIC)
+				    ZX279133_PPU_META3_WIFI_MAGIC ||
+				    (eth->woe_ext_desc_32b &&
+				     ((src_wifi >= 49U && src_wifi <= 54U) ||
+				      (src_wifi >= ZX279133_WIFI_VPORT_BASE &&
+				       src_wifi <= ZX279133_WIFI_VPORT_MAX))))
 					skip_tun_wifi = true;
 			}
 
@@ -1447,7 +1491,8 @@ deliver_skb:
 			u8 source_port = (word1 >> 16) & 0x3f;
 			bool woe_active = unlikely(
 				READ_ONCE(eth->wifi_woe_hw_active) ||
-				READ_ONCE(eth->wifi_woe_ppu_armed));
+				READ_ONCE(eth->wifi_woe_ppu_armed) ||
+				rcu_access_pointer(eth->woe_rx_client) != NULL);
 
 			if (static_branch_unlikely(&zte_wifi_offload_needed_key) ||
 			    woe_active) {
@@ -1506,7 +1551,7 @@ deliver_skb:
 				 * Strictly gated on woe_active so non-Wi-Fi boards
 				 * can never drop frames.
 				 */
-				if (woe_active &&
+				if (woe_active && !eth->woe_ext_desc_32b &&
 				    (reorder_flag || low_power_flag ||
 				     trap_type == ZX279133_PPU_TRAP_WIFI_RX_ERR ||
 				     trap_type == ZX279133_PPU_TRAP_WIFI_RX_NOBA)) {
@@ -1560,8 +1605,19 @@ deliver_skb:
 
 			bool zx201_sw_stripped = false;
 
+			if (source_port >= 49U && source_port <= 54U) {
+				dev_kfree_skb_any(skb);
+				goto release_desc;
+			}
+
 			if (source_port >= ZX279133_WIFI_VPORT_BASE &&
 			    source_port <= ZX279133_WIFI_VPORT_MAX) {
+				if (eth->woe_ext_desc_32b) {
+					if (!zx279133_qca_woe_rx_copy(eth, napi,
+								      desc, skb))
+						dev_kfree_skb_any(skb);
+					goto release_desc;
+				}
 				rx_ndev = zx279133_wifi_vport_ndev_rcu(
 					eth, source_port);
 				if (!rx_ndev || !netif_running(rx_ndev)) {
@@ -2184,6 +2240,8 @@ irqreturn_t zx279133_idm_local_irq(int irq, void *data)
 
 bool zx279133_idm_rls_wanted(const struct zx279133_eth *eth)
 {
+	if (eth->woe_ext_desc_32b)
+		return false;
 	return atomic_read(&eth->wifi_rx_rls_active) > 0 ||
 	       zte_woe_rx_slab_any_active();
 }
