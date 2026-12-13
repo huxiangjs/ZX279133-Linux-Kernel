@@ -460,7 +460,17 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
 	bool sw_csum = false;
 
 	spin_lock_bh(&eth->tx_lock);
-	if (unlikely(tx->pending >= ZX279133_IDM_TX_DEPTH - 1))
+	/*
+	 * Reclaim on every send, not only when the ring is about to overflow.
+	 * TX completion is otherwise polled only at the end of an RX NAPI run
+	 * or from the 10 ms reclaim work (HZ=100 makes 10 ms its floor), so a
+	 * TX-only flow - UDP with no returning ACKs - is throttled to roughly
+	 * (BQL in-flight limit) / 10 ms, and TCP TX stalls whenever BQL stops
+	 * the queue.  Reclaiming here keeps the in-flight window small, lets
+	 * DQL observe timely completions and removes the dependency on
+	 * inbound traffic.
+	 */
+	if (likely(tx->pending))
 		zx279133_idm_tx_reclaim_queue_locked(eth, queue);
 	if (unlikely(tx->pending >= ZX279133_IDM_TX_DEPTH - 1)) {
 		netif_stop_subqueue(ndev, queue);
