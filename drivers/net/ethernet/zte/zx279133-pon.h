@@ -6,6 +6,7 @@
 #include <linux/bitmap.h>
 #include <linux/debugfs.h>
 #include <linux/gpio/consumer.h>
+#include <linux/i2c.h>
 #include <linux/if_vlan.h>
 #include <linux/miscdevice.h>
 #include <linux/mutex.h>
@@ -59,7 +60,14 @@ struct zx279133_pon {
 	struct miscdevice miscdev;
 	bool misc_registered;
 	struct gpio_desc *txp;
+	struct gpio_desc *xgpon_apd;
+	struct gpio_desc *gpon_txp;
+	struct gpio_desc *gpon_mux;
 	struct gpio_desc *opsd;
+	struct device_node *pri_i2c_np;
+	struct i2c_adapter *pri_i2c_adap;
+	struct device_node *gpon_i2c_np;
+	struct i2c_adapter *gpon_i2c_adap;
 	bool stopping;
 #ifdef CONFIG_DEBUG_FS
 	struct dentry *pon_debugfs;
@@ -104,6 +112,27 @@ struct zx279133_pon {
 	bool defer_tx_until_configured;
 	bool has_gpon_serdes_a0;
 	u32 gpon_serdes_a0;
+	bool has_aux_gpon_bob;
+	bool aux_gpon_tx_synced;
+	bool has_xgpon_apd_prop;
+	bool xgpon_apd_high;
+	u32 xgpon_apd_orig_mux;
+	unsigned long xgpon_apd_los_since;
+	u8 gpon_guard_bits;
+	u8 gpon_t1_bits;
+	u8 gpon_t2_bits;
+	u8 gpon_t3_pat;
+	u8 gpon_t3_sync_bytes;
+	u8 gpon_t3_oper_bytes;
+	u8 gpon_delim_len;
+	u32 gpon_delim;
+	u8 aux_bob_reg6e;
+	bool aux_bob_reg6e_valid;
+	u8 tx_power_mode;
+	u16 gpon_omcc_port;
+	u8 gpon_key_index;
+	u8 gpon_aes_key[16];
+	DECLARE_BITMAP(gpon_aes_ports, 4096);
 	bool tx_enabled;
 	bool tx_power_configured;
 	bool emergency_stop;

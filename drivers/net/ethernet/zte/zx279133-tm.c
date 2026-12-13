@@ -1343,7 +1343,7 @@ int zx279133_uopc_apply_wan_mode(struct zx279133_eth *eth, bool pon_wan)
 	if (ret)
 		return ret;
 
-	writel(pon_wan ? (eth->uopc_saved[14] | BIT(0)) :
+	writel(is_epon ? (eth->uopc_saved[14] | BIT(0)) :
 			 (eth->uopc_saved[14] & ~BIT(0)),
 	       eth->base + ZX279133_UOPC_GAP_MODE);
 

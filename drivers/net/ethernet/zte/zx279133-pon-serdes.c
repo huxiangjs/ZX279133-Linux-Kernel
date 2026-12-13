@@ -379,13 +379,17 @@ void zx279133_pon_serdes_isolate(struct zx279133_pon *pon)
 	    (readl(pon->topcrm_base + 0x70) & GENMASK(1, 0)) != GENMASK(1, 0))
 		return;
 
+	/*
+	 * OEM np.ko zteChangePonMode(): squelch SerDes RX/CDR (+0x90 BIT(14),
+	 * +0x40 BIT(15)) WITHOUT clearing SerDes clock output (+0x54 BIT(0))
+	 * so the synchronous PON_TOP MAC mux (pon_base + 0x18) retains its
+	 * source clock while switching MAC domains.
+	 */
 	val = readl(pon->pon_serdes_base + 0x90);
 	writel((val & ~GENMASK(14, 13)) | BIT(14), pon->pon_serdes_base + 0x90);
 	val = readl(pon->pon_serdes_base + 0x40);
 	writel(val | BIT(15), pon->pon_serdes_base + 0x40);
-	val = readl(pon->pon_serdes_base + 0x54);
-	writel(val & ~BIT(0), pon->pon_serdes_base + 0x54);
-	(void)readl(pon->pon_serdes_base + 0x54);
+	(void)readl(pon->pon_serdes_base + 0x40);
 }
 
 void zx279133_pon_serdes_unlock(struct zx279133_pon *pon)
