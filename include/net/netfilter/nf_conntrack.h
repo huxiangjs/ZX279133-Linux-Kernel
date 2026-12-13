@@ -116,6 +116,9 @@ struct nf_conn {
 #if defined(CONFIG_NF_CONNTRACK_MARK)
 	u_int32_t mark;
 #endif
+	u8 ft_admit_pkts;
+	u8 sqm_mac_slot;
+	u8 sqm_cat_id;
 
 #ifdef CONFIG_NF_CONNTRACK_SECMARK
 	u_int32_t secmark;
@@ -126,6 +129,10 @@ struct nf_conn {
 
 	/* Storage reserved for other modules, must be the last member */
 	union nf_conntrack_proto proto;
+
+	/* Zero-ABI-drift inline SQM L7/MAC tag in 256B SLAB trailing pad */
+	u16 sqm_app_id;
+	u16 sqm_mac_gen;
 };
 
 static inline struct nf_conn *

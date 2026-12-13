@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include <linux/build_bug.h>
 #include <linux/etherdevice.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/init.h>
 #include <linux/netlink.h>
 #include <linux/netfilter.h>
@@ -16,6 +18,15 @@
 #include <net/netfilter/nf_conntrack_core.h>
 #include <net/netfilter/nf_conntrack_extend.h>
 #include <net/netfilter/nf_flow_table.h>
+
+#if defined(CONFIG_NF_CONNTRACK_MARK) && !defined(CONFIG_NF_CONNTRACK_SECMARK) && BITS_PER_LONG == 64
+static_assert(offsetof(struct nf_conn, ext) ==
+	      offsetof(struct nf_conn, master) + 16);
+#endif
+
+static u8 admit_pkts __read_mostly = 0;
+module_param(admit_pkts, byte, 0644);
+MODULE_PARM_DESC(admit_pkts, "Minimum post-handshake packets before flowtable offload (0 disables)");
 
 struct nft_flow_offload {
 	struct nft_flowtable	*flowtable;
@@ -59,6 +70,7 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
 	struct flow_offload *flow;
 	enum ip_conntrack_dir dir;
 	struct nf_conn *ct;
+	u8 l4proto, admit_min, pkts;
 	int ret;
 
 	if (nft_flow_offload_skip(pkt->skb, nft_pf(pkt)))
@@ -68,7 +80,11 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
 	if (!ct)
 		goto out;
 
-	switch (ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.protonum) {
+	if (unlikely(test_bit(IPS_OFFLOAD_BIT, &ct->status)))
+		goto out;
+
+	l4proto = ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.protonum;
+	switch (l4proto) {
 	case IPPROTO_TCP:
 		tcph = skb_header_pointer(pkt->skb, nft_thoff(pkt),
 					  sizeof(_tcph), &_tcph);
@@ -77,6 +93,8 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
 			goto out;
 		break;
 	case IPPROTO_UDP:
+		if (!test_bit(IPS_SEEN_REPLY_BIT, &ct->status))
+			goto out;
 		break;
 #ifdef CONFIG_NF_CT_PROTO_GRE
 	case IPPROTO_GRE: {
@@ -102,10 +120,28 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
 	if (!nf_ct_is_confirmed(ct))
 		goto out;
 
+	admit_min = READ_ONCE(admit_pkts);
+	pkts = READ_ONCE(ct->ft_admit_pkts);
+	if (pkts < admit_min) {
+		pkts++;
+		WRITE_ONCE(ct->ft_admit_pkts, pkts);
+	}
+
 	dir = CTINFO2DIR(ctinfo);
 	if (!nf_flow_sqm_observe(nft_net(pkt), pkt->skb, ct, dir,
 				 nft_in(pkt), nft_out(pkt), nft_thoff(pkt)))
 		goto out;
+
+	if (pkts < admit_min) {
+#ifdef CONFIG_NF_CONNTRACK_MARK
+		if (pkts >= 3 && nf_flow_sqm_mark_is_fast(READ_ONCE(ct->mark)))
+			WRITE_ONCE(ct->ft_admit_pkts, admit_min);
+		else
+			goto out;
+#else
+		goto out;
+#endif
+	}
 
 	if (test_and_set_bit(IPS_OFFLOAD_BIT, &ct->status))
 		goto out;

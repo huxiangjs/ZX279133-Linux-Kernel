@@ -2572,6 +2572,11 @@ int nf_conntrack_hash_resize(unsigned int hashsize)
 	if (!hashsize)
 		return -EINVAL;
 
+	if (hashsize <= (INT_MAX / sizeof(struct hlist_nulls_head)) &&
+	    roundup(hashsize, PAGE_SIZE / sizeof(struct hlist_nulls_head)) ==
+	    READ_ONCE(nf_conntrack_htable_size))
+		return 0;
+
 	hash = nf_ct_alloc_hashtable(&hashsize, 1);
 	if (!hash)
 		return -ENOMEM;
@@ -2666,6 +2671,8 @@ int nf_conntrack_init_start(void)
 			nf_conntrack_htable_size = 262144;
 		else if (nr_pages > (1024 * 1024 * 1024 / PAGE_SIZE))
 			nf_conntrack_htable_size = 65536;
+		else if (nr_pages > (256UL * (1024 * 1024 / PAGE_SIZE)))
+			nf_conntrack_htable_size = 16384;
 
 		if (nf_conntrack_htable_size < 1024)
 			nf_conntrack_htable_size = 1024;
