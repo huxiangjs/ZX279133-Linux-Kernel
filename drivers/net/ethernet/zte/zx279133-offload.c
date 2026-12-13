@@ -8,6 +8,7 @@
 #include <linux/debugfs.h>
 #include <linux/etherdevice.h>
 #include <linux/ip.h>
+#include <linux/if_bridge.h>
 #include <linux/if_vlan.h>
 #include <linux/if_pppox.h>
 #include <linux/ipv6.h>
@@ -26,6 +27,7 @@
 #include <linux/inetdevice.h>
 #include <linux/workqueue.h>
 
+#include <net/dsa.h>
 #include <net/flow_offload.h>
 #include <net/ip_tunnels.h>
 #include <net/ipv6.h>
@@ -1086,6 +1088,41 @@ static int zx279133_flow_vlan_push(const struct flow_action_entry *act,
 	return 0;
 }
 
+/*
+ * Returns true if @dev is a DSA user port in a VLAN-filtering bridge whose
+ * switch preserves inner C-VLAN tags toward the CPU port
+ * (!ds->untag_vlan_aware_bridge_pvid). Reports the bridge VLAN protocol and
+ * port PVID (0 if unset). Caller holds rcu_read_lock().
+ */
+static bool zx279133_dsa_bridge_vlan_info(struct net_device *dev,
+					  u16 *pvid, u16 *proto)
+{
+#if IS_REACHABLE(CONFIG_NET_DSA)
+	struct net_device *br;
+	struct dsa_port *dp;
+	u16 br_proto = ETH_P_8021Q;
+	u16 port_pvid = 0;
+
+	if (!dev || !dsa_user_dev_check(dev) || !netif_is_bridge_port(dev))
+		return false;
+	dp = dsa_port_from_netdev(dev);
+	if (IS_ERR(dp) || !dp->ds || dp->ds->untag_vlan_aware_bridge_pvid)
+		return false;
+	br = netdev_master_upper_dev_get_rcu(dev);
+	if (!br || !netif_is_bridge_master(br) || !br_vlan_enabled(br))
+		return false;
+	if (br_vlan_get_proto(br, &br_proto))
+		br_proto = 0;
+	if (br_vlan_get_pvid_rcu(dev, &port_pvid))
+		port_pvid = 0;
+	*pvid = port_pvid;
+	*proto = br_proto;
+	return true;
+#else
+	return false;
+#endif
+}
+
 static int
 zx279133_flow_parse(struct zx279133_flow_offload *offload,
 		    struct net_device *bind_dev, struct flow_cls_offload *f,
@@ -1114,6 +1151,10 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 	bool vlan_inner_ipv4 = false;
 	bool vlan_inner_ipv6 = false;
 	bool nat66_rewrite = false;
+	bool in_dsa_vf = false;
+	bool out_dsa_vf = false;
+	u16 in_dsa_pvid = 0, in_dsa_proto = 0;
+	u16 out_dsa_pvid = 0, out_dsa_proto = 0;
 	u16 igemport;
 	int i, ret;
 	const u64 supported_keys = BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
@@ -1198,12 +1239,23 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 						  data->vlan.tagged ?
 						  data->vlan.vid : 0,
 						  &igemport);
+		if (!spec->multi_port && !data->vlan.tagged)
+			in_dsa_vf = zx279133_dsa_bridge_vlan_info(idev,
+								  &in_dsa_pvid,
+								  &in_dsa_proto);
 		rcu_read_unlock();
 	} else {
 		*ingress = zte_nppt_dev_vlan_port(offload->np, idev,
 						  data->vlan.tagged ?
 						  data->vlan.vid : 0,
 						  &igemport);
+		if (!spec->multi_port && !data->vlan.tagged) {
+			rcu_read_lock();
+			in_dsa_vf = zx279133_dsa_bridge_vlan_info(idev,
+								  &in_dsa_pvid,
+								  &in_dsa_proto);
+			rcu_read_unlock();
+		}
 	}
 	if (*ingress == ZX279133_FLOW_PORT_NONE) {
 		NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported ingress device");
@@ -1419,6 +1471,58 @@ zx279133_flow_parse(struct zx279133_flow_offload *offload,
 	    !is_valid_ether_addr(data->eth.h_dest)) {
 		NL_SET_ERR_MSG_MOD(f->common.extack, "missing redirect or Ethernet rewrite");
 		return -EOPNOTSUPP;
+	}
+	/*
+	 * When L3 terminates directly on a VLAN-filtering bridge (no br.VID
+	 * upper) or another caller omits the switchdev ingress VLAN, an
+	 * external DSA switch with !untag_vlan_aware_bridge_pvid still carries
+	 * the port's PVID C-VLAN tag on the CPU trunk in both directions.
+	 */
+	if (!spec->multi_port && in_dsa_vf) {
+		if (in_dsa_proto != ETH_P_8021Q || !in_dsa_pvid ||
+		    in_dsa_pvid >= VLAN_VID_MASK ||
+		    !zx279133_vlan_enabled(offload->np) ||
+		    (*ipv6 && !v6_vlan_ok)) {
+			NL_SET_ERR_MSG_MOD(f->common.extack,
+				"NPPT DSA bridge VLAN ingress requires 802.1Q PVID and active VID keys");
+			return -EOPNOTSUPP;
+		}
+		data->vlan.tagged = true;
+		data->vlan.vid = in_dsa_pvid;
+		if (data->vlan.edit == ZX_VLAN_KEEP) {
+			data->vlan.edit = ZX_VLAN_POP;
+		} else if (data->vlan.edit == ZX_VLAN_PUSH) {
+			data->vlan.edit = ZX_VLAN_REPLACE;
+		} else {
+			NL_SET_ERR_MSG_MOD(f->common.extack,
+				"unsupported NPPT DSA bridge VLAN ingress edit");
+			return -EOPNOTSUPP;
+		}
+	}
+	if (!spec->multi_port && !data->vlan_push) {
+		rcu_read_lock();
+		out_dsa_vf = zx279133_dsa_bridge_vlan_info(odev, &out_dsa_pvid,
+							   &out_dsa_proto);
+		rcu_read_unlock();
+		if (out_dsa_vf) {
+			if (out_dsa_proto != ETH_P_8021Q || !out_dsa_pvid ||
+			    out_dsa_pvid >= VLAN_VID_MASK ||
+			    !zx279133_vlan_enabled(offload->np) ||
+			    (*ipv6 && !v6_vlan_ok)) {
+				NL_SET_ERR_MSG_MOD(f->common.extack,
+					"NPPT DSA bridge VLAN egress requires 802.1Q PVID and active VID keys");
+				return -EOPNOTSUPP;
+			}
+			ret = zx279133_vlan_edit(&data->vlan, ZX_VLAN_PUSH,
+						 out_dsa_pvid, ETH_P_8021Q);
+			if (ret) {
+				NL_SET_ERR_MSG_MOD(f->common.extack,
+					"unsupported NPPT DSA bridge VLAN egress edit");
+				return ret;
+			}
+			data->vlan_push = true;
+			data->vlan_tci = out_dsa_pvid;
+		}
 	}
 	if (f->mtu) {
 		spec->egress_mtu = clamp_t(u32, f->mtu, 576U, 1996U);

@@ -19,6 +19,7 @@
 #include <net/netfilter/nf_conntrack_tuple.h>
 #include <linux/if_arp.h>
 #include <linux/if_vlan.h>
+#include <net/dsa.h>
 
 #define NF_FLOW_RULE_ACTION_MAX	32
 #define NF_FLOW_HW_RETRY_MAX_SHIFT 5
@@ -103,7 +104,41 @@ static void nf_flow_rule_vlan_match(struct flow_dissector_key_vlan *key,
 	mask->vlan_tpid = 0xffff;
 }
 
-static int nf_flow_rule_match(struct nf_flow_match *match,
+static inline int nf_flow_tuple_iifidx(const struct flow_offload_tuple *tuple)
+{
+	return tuple->xmit_type == FLOW_OFFLOAD_XMIT_TC ?
+	       tuple->tc.iifidx : tuple->iifidx;
+}
+
+/*
+ * When a DSA switch preserves inner 802.1Q tags toward its CPU port
+ * (!ds->untag_vlan_aware_bridge_pvid) and TC_SETUP_FT offloads to the
+ * conduit/NPU behind that CPU port, packets for untagged bridge-VLAN ports
+ * still carry that inner C-VLAN tag on the CPU trunk in both directions.
+ */
+static bool nf_flow_dsa_keeps_ingress_vlan(struct net *net, int ifindex)
+{
+#if IS_REACHABLE(CONFIG_NET_DSA)
+	struct net_device *dev;
+	struct dsa_port *dp;
+	bool keep = false;
+
+	rcu_read_lock();
+	dev = dev_get_by_index_rcu(net, ifindex);
+	if (dev && dsa_user_dev_check(dev)) {
+		dp = dsa_port_from_netdev(dev);
+		if (!IS_ERR(dp) && dp->ds &&
+		    !dp->ds->untag_vlan_aware_bridge_pvid)
+			keep = true;
+	}
+	rcu_read_unlock();
+	return keep;
+#else
+	return false;
+#endif
+}
+
+static int nf_flow_rule_match(struct net *net, struct nf_flow_match *match,
 			      const struct flow_offload_tuple *tuple,
 			      struct dst_entry *other_dst)
 {
@@ -111,6 +146,7 @@ static int nf_flow_rule_match(struct nf_flow_match *match,
 	struct nf_flow_key *key = &match->key;
 	struct ip_tunnel_info *tun_info;
 	bool vlan_encap = false;
+	bool keep_in_vlan;
 
 	NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_META, meta);
 	NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_CONTROL, control);
@@ -125,15 +161,17 @@ static int nf_flow_rule_match(struct nf_flow_match *match,
 		nf_flow_rule_lwt_match(match, tun_info);
 	}
 
-	if (tuple->xmit_type == FLOW_OFFLOAD_XMIT_TC)
-		key->meta.ingress_ifindex = tuple->tc.iifidx;
-	else
-		key->meta.ingress_ifindex = tuple->iifidx;
+	key->meta.ingress_ifindex = nf_flow_tuple_iifidx(tuple);
 
 	mask->meta.ingress_ifindex = 0xffffffff;
 
-	if (tuple->encap_num > 0 && !(tuple->in_vlan_ingress & BIT(0)) &&
-	    tuple->encap[0].proto == htons(ETH_P_8021Q)) {
+	keep_in_vlan = tuple->in_vlan_ingress &&
+		       nf_flow_dsa_keeps_ingress_vlan(net,
+						      key->meta.ingress_ifindex);
+
+	if (tuple->encap_num > 0 &&
+	    (keep_in_vlan || !(tuple->in_vlan_ingress & BIT(0))) &&
+	    eth_type_vlan(tuple->encap[0].proto)) {
 		NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_VLAN, vlan);
 		match->dissector.used_keys |= BIT_ULL(FLOW_DISSECTOR_KEY_VLAN);
 		nf_flow_rule_vlan_match(&key->vlan, &mask->vlan,
@@ -142,8 +180,9 @@ static int nf_flow_rule_match(struct nf_flow_match *match,
 		vlan_encap = true;
 	}
 
-	if (tuple->encap_num > 1 && !(tuple->in_vlan_ingress & BIT(1)) &&
-	    tuple->encap[1].proto == htons(ETH_P_8021Q)) {
+	if (tuple->encap_num > 1 &&
+	    (keep_in_vlan || !(tuple->in_vlan_ingress & BIT(1))) &&
+	    eth_type_vlan(tuple->encap[1].proto)) {
 		if (vlan_encap) {
 			NF_FLOW_DISSECTOR(match, FLOW_DISSECTOR_KEY_CVLAN,
 					  cvlan);
@@ -750,6 +789,7 @@ nf_flow_rule_route_common(struct net *net, const struct flow_offload *flow,
 {
 	const struct flow_offload_tuple *other_tuple;
 	const struct flow_offload_tuple *tuple;
+	bool keep_in_vlan, keep_out_vlan;
 	int i;
 
 	if (flow_offload_decap_tunnel(flow, dir, flow_rule) < 0 ||
@@ -761,43 +801,52 @@ nf_flow_rule_route_common(struct net *net, const struct flow_offload *flow,
 		return -1;
 
 	tuple = &flow->tuplehash[dir].tuple;
+	keep_in_vlan = tuple->in_vlan_ingress &&
+		       nf_flow_dsa_keeps_ingress_vlan(net,
+						      nf_flow_tuple_iifidx(tuple));
 
 	for (i = 0; i < tuple->encap_num; i++) {
 		struct flow_action_entry *entry;
 
-		if (tuple->in_vlan_ingress & BIT(i))
+		if (!keep_in_vlan && (tuple->in_vlan_ingress & BIT(i)))
 			continue;
 
-		if (tuple->encap[i].proto == htons(ETH_P_8021Q)) {
+		if (eth_type_vlan(tuple->encap[i].proto)) {
 			entry = flow_action_entry_next(flow_rule);
 			if (!entry)
-				return -1;
+				return -E2BIG;
 			entry->id = FLOW_ACTION_VLAN_POP;
 		}
 	}
 
 	other_tuple = &flow->tuplehash[!dir].tuple;
+	keep_out_vlan = other_tuple->in_vlan_ingress &&
+			nf_flow_dsa_keeps_ingress_vlan(net,
+						       nf_flow_tuple_iifidx(other_tuple));
 
 	for (i = 0; i < other_tuple->encap_num; i++) {
 		struct flow_action_entry *entry;
+		__be16 enc_proto = other_tuple->encap[i].proto;
 
-		if (other_tuple->in_vlan_ingress & BIT(i))
+		if (!keep_out_vlan && (other_tuple->in_vlan_ingress & BIT(i)))
 			continue;
+
+		if (enc_proto != htons(ETH_P_PPP_SES) &&
+		    !eth_type_vlan(enc_proto))
+			return -EOPNOTSUPP;
 
 		entry = flow_action_entry_next(flow_rule);
 		if (!entry)
-			return -1;
+			return -E2BIG;
 
-		switch (other_tuple->encap[i].proto) {
-		case htons(ETH_P_PPP_SES):
+		if (enc_proto == htons(ETH_P_PPP_SES)) {
 			entry->id = FLOW_ACTION_PPPOE_PUSH;
 			entry->pppoe.sid = other_tuple->encap[i].id;
-			break;
-		case htons(ETH_P_8021Q):
+		} else {
 			entry->id = FLOW_ACTION_VLAN_PUSH;
 			entry->vlan.vid = other_tuple->encap[i].id;
-			entry->vlan.proto = other_tuple->encap[i].proto;
-			break;
+			entry->vlan.proto = enc_proto;
+			entry->vlan.prio = other_tuple->encap_pcp[i];
 		}
 	}
 
@@ -959,7 +1008,7 @@ nf_flow_offload_rule_alloc(struct net *net,
 	if (other_tuple->xmit_type == FLOW_OFFLOAD_XMIT_NEIGH)
 		other_dst = other_tuple->dst_cache;
 
-	err = nf_flow_rule_match(&flow_rule->match, tuple, other_dst);
+	err = nf_flow_rule_match(net, &flow_rule->match, tuple, other_dst);
 	if (err < 0) {
 		strscpy(result->reason, "cannot construct hardware match",
 			sizeof(result->reason));
