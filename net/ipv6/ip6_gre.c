@@ -1403,6 +1403,88 @@ static const struct header_ops ip6gre_header_ops = {
 	.create	= ip6gre_header,
 };
 
+static int ip6gre_fill_forward_path(struct net_device_path_ctx *ctx,
+				    struct net_device_path *path)
+{
+	struct ip6_tnl *t = netdev_priv(ctx->dev);
+	__be16 o_flags, i_flags;
+	struct dst_entry *dst;
+	struct flowi6 fl6;
+	u8 hoplimit;
+	int err;
+
+	if (ctx->ether_type != htons(ETH_P_IP) &&
+	    ctx->ether_type != htons(ETH_P_IPV6))
+		return -EOPNOTSUPP;
+
+	if (!(t->parms.flags & IP6_TNL_F_CAP_XMIT) ||
+	    t->parms.collect_md || ctx->dev->header_ops || t->encap_hlen)
+		return -EOPNOTSUPP;
+
+	if (t->parms.flags & (IP6_TNL_F_USE_ORIG_TCLASS |
+			      IP6_TNL_F_USE_ORIG_FLOWLABEL |
+			      IP6_TNL_F_USE_ORIG_FWMARK |
+			      IP6_TNL_F_RCV_DSCP_COPY))
+		return -EOPNOTSUPP;
+
+	if (!(t->parms.flags & IP6_TNL_F_IGN_ENCAP_LIMIT) &&
+	    t->parms.encap_limit != 0)
+		return -EOPNOTSUPP;
+
+	if (!ip_tunnel_flags_is_be16_compat(t->parms.o_flags) ||
+	    !ip_tunnel_flags_is_be16_compat(t->parms.i_flags))
+		return -EOPNOTSUPP;
+
+	o_flags = gre_tnl_flags_to_gre_flags(t->parms.o_flags);
+	i_flags = gre_tnl_flags_to_gre_flags(t->parms.i_flags);
+	if ((o_flags & ~GRE_KEY) || (i_flags & ~GRE_KEY))
+		return -EOPNOTSUPP;
+
+	memcpy(&fl6, &t->fl.u.ip6, sizeof(fl6));
+	if (ipv6_addr_any(&fl6.saddr) || ipv6_addr_any(&fl6.daddr) ||
+	    ipv6_addr_is_multicast(&fl6.daddr))
+		return -EOPNOTSUPP;
+
+	fl6.flowi6_mark = t->parms.fwmark;
+	fl6.flowi6_proto = IPPROTO_GRE;
+
+	dst = ip6_route_output(dev_net(ctx->dev), NULL, &fl6);
+	err = dst->error;
+	if (err || dst->dev == ctx->dev) {
+		dst_release(dst);
+		return err ?: -ELOOP;
+	}
+
+	hoplimit = t->parms.hop_limit;
+	if (!hoplimit) {
+		hoplimit = ip6_dst_hoplimit(dst);
+		if (!hoplimit)
+			hoplimit = dev_net(ctx->dev)->ipv6.devconf_all->hop_limit;
+		if (!hoplimit)
+			hoplimit = 64;
+	}
+
+	path->type = DEV_PATH_TUN;
+	path->tun.src_v6 = fl6.saddr;
+	path->tun.dst_v6 = fl6.daddr;
+	path->tun.l3_proto = NFPROTO_IPV6;
+	path->tun.inner_proto = IPPROTO_GRE;
+	path->tun.tos = ip6_tclass(t->parms.flowinfo);
+	path->tun.ttl = hoplimit;
+	path->tun.label = t->parms.flowinfo & IPV6_FLOWLABEL_MASK;
+	path->tun.gre_flags = o_flags;
+	path->tun.in_gre_flags = i_flags;
+	path->tun.gre_key = (o_flags & GRE_KEY) ? t->parms.o_key : 0;
+	path->tun.in_gre_key = (i_flags & GRE_KEY) ? t->parms.i_key : 0;
+	path->tun.dst = dst;
+	path->dev = ctx->dev;
+
+	ctx->ether_type = htons(ETH_P_IPV6);
+	ctx->dev = NULL;
+
+	return 0;
+}
+
 static const struct net_device_ops ip6gre_netdev_ops = {
 	.ndo_init		= ip6gre_tunnel_init,
 	.ndo_uninit		= ip6gre_tunnel_uninit,
@@ -1410,6 +1492,7 @@ static const struct net_device_ops ip6gre_netdev_ops = {
 	.ndo_siocdevprivate	= ip6gre_tunnel_siocdevprivate,
 	.ndo_change_mtu		= ip6_tnl_change_mtu,
 	.ndo_get_iflink		= ip6_tnl_get_iflink,
+	.ndo_fill_forward_path	= ip6gre_fill_forward_path,
 };
 
 static void ip6gre_dev_free(struct net_device *dev)

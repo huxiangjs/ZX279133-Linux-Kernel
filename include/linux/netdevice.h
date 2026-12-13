@@ -892,6 +892,8 @@ enum net_device_path_type {
 	DEV_PATH_IEEE80211,
 };
 
+struct flowi;
+
 struct net_device_path {
 	enum net_device_path_type	type;
 	const struct net_device		*dev;
@@ -911,8 +913,15 @@ struct net_device_path {
 				struct in_addr	dst_v4;
 				struct in6_addr	dst_v6;
 			};
-
+			__be32	label;
+			__be32	gre_key;
+			__be32	in_gre_key;
+			__be16	gre_flags;
+			__be16	in_gre_flags;
+			u8	l3_proto;
 			u8	inner_proto;
+			u8	tos;
+			u8	ttl;
 		} tun;
 		struct {
 			enum {
@@ -957,6 +966,8 @@ struct net_device_path_ctx {
 		__be16		proto;
 	} vlan[NET_DEVICE_PATH_VLAN_MAX];
 
+	const struct dst_entry	*dst;
+	const struct flowi	*fl;
 	bool			ieee80211;
 };
 

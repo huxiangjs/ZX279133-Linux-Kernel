@@ -1842,42 +1842,88 @@ static int ip6_tnl_fill_forward_path(struct net_device_path_ctx *ctx,
 	struct ip6_tnl *t = netdev_priv(ctx->dev);
 	struct dst_entry *dst;
 	struct flowi6 fl6;
+	u8 inner_proto;
+	u8 hoplimit;
 	int err;
 
-	if (ctx->ether_type != cpu_to_be16(ETH_P_IPV6))
+	switch (ctx->ether_type) {
+	case htons(ETH_P_IP):
+		if (!(t->parms.flags & IP6_TNL_F_CAP_XMIT) ||
+		    (t->parms.proto != IPPROTO_IPIP && t->parms.proto != 0))
+			return -EOPNOTSUPP;
+		inner_proto = IPPROTO_IPIP;
+		break;
+	case htons(ETH_P_IPV6):
+		if (!(t->parms.flags & IP6_TNL_F_CAP_XMIT) ||
+		    (t->parms.proto != IPPROTO_IPV6 && t->parms.proto != 0))
+			return -EOPNOTSUPP;
+		inner_proto = IPPROTO_IPV6;
+		break;
+	default:
 		return -EOPNOTSUPP;
+	}
 
 	if (t->parms.flags & (IP6_TNL_F_USE_ORIG_TCLASS |
 			      IP6_TNL_F_USE_ORIG_FLOWLABEL |
-			      IP6_TNL_F_USE_ORIG_FWMARK))
+			      IP6_TNL_F_USE_ORIG_FWMARK |
+			      IP6_TNL_F_RCV_DSCP_COPY))
 		return -EOPNOTSUPP;
 
-	if (t->parms.collect_md)
+	if (t->parms.collect_md || t->encap_hlen || t->tun_hlen)
 		return -EOPNOTSUPP;
 
-	if (!(t->parms.flags & IP6_TNL_F_IGN_ENCAP_LIMIT))
+	/* Only fixed 40B outer IPv6 header (no 8B Encap Limit DestOpt hdr). */
+	if (!(t->parms.flags & IP6_TNL_F_IGN_ENCAP_LIMIT) &&
+	    t->parms.encap_limit != 0)
 		return -EOPNOTSUPP;
 
 	memcpy(&fl6, &t->fl.u.ip6, sizeof(fl6));
-	fl6.flowi6_mark = t->parms.fwmark;
-	fl6.flowi6_proto = 0;
+	if (ipv6_addr_any(&fl6.daddr) && inner_proto == IPPROTO_IPIP &&
+	    ctx->dst && ctx->dst->ops->family == AF_INET) {
+		const struct rtable *rt = (const struct rtable *)ctx->dst;
 
-	dst = ip6_route_output(dev_net(ctx->dev), NULL, &fl6);
-	if (!dst->error) {
-		path->type = DEV_PATH_TUN;
-		path->tun.src_v6 = fl6.saddr;
-		path->tun.dst_v6 = fl6.daddr;
-		path->tun.inner_proto = IPPROTO_IPV6;
-		path->tun.dst = dst;
-		path->dev = ctx->dev;
-		ctx->dev = dst->dev;
+		if (rt->rt_gw_family == AF_INET6)
+			fl6.daddr = rt->rt_gw6;
 	}
 
-	err = dst->error;
-	if (err)
-		dst_release(dst);
+	if (ipv6_addr_any(&fl6.saddr) || ipv6_addr_any(&fl6.daddr) ||
+	    ipv6_addr_is_multicast(&fl6.daddr))
+		return -EOPNOTSUPP;
 
-	return err;
+	fl6.flowi6_mark = t->parms.fwmark;
+	fl6.flowi6_proto = inner_proto;
+
+	dst = ip6_route_output(dev_net(ctx->dev), NULL, &fl6);
+	err = dst->error;
+	if (err || dst->dev == ctx->dev) {
+		dst_release(dst);
+		return err ?: -ELOOP;
+	}
+
+	hoplimit = t->parms.hop_limit;
+	if (!hoplimit) {
+		hoplimit = ip6_dst_hoplimit(dst);
+		if (!hoplimit)
+			hoplimit = dev_net(ctx->dev)->ipv6.devconf_all->hop_limit;
+		if (!hoplimit)
+			hoplimit = 64;
+	}
+
+	path->type = DEV_PATH_TUN;
+	path->tun.src_v6 = fl6.saddr;
+	path->tun.dst_v6 = fl6.daddr;
+	path->tun.l3_proto = NFPROTO_IPV6;
+	path->tun.inner_proto = inner_proto;
+	path->tun.tos = ip6_tclass(t->parms.flowinfo);
+	path->tun.ttl = hoplimit;
+	path->tun.label = t->parms.flowinfo & IPV6_FLOWLABEL_MASK;
+	path->tun.dst = dst;
+	path->dev = ctx->dev;
+
+	ctx->ether_type = htons(ETH_P_IPV6);
+	ctx->dev = NULL;
+
+	return 0;
 }
 
 static const struct net_device_ops ip6_tnl_netdev_ops = {

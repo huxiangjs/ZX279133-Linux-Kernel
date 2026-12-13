@@ -744,12 +744,54 @@ static int xfrmi_get_iflink(const struct net_device *dev)
 	return READ_ONCE(xi->p.link);
 }
 
+static int xfrmi_fill_forward_path(struct net_device_path_ctx *ctx,
+				   struct net_device_path *path)
+{
+	struct xfrm_if *xi = netdev_priv(ctx->dev);
+	struct dst_entry *dst;
+	struct flowi fl;
+
+	if (xi->p.collect_md || !ctx->dst || !ctx->fl)
+		return -EOPNOTSUPP;
+
+	if (ctx->ether_type != htons(ETH_P_IP) &&
+	    ctx->ether_type != htons(ETH_P_IPV6))
+		return -EOPNOTSUPP;
+
+	fl = *ctx->fl;
+	fl.flowi_oif = xi->p.link;
+
+	if (!dst_hold_safe((struct dst_entry *)ctx->dst))
+		return -ENOENT;
+
+	dst = xfrm_lookup_with_ifid(xi->net, (struct dst_entry *)ctx->dst,
+				    &fl, NULL, 0, xi->p.if_id);
+	if (IS_ERR(dst))
+		return PTR_ERR(dst);
+
+	if (!dst->xfrm || dst->xfrm->if_id != xi->p.if_id ||
+	    dst->dev == ctx->dev) {
+		dst_release(dst);
+		return -EOPNOTSUPP;
+	}
+
+	path->type = DEV_PATH_TUN;
+	path->tun.dst = dst;
+	path->tun.l3_proto = NFPROTO_UNSPEC;
+	path->dev = ctx->dev;
+
+	ctx->dev = NULL;
+
+	return 0;
+}
+
 static const struct net_device_ops xfrmi_netdev_ops = {
 	.ndo_init	= xfrmi_dev_init,
 	.ndo_uninit	= xfrmi_dev_uninit,
 	.ndo_start_xmit = xfrmi_xmit,
 	.ndo_get_stats64 = dev_get_tstats64,
 	.ndo_get_iflink = xfrmi_get_iflink,
+	.ndo_fill_forward_path = xfrmi_fill_forward_path,
 };
 
 static void xfrmi_dev_setup(struct net_device *dev)

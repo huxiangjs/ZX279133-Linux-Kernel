@@ -981,6 +981,80 @@ static int ipgre_close(struct net_device *dev)
 }
 #endif
 
+static int ipgre_fill_forward_path(struct net_device_path_ctx *ctx,
+				   struct net_device_path *path)
+{
+	struct ip_tunnel *tunnel = netdev_priv(ctx->dev);
+	const struct iphdr *tiph = &tunnel->parms.iph;
+	__be16 o_flags, i_flags;
+	struct flowi4 fl4;
+	struct rtable *rt;
+	u8 ttl;
+
+	if (ctx->ether_type != htons(ETH_P_IP) &&
+	    ctx->ether_type != htons(ETH_P_IPV6))
+		return -EOPNOTSUPP;
+
+	if (tunnel->collect_md || ctx->dev->header_ops ||
+	    tunnel->encap.type != TUNNEL_ENCAP_NONE || (tiph->tos & 0x1))
+		return -EOPNOTSUPP;
+
+	if (!tiph->daddr || ipv4_is_multicast(tiph->daddr) ||
+	    ipv4_is_lbcast(tiph->daddr))
+		return -EOPNOTSUPP;
+
+	if (!ip_tunnel_flags_is_be16_compat(tunnel->parms.o_flags) ||
+	    !ip_tunnel_flags_is_be16_compat(tunnel->parms.i_flags))
+		return -EOPNOTSUPP;
+
+	o_flags = gre_tnl_flags_to_gre_flags(tunnel->parms.o_flags);
+	i_flags = gre_tnl_flags_to_gre_flags(tunnel->parms.i_flags);
+	if ((o_flags & ~GRE_KEY) || (i_flags & ~GRE_KEY))
+		return -EOPNOTSUPP;
+
+	flowi4_init_output(&fl4, tunnel->parms.link, tunnel->fwmark,
+			   ip4h_dscp(tiph), RT_SCOPE_UNIVERSE,
+			   IPPROTO_GRE, 0, tiph->daddr, tiph->saddr, 0, 0,
+			   sock_net_uid(dev_net(ctx->dev), NULL));
+	fl4.fl4_gre_key = tunnel->parms.o_key;
+
+	rt = ip_route_output_key(dev_net(ctx->dev), &fl4);
+	if (IS_ERR(rt))
+		return PTR_ERR(rt);
+
+	if (rt->dst.error || !fl4.saddr ||
+	    (rt->rt_type != RTN_UNICAST && rt->rt_type != RTN_LOCAL) ||
+	    rt->dst.dev == ctx->dev) {
+		int err = rt->dst.error ?: -EOPNOTSUPP;
+
+		ip_rt_put(rt);
+		return err;
+	}
+
+	ttl = tiph->ttl ?: ip4_dst_hoplimit(&rt->dst);
+	if (!ttl)
+		ttl = 64;
+
+	path->type = DEV_PATH_TUN;
+	path->tun.src_v4.s_addr = fl4.saddr;
+	path->tun.dst_v4.s_addr = fl4.daddr;
+	path->tun.l3_proto = NFPROTO_IPV4;
+	path->tun.inner_proto = IPPROTO_GRE;
+	path->tun.tos = tiph->tos;
+	path->tun.ttl = ttl;
+	path->tun.gre_flags = o_flags;
+	path->tun.in_gre_flags = i_flags;
+	path->tun.gre_key = (o_flags & GRE_KEY) ? tunnel->parms.o_key : 0;
+	path->tun.in_gre_key = (i_flags & GRE_KEY) ? tunnel->parms.i_key : 0;
+	path->tun.dst = &rt->dst;
+	path->dev = ctx->dev;
+
+	ctx->ether_type = htons(ETH_P_IP);
+	ctx->dev = NULL;
+
+	return 0;
+}
+
 static const struct net_device_ops ipgre_netdev_ops = {
 	.ndo_init		= ipgre_tunnel_init,
 	.ndo_uninit		= ip_tunnel_uninit,
@@ -994,6 +1068,7 @@ static const struct net_device_ops ipgre_netdev_ops = {
 	.ndo_get_stats64	= dev_get_tstats64,
 	.ndo_get_iflink		= ip_tunnel_get_iflink,
 	.ndo_tunnel_ctl		= ipgre_tunnel_ctl,
+	.ndo_fill_forward_path	= ipgre_fill_forward_path,
 };
 
 #define GRE_FEATURES (NETIF_F_SG |		\

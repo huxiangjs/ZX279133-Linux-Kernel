@@ -1394,6 +1394,82 @@ ipip6_tunnel_siocdevprivate(struct net_device *dev, struct ifreq *ifr,
 	}
 }
 
+static int sit_fill_forward_path(struct net_device_path_ctx *ctx,
+				 struct net_device_path *path)
+{
+	struct ip_tunnel *tunnel = netdev_priv(ctx->dev);
+	const struct iphdr *tiph = &tunnel->parms.iph;
+	struct flowi4 fl4;
+	struct rtable *rt;
+	__be32 daddr;
+	u8 ttl;
+
+	if (ctx->ether_type != htons(ETH_P_IPV6))
+		return -EOPNOTSUPP;
+
+	if ((ctx->dev->priv_flags & IFF_ISATAP) || tunnel->collect_md ||
+	    tunnel->hlen != 0 || (tiph->tos & 0x1))
+		return -EOPNOTSUPP;
+
+	daddr = tiph->daddr;
+	if (!daddr) {
+		if (!ctx->fl)
+			return -EOPNOTSUPP;
+
+		rcu_read_lock();
+		daddr = try_6rd(tunnel, &ctx->fl->u.ip6.daddr);
+		if (!daddr && ctx->dst && ctx->dst->ops->family == AF_INET6) {
+			const struct rt6_info *rt6 =
+				(const struct rt6_info *)ctx->dst;
+			const struct in6_addr *gw6 =
+				rt6_nexthop(rt6, &ctx->fl->u.ip6.daddr);
+
+			if (ipv6_addr_type(gw6) & IPV6_ADDR_COMPATv4)
+				daddr = gw6->s6_addr32[3];
+		}
+		rcu_read_unlock();
+	}
+
+	if (!daddr || ipv4_is_multicast(daddr) || ipv4_is_lbcast(daddr))
+		return -EOPNOTSUPP;
+
+	flowi4_init_output(&fl4, tunnel->parms.link, tunnel->fwmark,
+			   tiph->tos & INET_DSCP_MASK, RT_SCOPE_UNIVERSE,
+			   IPPROTO_IPV6, 0, daddr, tiph->saddr, 0, 0,
+			   sock_net_uid(dev_net(ctx->dev), NULL));
+	rt = ip_route_output_key(dev_net(ctx->dev), &fl4);
+	if (IS_ERR(rt))
+		return PTR_ERR(rt);
+
+	if (rt->dst.error || !fl4.saddr ||
+	    (rt->rt_type != RTN_UNICAST && rt->rt_type != RTN_LOCAL) ||
+	    rt->dst.dev == ctx->dev) {
+		int err = rt->dst.error ?: -EOPNOTSUPP;
+
+		ip_rt_put(rt);
+		return err;
+	}
+
+	ttl = tiph->ttl ?: ip4_dst_hoplimit(&rt->dst);
+	if (!ttl)
+		ttl = 64;
+
+	path->type = DEV_PATH_TUN;
+	path->tun.src_v4.s_addr = fl4.saddr;
+	path->tun.dst_v4.s_addr = fl4.daddr;
+	path->tun.l3_proto = NFPROTO_IPV4;
+	path->tun.inner_proto = IPPROTO_IPV6;
+	path->tun.tos = tiph->tos;
+	path->tun.ttl = ttl;
+	path->tun.dst = &rt->dst;
+	path->dev = ctx->dev;
+
+	ctx->ether_type = htons(ETH_P_IP);
+	ctx->dev = NULL;
+
+	return 0;
+}
+
 static const struct net_device_ops ipip6_netdev_ops = {
 	.ndo_init	= ipip6_tunnel_init,
 	.ndo_uninit	= ipip6_tunnel_uninit,
@@ -1401,6 +1477,7 @@ static const struct net_device_ops ipip6_netdev_ops = {
 	.ndo_siocdevprivate = ipip6_tunnel_siocdevprivate,
 	.ndo_get_iflink = ip_tunnel_get_iflink,
 	.ndo_tunnel_ctl = ipip6_tunnel_ctl,
+	.ndo_fill_forward_path = sit_fill_forward_path,
 };
 
 static void ipip6_dev_free(struct net_device *dev)

@@ -233,10 +233,25 @@ err:
 	return ret;
 }
 
+static int wg_fill_forward_path(struct net_device_path_ctx *ctx,
+				struct net_device_path *path)
+{
+	if (ctx->ether_type != htons(ETH_P_IP) &&
+	    ctx->ether_type != htons(ETH_P_IPV6))
+		return -EOPNOTSUPP;
+
+	path->type = DEV_PATH_ETHERNET;
+	path->dev = ctx->dev;
+	ctx->dev = NULL;
+
+	return 0;
+}
+
 static const struct net_device_ops netdev_ops = {
 	.ndo_open		= wg_open,
 	.ndo_stop		= wg_stop,
 	.ndo_start_xmit		= wg_xmit,
+	.ndo_fill_forward_path	= wg_fill_forward_path,
 };
 
 static void wg_destruct(struct net_device *dev)

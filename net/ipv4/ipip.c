@@ -358,31 +358,53 @@ static int ipip_fill_forward_path(struct net_device_path_ctx *ctx,
 {
 	struct ip_tunnel *tunnel = netdev_priv(ctx->dev);
 	const struct iphdr *tiph = &tunnel->parms.iph;
+	struct flowi4 fl4;
 	struct rtable *rt;
+	u8 ttl;
 
-	if (ctx->ether_type != cpu_to_be16(ETH_P_IP))
+	if (ctx->ether_type != htons(ETH_P_IP))
 		return -EOPNOTSUPP;
 
-	if (tunnel->collect_md)
+	if (tunnel->collect_md || tunnel->hlen != 0)
 		return -EOPNOTSUPP;
 
-	if (tunnel->parms.iph.tos & 0x1)
+	if ((tiph->tos & 0x1) || !tiph->daddr ||
+	    ipv4_is_multicast(tiph->daddr) || ipv4_is_lbcast(tiph->daddr))
 		return -EOPNOTSUPP;
 
-	rt = ip_route_output(dev_net(ctx->dev), tiph->daddr, tiph->saddr,
-			     inet_dsfield_to_dscp(tiph->tos),
-			     tunnel->parms.link, RT_SCOPE_UNIVERSE);
+	flowi4_init_output(&fl4, tunnel->parms.link, tunnel->fwmark,
+			   tiph->tos & INET_DSCP_MASK, RT_SCOPE_UNIVERSE,
+			   IPPROTO_IPIP, 0, tiph->daddr, tiph->saddr, 0, 0,
+			   sock_net_uid(dev_net(ctx->dev), NULL));
+	rt = ip_route_output_key(dev_net(ctx->dev), &fl4);
 	if (IS_ERR(rt))
 		return PTR_ERR(rt);
 
+	if (rt->dst.error || !fl4.saddr ||
+	    (rt->rt_type != RTN_UNICAST && rt->rt_type != RTN_LOCAL) ||
+	    rt->dst.dev == ctx->dev) {
+		int err = rt->dst.error ?: -EOPNOTSUPP;
+
+		ip_rt_put(rt);
+		return err;
+	}
+
+	ttl = tiph->ttl ?: ip4_dst_hoplimit(&rt->dst);
+	if (!ttl)
+		ttl = 64;
+
 	path->type = DEV_PATH_TUN;
-	path->tun.src_v4.s_addr = tiph->saddr;
-	path->tun.dst_v4.s_addr = tiph->daddr;
+	path->tun.src_v4.s_addr = fl4.saddr;
+	path->tun.dst_v4.s_addr = fl4.daddr;
+	path->tun.l3_proto = NFPROTO_IPV4;
 	path->tun.inner_proto = IPPROTO_IPIP;
+	path->tun.tos = tiph->tos;
+	path->tun.ttl = ttl;
 	path->tun.dst = &rt->dst;
 	path->dev = ctx->dev;
 
-	ctx->dev = rt->dst.dev;
+	ctx->ether_type = htons(ETH_P_IP);
+	ctx->dev = NULL;
 
 	return 0;
 }
