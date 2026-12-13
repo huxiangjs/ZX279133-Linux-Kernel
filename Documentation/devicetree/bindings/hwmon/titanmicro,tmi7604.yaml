@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/hwmon/titanmicro,tmi7604.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Titan Micro TMI7604 4-Port IEEE 802.3af/at PoE PSE monitor
+
+maintainers:
+  - cnjn <1779895255@qq.com>
+
+description:
+  Read-only hardware monitoring binding for the Titan Micro TMI7604 4-port
+  PoE+ Power Sourcing Equipment controller accessed over I2C.
+
+properties:
+  compatible:
+    const: titanmicro,tmi7604
+
+  reg:
+    maxItems: 1
+
+  titanmicro,port-mapping:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 4
+    maxItems: 4
+    items:
+      minimum: 0
+      maximum: 3
+    description:
+      Mapping from logical chassis ports (lan1..lan4) to physical TMI7604
+      channels 0..3. Defaults to <3 2 0 1> when omitted.
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        pse@50 {
+            compatible = "titanmicro,tmi7604";
+            reg = <0x50>;
+            titanmicro,port-mapping = <3 2 0 1>;
+        };
+    };
+...
