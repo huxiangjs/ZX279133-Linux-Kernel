@@ -5,15 +5,18 @@
  * Copyright © 2011, Picochip.
  */
 
+#include <linux/bitops.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
 #include <linux/kernel.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/regmap.h>
 #include <linux/reset.h>
 
 #include "denali.h"
@@ -61,7 +64,44 @@ static const struct denali_dt_data denali_uniphier_v5b_data = {
 	.ecc_caps = &denali_uniphier_v5b_ecc_caps,
 };
 
+/* ZTE ZX279133/ZX279132 Denali supports 4-bit and 8-bit BCH per 512-byte step. */
+NAND_ECC_CAPS_SINGLE(denali_zte_zx279133_ecc_caps, denali_calc_ecc_bytes,
+		     512, 4, 8);
+static const struct denali_dt_data denali_zte_zx279133_data = {
+	.caps = DENALI_CAP_HW_ECC_FIXUP | DENALI_CAP_NO_DMA |
+		DENALI_CAP_ZTE_AUTO_ECC,
+	.oob_skip_bytes = 2,
+	.ecc_caps = &denali_zte_zx279133_ecc_caps,
+};
+
+static void denali_dt_read_zte_strap_ecc(struct denali_controller *denali)
+{
+	struct regmap *boot_ctrl;
+	u32 mask, val, mode;
+
+	if (of_property_read_u32(denali->dev->of_node,
+				 "nand-ecc-strength-mask", &mask) || !mask)
+		return;
+
+	boot_ctrl = syscon_regmap_lookup_by_compatible("zxic,boot-ctrl");
+	if (IS_ERR(boot_ctrl))
+		return;
+
+	if (regmap_read(boot_ctrl, 0, &val))
+		return;
+
+	mode = (val & mask) >> __ffs(mask);
+	if (mode == 0)
+		denali->strap_ecc_strength = 4;
+	else if (mode == 1)
+		denali->strap_ecc_strength = 8;
+}
+
 static const struct of_device_id denali_nand_dt_ids[] = {
+	{
+		.compatible = "zxic,zx-denali-nand",
+		.data = &denali_zte_zx279133_data,
+	},
 	{
 		.compatible = "altr,socfpga-denali-nand",
 		.data = &denali_socfpga_data,
@@ -82,12 +122,37 @@ static int denali_dt_chip_init(struct denali_controller *denali,
 			       struct device_node *chip_np)
 {
 	struct denali_chip *dchip;
-	u32 bank;
+	struct device_node *flash_np = chip_np;
+	bool direct_partitions = of_device_is_compatible(chip_np,
+						"fixed-partitions");
+	u32 bank, max_banks;
 	int nsels, i, ret;
 
+	if (of_device_is_compatible(chip_np, "dynamic-partitions")) {
+		if (!(denali->caps & DENALI_CAP_READ_ONLY) ||
+		    of_property_read_u32(denali->dev->of_node, "max-banks",
+					 &max_banks) || max_banks != 1 ||
+		    of_property_present(chip_np, "reg"))
+			return -EINVAL;
+		direct_partitions = true;
+	}
+
 	nsels = of_property_count_u32_elems(chip_np, "reg");
-	if (nsels < 0)
+	if (nsels < 0 && direct_partitions) {
+		/*
+		 * Some bootloader FDTs place the fixed-partitions node directly
+		 * below the Denali controller. The controller describes one NAND
+		 * bank; keep that proven FDT layout and attach the partition parser
+		 * to the controller node instead of treating "partitions" as a
+		 * chip-select node.
+		 */
+		nsels = 1;
+		flash_np = denali->dev->of_node;
+	} else if (nsels < 0) {
 		return nsels;
+	}
+	if (!nsels)
+		return -EINVAL;
 
 	dchip = devm_kzalloc(denali->dev, struct_size(dchip, sels, nsels),
 			     GFP_KERNEL);
@@ -97,16 +162,55 @@ static int denali_dt_chip_init(struct denali_controller *denali,
 	dchip->nsels = nsels;
 
 	for (i = 0; i < nsels; i++) {
-		ret = of_property_read_u32_index(chip_np, "reg", i, &bank);
-		if (ret)
-			return ret;
+		if (direct_partitions && flash_np != chip_np) {
+			if (i)
+				return -EINVAL;
+			bank = 0;
+		} else {
+			ret = of_property_read_u32_index(chip_np, "reg", i, &bank);
+			if (ret)
+				return ret;
+		}
 
 		dchip->sels[i].bank = bank;
-
-		nand_set_flash_node(&dchip->chip, chip_np);
 	}
 
+	nand_set_flash_node(&dchip->chip, flash_np);
+	if (direct_partitions && flash_np != chip_np)
+		dev_info(denali->dev,
+			 "using controller partition table with NAND bank 0\n");
+
 	return denali_chip_init(denali, dchip);
+}
+
+static int denali_dt_boot_mode_matches(struct device *dev)
+{
+#if IS_ENABLED(CONFIG_MFD_SYSCON)
+	u32 mask, match, val;
+	struct regmap *boot_ctrl;
+	int ret;
+
+	if (of_property_read_u32(dev->of_node, "zte,boot-mode-mask", &mask))
+		return 0;
+
+	ret = of_property_read_u32(dev->of_node, "zte,boot-mode-match",
+				   &match);
+	if (ret)
+		return dev_err_probe(dev, ret, "missing zte,boot-mode-match\n");
+
+	boot_ctrl = syscon_regmap_lookup_by_compatible("zxic,boot-ctrl");
+	if (IS_ERR(boot_ctrl))
+		return dev_err_probe(dev, PTR_ERR(boot_ctrl),
+				     "failed to get boot-ctrl syscon\n");
+
+	ret = regmap_read(boot_ctrl, 0, &val);
+	if (ret)
+		return ret;
+
+	if ((val & mask) != (match & mask))
+		return -ENODEV;
+#endif
+	return 0;
 }
 
 static int denali_dt_probe(struct platform_device *pdev)
@@ -116,6 +220,10 @@ static int denali_dt_probe(struct platform_device *pdev)
 	const struct denali_dt_data *data;
 	struct denali_controller *denali;
 	int ret;
+
+	ret = denali_dt_boot_mode_matches(dev);
+	if (ret)
+		return ret;
 
 	dt = devm_kzalloc(dev, sizeof(*dt), GFP_KERNEL);
 	if (!dt)
@@ -131,7 +239,15 @@ static int denali_dt_probe(struct platform_device *pdev)
 	denali->oob_skip_bytes = data->oob_skip_bytes;
 	denali->ecc_caps = data->ecc_caps;
 
+	if (of_machine_is_compatible("zte,133") &&
+	    of_device_is_compatible(dev->of_node, "zxic,zx-denali-nand") &&
+	    of_property_read_bool(dev->of_node, "bbt-use-ram"))
+		denali->caps |= DENALI_CAP_READ_ONLY;
+
 	denali->dev = dev;
+	if (denali->caps & DENALI_CAP_ZTE_AUTO_ECC)
+		denali_dt_read_zte_strap_ecc(denali);
+
 	denali->irq = platform_get_irq(pdev, 0);
 	if (denali->irq < 0)
 		return denali->irq;

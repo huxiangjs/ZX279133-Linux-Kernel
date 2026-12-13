@@ -379,6 +379,11 @@ struct denali_controller {
 	unsigned int revision;
 	unsigned int caps;
 	const struct nand_ecc_caps *ecc_caps;
+	u32 boot_ecc_step;
+	u32 boot_ecc_strength;
+	u32 boot_main_size;
+	u32 boot_spare_size;
+	u32 strap_ecc_strength;
 	u32 (*host_read)(struct denali_controller *denali, u32 addr);
 	void (*host_write)(struct denali_controller *denali, u32 addr,
 			   u32 data);
@@ -388,6 +393,9 @@ struct denali_controller {
 
 #define DENALI_CAP_HW_ECC_FIXUP			BIT(0)
 #define DENALI_CAP_DMA_64BIT			BIT(1)
+#define DENALI_CAP_NO_DMA			BIT(2)
+#define DENALI_CAP_READ_ONLY			BIT(3)
+#define DENALI_CAP_ZTE_AUTO_ECC			BIT(4)
 
 int denali_calc_ecc_bytes(int step_size, int strength);
 int denali_chip_init(struct denali_controller *denali,

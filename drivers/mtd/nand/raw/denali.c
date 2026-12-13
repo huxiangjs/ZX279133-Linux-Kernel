@@ -12,9 +12,13 @@
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/log2.h>
 #include <linux/module.h>
 #include <linux/mtd/mtd.h>
+#include <linux/mtd/partitions.h>
 #include <linux/mtd/rawnand.h>
+#include <linux/of.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 
@@ -360,6 +364,9 @@ static int denali_write_raw(struct nand_chip *chip, const void *buf,
 
 	if (!buf && !oob_buf)
 		return -EINVAL;
+
+	if (to_denali_controller(chip)->caps & DENALI_CAP_READ_ONLY)
+		return -EROFS;
 
 	ret = nand_prog_page_begin_op(chip, page, 0, NULL, 0);
 	if (ret)
@@ -712,6 +719,9 @@ static int denali_page_xfer(struct nand_chip *chip, void *buf, size_t size,
 {
 	struct denali_controller *denali = to_denali_controller(chip);
 
+	if (write && (denali->caps & DENALI_CAP_READ_ONLY))
+		return -EROFS;
+
 	denali_select_target(chip, chip->cur_cs);
 
 	if (denali->dma_avail)
@@ -1009,11 +1019,83 @@ static int denali_multidev_fixup(struct nand_chip *chip)
 	return 0;
 }
 
+static void denali_zte_adapt_ecc(struct denali_controller *denali,
+				 struct nand_chip *chip)
+{
+	struct mtd_info *mtd = nand_to_mtd(chip);
+	struct nand_memory_organization *memorg;
+	unsigned int step, nsteps, target_oob;
+	unsigned int chosen_strength = 0;
+	const char *source = NULL;
+	int ecc_bytes, oobavail;
+
+	/* Respect an explicit DT nand-ecc-strength override if provided. */
+	if (chip->ecc.strength)
+		return;
+
+	memorg = nanddev_get_memorg(&chip->base);
+	target_oob = mtd->oobsize;
+
+	/*
+	 * Priority 1: Match the live ECC geometry programmed by OEM U-Boot
+	 * (which must read kernel1 at boot). Also align OOB size if Linux's
+	 * generic ID table differs (e.g. Toshiba 98:da:90:15:76 HTA00 vs ETA00).
+	 */
+	if (denali->boot_ecc_strength &&
+	    denali->boot_main_size == mtd->writesize) {
+		chosen_strength = denali->boot_ecc_strength;
+		source = "bootloader";
+		if (denali->boot_spare_size >= 32 &&
+		    denali->boot_spare_size <= 1024 &&
+		    denali->boot_spare_size != mtd->oobsize)
+			target_oob = denali->boot_spare_size;
+	} else if (denali->strap_ecc_strength) {
+		/*
+		 * Priority 2: Fallback to zxic,boot-ctrl strap (0x10e10170 [21:20])
+		 * if Denali was reset before Linux probe.
+		 */
+		chosen_strength = denali->strap_ecc_strength;
+		source = "boot-ctrl strap";
+	}
+
+	if (!chosen_strength)
+		return;
+
+	step = chip->ecc.size ?: (denali->boot_ecc_step ?: 512);
+	if (!step || (mtd->writesize % step))
+		return;
+
+	nsteps = mtd->writesize / step;
+	ecc_bytes = denali_calc_ecc_bytes(step, chosen_strength);
+	oobavail = (int)target_oob - denali->oob_skip_bytes;
+	if (ecc_bytes <= 0 || oobavail <= 0 ||
+	    ecc_bytes * (int)nsteps > oobavail)
+		return;
+
+	if (target_oob != mtd->oobsize) {
+		dev_info(denali->dev,
+			 "adjusting NAND OOB size %u -> %u to match %s\n",
+			 mtd->oobsize, target_oob, source);
+		memorg->oobsize = target_oob;
+		mtd->oobsize = target_oob;
+	}
+
+	chip->ecc.size = step;
+	chip->ecc.strength = chosen_strength;
+	dev_info(denali->dev,
+		 "auto-selected %u-bit/%uB ECC from %s (strap=%u-bit, oob=%u)\n",
+		 chosen_strength, step, source,
+		 denali->strap_ecc_strength, mtd->oobsize);
+}
+
 static int denali_attach_chip(struct nand_chip *chip)
 {
 	struct denali_controller *denali = to_denali_controller(chip);
 	struct mtd_info *mtd = nand_to_mtd(chip);
 	int ret;
+
+	if (denali->caps & DENALI_CAP_ZTE_AUTO_ECC)
+		denali_zte_adapt_ecc(denali, chip);
 
 	ret = nand_ecc_choose_conf(chip, denali->ecc_caps,
 				   mtd->oobsize - denali->oob_skip_bytes);
@@ -1022,9 +1104,14 @@ static int denali_attach_chip(struct nand_chip *chip)
 		return ret;
 	}
 
-	dev_dbg(denali->dev,
-		"chosen ECC settings: step=%d, strength=%d, bytes=%d\n",
-		chip->ecc.size, chip->ecc.strength, chip->ecc.bytes);
+	if (denali->caps & DENALI_CAP_ZTE_AUTO_ECC)
+		dev_info(denali->dev,
+			 "chosen ECC settings: step=%d, strength=%d, bytes=%d\n",
+			 chip->ecc.size, chip->ecc.strength, chip->ecc.bytes);
+	else
+		dev_dbg(denali->dev,
+			"chosen ECC settings: step=%d, strength=%d, bytes=%d\n",
+			chip->ecc.size, chip->ecc.strength, chip->ecc.bytes);
 
 	ret = denali_multidev_fixup(chip);
 	if (ret)
@@ -1145,10 +1232,47 @@ static int denali_exec_instr(struct nand_chip *chip,
 	}
 }
 
+static bool denali_op_is_read_only(const struct nand_operation *op)
+{
+	unsigned int i;
+
+	for (i = 0; i < op->ninstrs; i++) {
+		const struct nand_op_instr *instr = &op->instrs[i];
+
+		if (instr->type == NAND_OP_DATA_OUT_INSTR)
+			return false;
+		if (instr->type != NAND_OP_CMD_INSTR)
+			continue;
+
+		switch (instr->ctx.cmd.opcode) {
+		case NAND_CMD_READ0:
+		case NAND_CMD_READ1:
+		case NAND_CMD_READOOB:
+		case NAND_CMD_READSTART:
+		case NAND_CMD_RNDOUT:
+		case NAND_CMD_RNDOUTSTART:
+		case NAND_CMD_READID:
+		case NAND_CMD_PARAM:
+		case NAND_CMD_STATUS:
+		case NAND_CMD_GET_FEATURES:
+		case NAND_CMD_RESET:
+			break;
+		default:
+			return false;
+		}
+	}
+
+	return true;
+}
+
 static int denali_exec_op(struct nand_chip *chip,
 			  const struct nand_operation *op, bool check_only)
 {
 	int i, ret;
+
+	if ((to_denali_controller(chip)->caps & DENALI_CAP_READ_ONLY) &&
+	    !denali_op_is_read_only(op))
+		return check_only ? -EOPNOTSUPP : -EROFS;
 
 	if (check_only)
 		return 0;
@@ -1175,6 +1299,94 @@ static const struct nand_controller_ops denali_controller_ops = {
 	.exec_op = denali_exec_op,
 	.setup_interface = denali_setup_interface,
 };
+
+/* SG359's dynamic-partitions points at two tables named by chip capacity. */
+static int denali_register_read_only(struct mtd_info *mtd)
+{
+	static const char * const of_parsers[] = { "ofpart", NULL };
+	static const char * const no_parsers[] = { NULL };
+	struct device_node *layout __free(device_node) =
+		of_get_child_by_name(mtd_get_of_node(mtd), "partitions");
+	struct device_node *table __free(device_node) = NULL;
+	struct mtd_partition *parts __free(kfree) = NULL;
+	const char *capacity, *label;
+	u32 cells, reg[2];
+	int index, count, used = 0, i;
+
+	mtd->flags &= ~MTD_WRITEABLE;
+	if (of_device_is_compatible(layout, "fixed-partitions"))
+		return mtd_device_parse_register(mtd, of_parsers, NULL, NULL, 0);
+	if (!of_device_is_compatible(layout, "dynamic-partitions"))
+		return -EINVAL;
+
+	switch (mtd->size) {
+	case SZ_128M:
+		capacity = "128MiB";
+		break;
+	case SZ_256M:
+		capacity = "256MiB";
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	index = of_property_match_string(layout, "partition-names", capacity);
+	if (index < 0)
+		return index;
+	table = of_parse_phandle(layout, "partitions", index);
+	if (!table ||
+	    of_property_read_u32(table, "#address-cells", &cells) || cells != 1 ||
+	    of_property_read_u32(table, "#size-cells", &cells) || cells != 1)
+		return -EINVAL;
+
+	count = of_get_available_child_count(table);
+	if (!count)
+		return -EINVAL;
+	parts = kcalloc(count, sizeof(*parts), GFP_KERNEL);
+	if (!parts)
+		return -ENOMEM;
+
+	for_each_available_child_of_node_scoped(table, part) {
+		u64 end;
+
+		if (of_property_count_u32_elems(part, "reg") != ARRAY_SIZE(reg) ||
+		    of_property_read_u32_array(part, "reg", reg, ARRAY_SIZE(reg)) ||
+		    of_property_read_string(part, "label", &label) || !*label)
+			return -EINVAL;
+
+		end = (u64)reg[0] + reg[1];
+		if (!reg[1] || end > mtd->size ||
+		    reg[0] % mtd->erasesize || reg[1] % mtd->erasesize)
+			return -EINVAL;
+
+		/* U-Boot's whole-device alias is not part of its partition list. */
+		if (!strcmp(label, "whole")) {
+			if (reg[0] || reg[1] != mtd->size)
+				return -EINVAL;
+			continue;
+		}
+
+		for (i = 0; i < used; i++)
+			if (!strcmp(label, parts[i].name) ||
+			    (reg[0] < parts[i].offset + parts[i].size &&
+			     parts[i].offset < end))
+				return -EINVAL;
+
+		parts[used].name = label;
+		parts[used].offset = reg[0];
+		parts[used].size = reg[1];
+		parts[used].mask_flags = MTD_WRITEABLE;
+		parts[used].of_node = part;
+		used++;
+	}
+
+	if (!used)
+		return -EINVAL;
+
+	dev_info(mtd->dev.parent, "using %s U-Boot NAND partition table (%d entries)\n",
+		 capacity, used);
+	return mtd_device_parse_register(mtd, no_parsers, NULL, parts, used);
+}
 
 int denali_chip_init(struct denali_controller *denali,
 		     struct denali_chip *dchip)
@@ -1234,8 +1446,15 @@ int denali_chip_init(struct denali_controller *denali,
 	if (!denali->clk_rate || !denali->clk_x_rate)
 		chip->options |= NAND_KEEP_TIMINGS;
 
-	chip->bbt_options |= NAND_BBT_USE_FLASH;
-	chip->bbt_options |= NAND_BBT_NO_OOB;
+	if (denali->caps & (DENALI_CAP_READ_ONLY | DENALI_CAP_NO_DMA)) {
+		/* nand_dt_init() would otherwise re-enable a flash BBT. */
+		if (of_property_read_bool(nand_get_flash_node(chip),
+					  "nand-on-flash-bbt"))
+			return -EINVAL;
+		chip->options |= NAND_KEEP_TIMINGS;
+	} else {
+		chip->bbt_options |= NAND_BBT_USE_FLASH | NAND_BBT_NO_OOB;
+	}
 	chip->options |= NAND_NO_SUBPAGE_WRITE;
 	chip->ecc.engine_type = NAND_ECC_ENGINE_TYPE_ON_HOST;
 	chip->ecc.placement = NAND_ECC_PLACEMENT_INTERLEAVED;
@@ -1252,7 +1471,10 @@ int denali_chip_init(struct denali_controller *denali,
 	if (ret)
 		return ret;
 
-	ret = mtd_device_register(mtd, NULL, 0);
+	if (denali->caps & DENALI_CAP_READ_ONLY)
+		ret = denali_register_read_only(mtd);
+	else
+		ret = mtd_device_register(mtd, NULL, 0);
 	if (ret) {
 		dev_err(denali->dev, "Failed to register MTD: %d\n", ret);
 		goto cleanup_nand;
@@ -1294,7 +1516,10 @@ int denali_init(struct denali_controller *denali)
 	if (denali->revision < 0x0501)
 		denali->nbanks <<= 1;
 
-	if (features & FEATURES__DMA)
+	if (denali->caps & DENALI_CAP_NO_DMA)
+		dev_info(denali->dev,
+			 "forcing PIO transfers for ZTE compatibility\n");
+	else if (features & FEATURES__DMA)
 		denali->dma_avail = true;
 
 	if (denali->dma_avail) {
@@ -1335,6 +1560,30 @@ int denali_init(struct denali_controller *denali)
 	else
 		denali->oob_skip_bytes = ioread32(denali->reg +
 						  SPARE_AREA_SKIP_BYTES);
+
+	if (denali->caps & DENALI_CAP_ZTE_AUTO_ECC) {
+		u32 ecc_en = ioread32(denali->reg + ECC_ENABLE);
+		u32 ecc_corr = ioread32(denali->reg + ECC_CORRECTION);
+		u32 step = ioread32(denali->reg + CFG_DATA_BLOCK_SIZE);
+		u32 main_sz = FIELD_GET(DEVICE_MAIN_AREA_SIZE__VALUE,
+					ioread32(denali->reg +
+						 DEVICE_MAIN_AREA_SIZE));
+		u32 spare_sz = FIELD_GET(DEVICE_SPARE_AREA_SIZE__VALUE,
+					 ioread32(denali->reg +
+						  DEVICE_SPARE_AREA_SIZE));
+		u32 strength = FIELD_GET(ECC_CORRECTION__VALUE, ecc_corr);
+
+		if ((ecc_en & ECC_ENABLE__FLAG) &&
+		    FIELD_GET(ECC_CORRECTION__ERASE_THRESHOLD, ecc_corr) == 1 &&
+		    step == 512 && (strength == 4 || strength == 8) &&
+		    main_sz >= 512 && is_power_of_2(main_sz) &&
+		    spare_sz >= 32 && spare_sz <= 1024) {
+			denali->boot_ecc_step = step;
+			denali->boot_ecc_strength = strength;
+			denali->boot_main_size = main_sz;
+			denali->boot_spare_size = spare_sz;
+		}
+	}
 
 	iowrite32(0, denali->reg + TRANSFER_SPARE_REG);
 	iowrite32(GENMASK(denali->nbanks - 1, 0), denali->reg + RB_PIN_ENABLED);
