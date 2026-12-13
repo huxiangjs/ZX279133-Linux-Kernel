@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * ZTE ZX279133 QCN9224 Stock Direct WOE backend (REO8 + TCL3/WBM4).
- * Runs on unified mcode_intel.bin via D-18a (PC 7572..7635) & D-18b
- * (PC 7636..7763), sharing D-17a/b and D-21 SDT 9 L2 bridge infrastructure.
+ * Runs on unified mcode_intel.bin via D-18a (PC 10896..10935) & D-18b
+ * (Zone G PC 5640..5647 + Zone E2 PC 10936..11027 dual overlay), sharing D-17a/b and D-21 SDT 9 L2 bridge infrastructure.
  */
 
 #include <linux/bitfield.h>

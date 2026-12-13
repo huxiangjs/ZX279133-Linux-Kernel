@@ -11,13 +11,15 @@
 #include <linux/workqueue.h>
 
 /*
- * D-22 (PC 7876..7907, 32 words in < 8192 bank):
- *  - 7876..7887: SMAC0 (hw_port 1) shaped loopback egress -> IDM RX Q11
- *                stamped with desc->metadata[3] = 0x55538000 ('US' | BIT(15)).
- *  - 7888..7891: PC 1936 dispatch (meta4[31:28] == 6 -> 7892, else D-15b 7196).
- *  - 7892..7907: USB WAN downstream ingress -> PC 561 (in_port = 47, WAN attr).
+ * D-22 (Zone E2 PC 11136..11163, 28 words; dispatched via unified PC 1936
+ * flat header at PC 5316..5323 slot +1/+5 -> PC 11148, 0 extra golden slots):
+ *  - 11136..11147: SMAC0 (hw_port 1) shaped loopback egress -> IDM RX Q11
+ *                  stamped with desc->metadata[3] = 0x55538000 ('US' | BIT(15)).
+ *  - 11148..11163: USB WAN downstream ingress -> PC 561 (in_port = 47, WAN attr).
  */
-#define ZX279133_PPU_USB_D22_PC		7876U
+#define ZX279133_PPU_USB_D22_PC		11136U
+#define ZX279133_PPU_USB_D22C_PC	11148U
+#define ZX279133_PPU_USB_D22_WORDS	28U
 #define ZX279133_PPU_META3_USB_MASK	0xffff8000U
 #define ZX279133_PPU_META3_USB_MAGIC	0x55538000U
 #define ZX279133_IDM_TX_META4_USB_DN	0x68000000U

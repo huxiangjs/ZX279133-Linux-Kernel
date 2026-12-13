@@ -7,7 +7,7 @@
  * to mt_wifi.ko, while also supporting standard cfg80211/mac80211 WLAN netdevs
  * and explicit WLTBL/WOE registration via <linux/zte_woe.h>.
  *
- * Datapath architecture (D-15 @ PPU PC 7176..7215, zero 0x533 ERAM opcodes):
+ * Datapath architecture (Disp 1936 @ PPU PC 5316..5323 + D-15a/b @ PC 10824..10847, zero 0x533 ERAM opcodes):
  *  - Upstream (mtwifi -> __netif_receive_skb_core -> IDM CPU TX -> PPU PC 561):
  *    Unicast IPv4/IPv6/PPPoE data frames enter PPU with in_port = 16..47;
  *    ZCAM/SE-DDR hits transmit at wire speed out PON (USCH), LAN (SSCH), or

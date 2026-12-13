@@ -289,9 +289,13 @@ static void zx279133_smct_restore(struct zx279133_eth *eth)
 static int
 zx279133_ppu_inst_block(struct zx279133_eth *eth, u32 pc, const u32 *lo, const u32 *hi)
 {
+	u32 max_pc = eth->is_zx279132 ? 16384U : ZX279133_MCODE_INST_NUM;
 	u32 value;
 	int ret;
 	int i;
+
+	if (WARN_ON_ONCE((pc & 3U) || pc + 4U > max_pc))
+		return -ERANGE;
 
 	ret = readl_poll_timeout_atomic(eth->pps_base +
 					ZX279133_PPU_CLUSTER_RDY,
@@ -481,13 +485,27 @@ void zx279133_pps_agclk_put(struct zx279133_eth *eth, u32 acquired)
 }
 EXPORT_SYMBOL_GPL(zx279133_pps_agclk_put);
 
-#define ZX279132_PPU_PROLOG_SUB_PC	7936U
-#define ZX279132_PPU_PROLOG_STUB_PC	7952U
-
-static const u16 zx279132_ppu_entry_pcs[] = {
+static const u16 zx279132_ppu_entry_pcs[ZX279132_PPU_PROLOG_ENTRIES] = {
 	0, 4, 5, 10, 546, 556, 561, 1802, 2056, 3270,
-	3878, 3980, 4713, 4948, 5174, 6828, 6848, 7296, 7636, 7876,
+	3878, 3980, 4713, 4948, 5174,
+	ZX279133_PPU_SG351_OMCI_RX_PC,
+	ZX279133_PPU_SG351_XMAC0_CTRL_PC,
+	ZX279132_PPU_WIFI_D16B_EXT_PC,
+	ZX279133_PPU_USB_D22_PC,
 };
+
+static bool zx279132_ppu_entry_loaded(const struct zx279133_eth *eth, u16 pc)
+{
+	if (pc == ZX279133_PPU_SG351_OMCI_RX_PC)
+		return eth->multi_port_mode && eth->has_pon_port;
+	if (pc == ZX279133_PPU_SG351_XMAC0_CTRL_PC)
+		return eth->multi_port_mode;
+	if (pc == ZX279132_PPU_WIFI_D16B_EXT_PC)
+		return eth->ppu_wifi_d16_loaded;
+	if (pc == ZX279133_PPU_USB_D22_PC)
+		return eth->ppu_usb_d22_loaded;
+	return true;
+}
 
 static u16 zx279132_ppu_entry_remap(const struct zx279133_eth *eth, u16 pc)
 {
@@ -496,7 +514,8 @@ static u16 zx279132_ppu_entry_remap(const struct zx279133_eth *eth, u16 pc)
 	if (!eth->ppu_prolog_active)
 		return pc;
 	for (i = 0; i < ARRAY_SIZE(zx279132_ppu_entry_pcs); i++) {
-		if (zx279132_ppu_entry_pcs[i] == pc)
+		if (zx279132_ppu_entry_pcs[i] == pc &&
+		    zx279132_ppu_entry_loaded(eth, pc))
 			return ZX279132_PPU_PROLOG_STUB_PC + 4U * i;
 	}
 	return pc;
@@ -2464,14 +2483,17 @@ int zx279133_spa_pkt_type_runtime(struct zx279133_eth *eth)
 	 *  - PKT_TYPE[256, 257, 384, 385] (BIT(8)=1) is the downstream PON
 	 *    OMCI RX entry (SG351 PC 3974 -> PC 4170..4210 -> CPU IDM RX Q7).
 	 * mcode_intel.bin leaves {256, 257, 384, 385} zeroed because SR1010
-	 * has no PON; route them to our SG351-ported downstream OMCI RX
-	 * trampoline at PC 6828 (0x00f7c000 | 6828 = 0x00f7daac).
+	 * has no PON; route them directly via 14-bit SPA PKT_TYPE[13:0] to our
+	 * Zone E1 downstream OMCI RX trampoline at PC 8944 (0x00f7e2f0).
 	 */
 	if (eth->multi_port_mode && eth->has_pon_port) {
+		u32 omci_entry = 0x00f7c000U |
+				 (ZX279133_PPU_SG351_OMCI_RX_PC & 0x3fffU);
+
 		for (i = 0; i < ARRAY_SIZE(omci_idx); i++) {
 			int ret = zx279133_spa_indirect_write(eth, 0x40,
 							      omci_idx[i],
-							      0x00f7daac);
+							      omci_entry);
 
 			if (ret)
 				return ret;
@@ -2933,15 +2955,17 @@ static int zx279133_direct_port_mode_write(struct zx279133_eth *eth,
 		 * XMAC0 (hw_port 5 -> companion SPA mem[10]) and ZX279132 XMAC1
 		 * (hw_port 6 -> companion SPA mem[12]) TCP SYN/FIN/RST frames
 		 * enter companion SPA mem via SPA_IPV6_CRC_MODE tcp_ctrl_mask=7.
-		 * Route companion addr 0 to PC 6848 (0x00c03581: attr4=6, flow=0,
-		 * start_pc=6848, vld=1), where PC 6850 stamps primary_hw_port
-		 * (5 or 6) before jumping to PC 561!
+		 * Route companion addr 0 via 14-bit SPA PORT_FLOW[14:1] to Zone E1
+		 * PC 8936 (0x00c045d1: attr4=6, flow=0, start_pc=8936, vld=1), where
+		 * PC 8938 stamps primary_hw_port (5 or 6) before jumping to PC 561!
 		 */
 		static const struct {
 			u8 word;
 			u32 val;
 		} comp_cfg[] = {
-			{ 0, 0x00c03581U },
+			{ 0, 0x00c00000U |
+			     ((ZX279133_PPU_SG351_XMAC0_CTRL_PC & 0x3fffU) << 1) |
+			     BIT(0) },
 			{ 1, 0x0000088eU },
 			{ 10, 0x01f4000cU },
 			{ 13, 0x00008008U },
@@ -3373,7 +3397,8 @@ int zx279133_np_usb_smac0_setup_locked(struct zx279133_eth *eth, bool enable)
 		eth, ZX279133_MF_ERAM_BASE_BLOCK)) << 7;
 	u32 pro_block = zx279133_eram_post_qmg_block(
 		eth, ZX279133_PRO_ERAM_BASE_BLOCK) + ZX279133_PRO_BLOCKS_PER_PORT;
-	u32 start = 0x00c00000U | (ZX279133_PPU_USB_D22_PC << 1) | BIT(0);
+	u16 d22_pc = zx279132_ppu_entry_remap(eth, ZX279133_PPU_USB_D22_PC);
+	u32 start = 0x00c00000U | (((u32)d22_pc & 0x3fffU) << 1) | BIT(0);
 	unsigned int idx, word, block;
 	int ret;
 
@@ -4136,9 +4161,13 @@ static int zx279133_ppu_hash_write(struct zx279133_eth *eth, u32 pc,
 static int zx279133_ppu_instruction_read(struct zx279133_eth *eth, u16 pc,
 				       u64 block[4])
 {
+	u32 max_pc = eth->is_zx279132 ? 16384U : ZX279133_MCODE_INST_NUM;
 	u32 value;
 	unsigned int i;
 	int ret;
+
+	if (WARN_ON_ONCE((pc & 3U) || (u32)pc + 4U > max_pc))
+		return -ERANGE;
 
 	ret = readl_poll_timeout_atomic(eth->pps_base + ZX279133_PPU_CLUSTER_RDY,
 					value, value & BIT(0), 1, 1000);
@@ -4451,93 +4480,223 @@ int zx279133_ppu_vid_probe(struct zx279133_eth *eth, u8 *selected,
 	return zx279133_ppu_capture_mode(eth, 142, selected, context, true);
 }
 
-#define ZX279133_PPU_PC6004_ORIG	0x01080c3c0bbaa8c0ULL
-#define ZX279133_PPU_PC6004_HOOK	0x010817280bbaa8c0ULL
-#define ZX279133_PPU_PC6292_ORIG	0x01080ccf0c4aa8c0ULL
-#define ZX279133_PPU_PC6292_HOOK	0x0108172e0c4aa8c0ULL
-#define ZX279133_PPU_PC6596_ORIG	0x01080d2e8ce2a8c0ULL
-#define ZX279133_PPU_PC6596_HOOK	0x010817340ce2a8c0ULL
-#define ZX279133_PPU_PC6635_ORIG	0x01080cf60d06a860ULL
-#define ZX279133_PPU_PC6635_HOOK	0x01080cf6170c0520ULL
-#define ZX279133_PPU_PC6739_CLEAR_TUN	0x0107fa0008000522ULL
-#define ZX279133_PPU_PC6739_KEEP_TUN	0x0107fe0002000520ULL
+#define ZX279133_PPU_BR_INSN(yes_pc, no_pc, cond) \
+	(0x0108000000000000ULL | ((u64)(no_pc) << 31) | \
+	 ((u64)(yes_pc) << 15) | ((u64)(cond) & 0x7fffULL))
+#define ZX279133_PPU_JMP_INSN(target_pc, cur_pc) \
+	ZX279133_PPU_BR_INSN((target_pc), (cur_pc) + 1U, 0x0520U)
+#define ZX279133_PPU_CALL_INSN(target_pc) \
+	(0x0110000000000520ULL | ((u64)(target_pc) << 15))
 
-static_assert(ZX279133_PPU_TUN_D04_PC == ZX279133_PPU_TUN_PROG_START);
-static_assert(ZX279133_PPU_TUN_D04_PC + ZX279133_PPU_TUN_D04_WORDS ==
-	      ZX279133_PPU_ESP_D10_PC);
-static_assert(ZX279133_PPU_ESP_D10_PC + ZX279133_PPU_ESP_D10_WORDS <=
-	      ZX279133_PPU_TUN_PROG_END);
+#define ZX279133_PPU_IDLE_INSN		0x0018000000000040ULL
+#define ZX279133_PPU_OEM_TAIL_START	12208U
+
+/* Compile-time v2.0 4-zone PPU slot alignment, overlay & non-overlap locks */
+static_assert((ZX279133_PPU_ESP_D10_PC % 4U) == 0U &&
+	      ZX279133_PPU_ESP_D10_PC == ZX279133_PPU_ZONE_G_START);
+static_assert(ZX279133_PPU_ESP_D10_PC + ZX279133_PPU_ESP_D10_WORDS ==
+	      ZX279133_PPU_SG351_PPPOE_PROTO_PC);
+static_assert(ZX279133_PPU_SG351_PPPOE_PROTO_PC +
+	      ZX279133_PPU_SG351_PPPOE_PROTO_WORDS ==
+	      ZX279133_PPU_SG351_PPPOE_MAIN_PC);
+static_assert(ZX279133_PPU_SG351_PPPOE_MAIN_PC +
+	      ZX279133_PPU_SG351_PPPOE_MAIN_WORDS ==
+	      ZX279133_PPU_DISP_1936_PC);
+static_assert(ZX279133_PPU_DISP_1936_PC + ZX279133_PPU_DISP_1936_WORDS ==
+	      ZX279133_PPU_COMP_D20_CORE_PC);
+static_assert(ZX279133_PPU_COMP_D20_CORE_PC +
+	      ZX279133_PPU_COMP_D20_CORE_WORDS ==
+	      ZX279133_PPU_COMP_D20_STUB_C_PC);
+static_assert(ZX279133_PPU_COMP_D20_STUB_C_PC +
+	      ZX279133_PPU_COMP_D20_STUB_C_WORDS ==
+	      ZX279133_PPU_L2BR_D13_PC);
+static_assert(ZX279133_PPU_L2BR_D13_PC + ZX279133_PPU_L2BR_D13_WORDS ==
+	      ZX279133_PPU_L2BR_D13_EXT_PC);
+static_assert(ZX279133_PPU_L2BR_D13_EXT_PC + ZX279133_PPU_L2BR_D13_EXT_WORDS ==
+	      ZX279133_PPU_L2BR_D13U_IN_PC);
+static_assert(ZX279133_PPU_L2BR_D13U_IN_PC + ZX279133_PPU_L2BR_D13U_IN_WORDS ==
+	      ZX279133_PPU_WOE_LOW_OVERLAY_PC);
+static_assert(ZX279133_PPU_WIFI_D16A_LOW_PC == ZX279133_PPU_WOE_LOW_OVERLAY_PC &&
+	      ZX279133_PPU_WIFI_D18B_LOW_PC == ZX279133_PPU_WOE_LOW_OVERLAY_PC);
+static_assert((ZX279133_PPU_WIFI_D16A_LOW_WORDS % 4U) == 0U &&
+	      (ZX279132_PPU_WIFI_D16A_LOW_WORDS % 4U) == 0U &&
+	      ZX279132_PPU_WIFI_D16A_LOW_WORDS <= ZX279133_PPU_WIFI_D16A_LOW_WORDS);
+static_assert(ZX279133_PPU_WIFI_D16A_LOW_PC + ZX279133_PPU_WIFI_D16A_LOW_WORDS ==
+	      ZX279133_PPU_WIFI_D16B_LOW_PC);
+static_assert(ZX279133_PPU_WIFI_D16B_LOW_PC + ZX279133_PPU_WIFI_D16B_UC_LOW_WORDS ==
+	      ZX279133_PPU_WIFI_D16B_CBR_LOW_PC &&
+	      ZX279133_PPU_WIFI_D16B_UC_LOW_WORDS +
+	      ZX279133_PPU_WIFI_D16B_CBR_LOW_WORDS ==
+	      ZX279133_PPU_WIFI_D16B_LOW_WORDS);
+static_assert(ZX279133_PPU_WIFI_D16B_LOW_PC + ZX279133_PPU_WIFI_D16B_LOW_WORDS ==
+	      ZX279133_PPU_GOLDEN_RESERVE_PC &&
+	      ZX279133_PPU_WOE_LOW_OVERLAY_PC + ZX279133_PPU_WOE_LOW_OVERLAY_WORDS ==
+	      ZX279133_PPU_GOLDEN_RESERVE_PC);
+static_assert((ZX279133_PPU_WIFI_D18B_LOW_WORDS % 4U) == 0U &&
+	      ZX279133_PPU_WIFI_D18B_LOW_PC + ZX279133_PPU_WIFI_D18B_LOW_WORDS <=
+	      ZX279133_PPU_GOLDEN_RESERVE_PC);
+static_assert(ZX279133_PPU_GOLDEN_RESERVE_PC < ZX279133_PPU_CBR_TARGET_LIMIT);
+static_assert(ZX279133_PPU_RX_HASH0_PC == ZX279133_PPU_ZONE_E1_START &&
+	      ZX279133_PPU_RX_HASH0_PC + ZX279133_PPU_RX_HASH0_WORDS ==
+	      ZX279133_PPU_RX_HASH1_PC &&
+	      ZX279133_PPU_RX_HASH1_PC + ZX279133_PPU_RX_HASH1_WORDS ==
+	      ZX279133_PPU_RX_HASH2_PC &&
+	      ZX279133_PPU_RX_HASH2_PC + ZX279133_PPU_RX_HASH2_WORDS ==
+	      ZX279133_PPU_SG351_V4_PREP_PC);
+static_assert(ZX279133_PPU_SG351_EXT_END_PC == ZX279132_PPU_SE_TRAMP_PC &&
+	      ZX279132_PPU_SE_TRAMP_PC + 4U * ZX279132_PPU_SE_TRAMP_MAX ==
+	      ZX279132_PPU_PROLOG_SUB_PC &&
+	      ZX279132_PPU_PROLOG_SUB_PC + ZX279132_PPU_PROLOG_SUB_WORDS ==
+	      ZX279132_PPU_PROLOG_STUB_PC &&
+	      (ZX279132_PPU_PROLOG_SUB_PC % 4U) == 0U &&
+	      (ZX279132_PPU_PROLOG_STUB_PC % 4U) == 0U &&
+	      ZX279132_PPU_PROLOG_STUB_PC +
+	      4U * ARRAY_SIZE(zx279132_ppu_entry_pcs) <=
+	      ZX279133_PPU_ZONE_E1_END);
+static_assert(ZX279133_PPU_SQM_D07_PC == ZX279133_PPU_SQM_PROG_START &&
+	      ZX279133_PPU_SQM_D07_PC + ZX279133_PPU_SQM_D07_WORDS ==
+	      ZX279133_PPU_SG351_D14_V2_PC &&
+	      ZX279133_PPU_SG351_D14_V2_PC + ZX279133_PPU_SG351_D14_V2_WORDS ==
+	      ZX279133_PPU_WIFI_D15A_PC &&
+	      ZX279133_PPU_WIFI_D15A_PC + ZX279133_PPU_WIFI_D15A_WORDS ==
+	      ZX279133_PPU_WIFI_D15B_PC &&
+	      ZX279133_PPU_WIFI_D15B_PC + ZX279133_PPU_WIFI_D15B_WORDS ==
+	      ZX279133_PPU_WIFI_D17_PC &&
+	      ZX279133_PPU_WIFI_D17_PC + ZX279133_PPU_WIFI_D17_WORDS ==
+	      ZX279133_PPU_WIFI_D16B_PUNT_PC &&
+	      ZX279133_PPU_WIFI_D16B_PUNT_PC + ZX279133_PPU_WIFI_D16B_PUNT_WORDS ==
+	      ZX279133_PPU_WOE_HIGH_OVERLAY_PC);
+static_assert(ZX279133_PPU_WIFI_D16A_EXT_PC == ZX279133_PPU_WOE_HIGH_OVERLAY_PC &&
+	      ZX279133_PPU_WIFI_D18A_PC == ZX279133_PPU_WOE_HIGH_OVERLAY_PC &&
+	      ZX279133_PPU_WIFI_D16A_EXT_PC + ZX279133_PPU_WIFI_D16A_EXT_WORDS ==
+	      ZX279133_PPU_WIFI_D16B_EXT_PC &&
+	      ZX279133_PPU_WIFI_D16A_EXT_PC + ZX279132_PPU_WIFI_D16A_EXT_WORDS ==
+	      ZX279132_PPU_WIFI_D16B_EXT_PC &&
+	      ZX279133_PPU_WIFI_D16B_EXT_PC + ZX279133_PPU_WIFI_D16B_EXT_WORDS ==
+	      ZX279133_PPU_WOE_HIGH_OVERLAY_PC + ZX279133_PPU_WOE_HIGH_OVERLAY_WORDS &&
+	      ZX279132_PPU_WIFI_D16B_EXT_PC + ZX279133_PPU_WIFI_D16B_EXT_WORDS <=
+	      ZX279133_PPU_WOE_HIGH_OVERLAY_PC + ZX279133_PPU_WOE_HIGH_OVERLAY_WORDS &&
+	      ZX279133_PPU_WIFI_D18A_PC + ZX279133_PPU_WIFI_D18A_WORDS ==
+	      ZX279133_PPU_WIFI_D18B_EXT_PC &&
+	      ZX279133_PPU_WIFI_D18B_EXT_PC + ZX279133_PPU_WIFI_D18B_EXT_WORDS <=
+	      ZX279133_PPU_WOE_HIGH_OVERLAY_PC + ZX279133_PPU_WOE_HIGH_OVERLAY_WORDS);
+static_assert(ZX279133_PPU_WOE_HIGH_OVERLAY_PC +
+	      ZX279133_PPU_WOE_HIGH_OVERLAY_WORDS ==
+	      ZX279133_PPU_L2BR_D21_PC &&
+	      ZX279133_PPU_L2BR_D21_PC + ZX279133_PPU_L2BR_D21_WORDS ==
+	      ZX279133_PPU_L2BR_D13U_EG_PC &&
+	      ZX279133_PPU_L2BR_D13U_EG_PC + ZX279133_PPU_L2BR_D13U_EG_WORDS ==
+	      ZX279133_PPU_COMP_D19_PC &&
+	      ZX279133_PPU_COMP_D19_PC + ZX279133_PPU_COMP_EXT_WORDS ==
+	      ZX279133_PPU_USB_D22_PC &&
+	      ZX279133_PPU_USB_D22_PC + 12U == ZX279133_PPU_USB_D22C_PC &&
+	      ZX279133_PPU_USB_D22_PC + ZX279133_PPU_USB_D22_WORDS <=
+	      ZX279133_PPU_SQM_PROG_END);
+static_assert(ZX279133_PPU_SQM_PROG_END == ZX279133_PPU_TUN_PROG_START &&
+	      ZX279133_PPU_TUN_D04_PC == ZX279133_PPU_TUN_PROG_START &&
+	      ZX279133_PPU_TUN_D04_PC + ZX279133_PPU_TUN_D04_WORDS ==
+	      ZX279133_PPU_TUN_D12_PC &&
+	      ZX279133_PPU_TUN_D12_PC + ZX279133_PPU_TUN_D12_WORDS <=
+	      ZX279133_PPU_TUN_PROG_END &&
+	      ZX279133_PPU_TUN_PROG_END == ZX279133_PPU_OEM_TAIL_START);
+
+#define ZX279133_PPU_RX_HASH2_TUN_BLK_PC	8776U
+#define ZX279133_PPU_RX_HASH2_KEEP_BLK_PC	8880U
+#define ZX279133_PPU_PC8196_ORIG	ZX279133_PPU_BR_INSN(8197U, 8456U, 0x28c0U)
+#define ZX279133_PPU_PC8196_HOOK	ZX279133_PPU_BR_INSN(8197U, 5272U, 0x28c0U)
+#define ZX279133_PPU_PC8464_ORIG	ZX279133_PPU_BR_INSN(8465U, 8730U, 0x28c0U)
+#define ZX279133_PPU_PC8464_HOOK	ZX279133_PPU_BR_INSN(8465U, 5284U, 0x28c0U)
+#define ZX279133_PPU_PC8740_ORIG	ZX279133_PPU_BR_INSN(8741U, 8893U, 0x28c0U)
+#define ZX279133_PPU_PC8740_HOOK	ZX279133_PPU_BR_INSN(8741U, 5294U, 0x28c0U)
+#define ZX279133_PPU_PC8779_ORIG	ZX279133_PPU_BR_INSN(8813U, 8780U, 0x2860U)
+#define ZX279133_PPU_PC8779_HOOK	ZX279133_PPU_JMP_INSN(ZX279133_PPU_TUN_D04_PC, 8779U)
+#define ZX279133_PPU_PC8883_CLEAR_TUN	0x0107fa0008000522ULL
+#define ZX279133_PPU_PC8883_KEEP_TUN	0x0107fe0002000520ULL
 
 /*
- * D-10 @ PC 11856..11891 (36 slots in Tail Zone B, hooks PC 6004/6292/6596):
- * Dual-stack IPsec ESP (IPPROTO_ESP = 50) slowpath multi-core symmetric RSS.
- * Intercepts only the non-TCP/UDP no_pc branch (0 cycles overhead on TCP/UDP),
- * uses SPR[16] at PC 6004/6292 and scratch SPR[2] at PC 6596, and returns via
- * cbr (< 8192) to PC 6006/6039, 6293, and 6597.
+ * D-10 v2 @ PC 5272..5303 (32 slots in Zone G, hooks rx_hash @ 8196/8464/8740):
+ * Role-inverted dual-stack IPsec ESP (IPPROTO_ESP = 50) symmetric RSS bounce.
+ * Relocating zero-CBR rx_hash (716 slots) to Zone E1 (8192..8907) while keeping
+ * this 32-slot `cbr != 50` discriminator in Zone G (< 8192) saves 768 golden
+ * slots. Sub0/Sub1 use SPR[16]; Sub2 uses SPR[2] to preserve live SPR[16] QID.
  */
 static const u64 zx279133_esp_rss_ext_prog[ZX279133_PPU_ESP_D10_WORDS] = {
-	/* Sub-block 0 @ PC 11856..11867 (caller: PC 6004 no_pc) */
-	0x01081728972aa860ULL, /* 11856: branch is_ipv6 -> 11861 : 11857 */
-	0x0704000028120520ULL, /* 11857: LD_PKT SPR[16] <- L3+9 (v4 proto) */
-	0x0000000000000000ULL, /* 11858: NOP (RAW guard) */
-	0x0290ba800006c647ULL, /* 11859: cbr SPR[16]==50 -> PC 6006 */
-	0x0108172a8c3c0520ULL, /* 11860: branch -> PC 6264 */
-	0x07040000280c0520ULL, /* 11861: LD_PKT SPR[16] <- L3+6 (v6 nexthdr) */
-	0x0000000000000000ULL, /* 11862: NOP (RAW guard) */
-	0x0290bc800002e647ULL, /* 11863: cbr SPR[16]==50 -> PC 6039 */
-	0x0108172c8c3c0520ULL, /* 11864: branch -> PC 6264 */
+	/* Sub-block 0 @ PC 5272..5283 (caller: PC 8196 no_pc; scratch SPR[16]) */
+	0x01080a4c8a4ea860ULL, /* 5272: branch is_ipv6 -> 5277 : 5273 */
+	0x0704000028120520ULL, /* 5273: LD_PKT SPR[16] <- L3+9 (v4 proto) */
+	0x0000000000000000ULL, /* 5274: NOP (RAW guard) */
+	0x0290a480000c2647ULL, /* 5275: cbr SPR[16]!=50 -> PC 5281 */
+	0x01080a4e90030520ULL, /* 5276: JMP -> PC 8198 (v4 ESP hit) */
+	0x07040000280c0520ULL, /* 5277: LD_PKT SPR[16] <- L3+6 (v6 nexthdr) */
+	0x0000000000000000ULL, /* 5278: NOP (RAW guard) */
+	0x0290a480000c2647ULL, /* 5279: cbr SPR[16]!=50 -> PC 5281 */
+	0x01080a5090138520ULL, /* 5280: JMP -> PC 8231 (v6 ESP hit) */
+	0x01080a5110840520ULL, /* 5281: JMP -> PC 8456 (non-ESP miss) */
+	0x0000000000000000ULL, /* 5282: pad */
+	0x0000000000000000ULL, /* 5283: pad */
+	/* Sub-block 1 @ PC 5284..5293 (caller: PC 8464 no_pc; scratch SPR[16]) */
+	0x01080a528a54a860ULL, /* 5284: branch is_ipv6 -> 5289 : 5285 */
+	0x0704000028120520ULL, /* 5285: LD_PKT SPR[16] <- L3+9 */
+	0x0000000000000000ULL, /* 5286: NOP (RAW guard) */
+	0x0290a480000da647ULL, /* 5287: cbr SPR[16]!=50 -> PC 5293 */
+	0x01080a5490888520ULL, /* 5288: JMP -> PC 8465 (ESP hit) */
+	0x07040000280c0520ULL, /* 5289: LD_PKT SPR[16] <- L3+6 */
+	0x0000000000000000ULL, /* 5290: NOP (RAW guard) */
+	0x0290a480000da647ULL, /* 5291: cbr SPR[16]!=50 -> PC 5293 */
+	0x01080a5690888520ULL, /* 5292: JMP -> PC 8465 (ESP hit) */
+	0x01080a57110d0520ULL, /* 5293: JMP -> PC 8730 (non-ESP miss) */
+	/* Sub-block 2 @ PC 5294..5303 (caller: PC 8740 no_pc; MUST use SPR[2]!) */
+	0x01080a578a59a860ULL, /* 5294: branch is_ipv6 -> 5299 : 5295 */
+	0x0700800028120520ULL, /* 5295: LD_PKT SPR[2] <- L3+9 */
+	0x0000000000000000ULL, /* 5296: NOP (RAW guard) */
+	0x0290a410000ee647ULL, /* 5297: cbr SPR[2]!=50 -> PC 5303 */
+	0x01080a5991128520ULL, /* 5298: JMP -> PC 8741 (ESP hit) */
+	0x07008000280c0520ULL, /* 5299: LD_PKT SPR[2] <- L3+6 */
+	0x0000000000000000ULL, /* 5300: NOP (RAW guard) */
+	0x0290a410000ee647ULL, /* 5301: cbr SPR[2]!=50 -> PC 5303 */
+	0x01080a5b91128520ULL, /* 5302: JMP -> PC 8741 (ESP hit) */
+	0x01080a5c17280520ULL, /* 5303: JMP -> PC 11856 (D-12 L3_UNFRAG) */
+};
+
+/* D-12 @ PC 11856..11867 (Zone E2): unfragmented non-TCP/UDP/ESP L3 stamp -> PC 8903 */
+static const u64 zx279133_l3_unfrag_d12_prog[ZX279133_PPU_TUN_D12_WORDS] = {
+	0x0700800018600523ULL, /* 11856: LD_META SPR[2] <- meta[0x1860] */
+	0x0000000000000000ULL, /* 11857: NOP (RAW guard) */
+	0x0100ba0002000520ULL, /* 11858: MOVI SPR[2][29] <- 1 (L3_UNFRAG) */
+	0x0100bc0000000521ULL, /* 11859: MOVI SPR[2][31:30] <- 0b00 */
+	0x0000000000000000ULL, /* 11860: NOP (RAW guard) */
+	0x040000100000061bULL, /* 11861: ST_META meta[0x1860] <- SPR[2] */
+	0x0000000000000000ULL, /* 11862: NOP (store guard) */
+	0x0108172c11638520ULL, /* 11863: JMP -> PC 8903 (skip 8897 clear) */
+	0x0000000000000000ULL, /* 11864: pad */
 	0x0000000000000000ULL, /* 11865: pad */
 	0x0000000000000000ULL, /* 11866: pad */
 	0x0000000000000000ULL, /* 11867: pad */
-	/* Sub-block 1 @ PC 11868..11879 (caller: PC 6292 no_pc) */
-	0x0108172e9730a860ULL, /* 11868: branch is_ipv6 -> 11873 : 11869 */
-	0x0704000028120520ULL, /* 11869: LD_PKT SPR[16] <- L3+9 */
-	0x0000000000000000ULL, /* 11870: NOP (RAW guard) */
-	0x0290c4800002a647ULL, /* 11871: cbr SPR[16]==50 -> PC 6293 */
-	0x010817308ccf0520ULL, /* 11872: branch -> PC 6558 */
-	0x07040000280c0520ULL, /* 11873: LD_PKT SPR[16] <- L3+6 */
-	0x0000000000000000ULL, /* 11874: NOP (RAW guard) */
-	0x0290c4800002a647ULL, /* 11875: cbr SPR[16]==50 -> PC 6293 */
-	0x010817328ccf0520ULL, /* 11876: branch -> PC 6558 */
-	0x0000000000000000ULL, /* 11877: pad */
-	0x0000000000000000ULL, /* 11878: pad */
-	0x0000000000000000ULL, /* 11879: pad */
-	/* Sub-block 2 @ PC 11880..11891 (caller: PC 6596 no_pc; uses SPR[2]!) */
-	0x010817349736a860ULL, /* 11880: branch is_ipv6 -> 11885 : 11881 */
-	0x0700800028120520ULL, /* 11881: LD_PKT SPR[2] <- L3+9 */
-	0x0000000000000000ULL, /* 11882: NOP (RAW guard) */
-	0x0290ce100000a647ULL, /* 11883: cbr SPR[2]==50 -> PC 6597 */
-	0x01081736973a0520ULL, /* 11884: branch -> PC 11892 (D-12) */
-	0x07008000280c0520ULL, /* 11885: LD_PKT SPR[2] <- L3+6 */
-	0x0000000000000000ULL, /* 11886: NOP (RAW guard) */
-	0x0290ce100000a647ULL, /* 11887: cbr SPR[2]==50 -> PC 6597 */
-	0x01081738973a0520ULL, /* 11888: branch -> PC 11892 (D-12) */
-	0x0000000000000000ULL, /* 11889: pad */
-	0x0000000000000000ULL, /* 11890: pad */
-	0x0000000000000000ULL, /* 11891: pad */
-	/* D-12 @ PC 11892..11903: unfragmented non-TCP/UDP/ESP L3 stamp -> PC 6759 */
-	0x0700800018600523ULL, /* 11892: LD_META SPR[2] <- meta[0x1860] */
-	0x0000000000000000ULL, /* 11893: NOP (RAW guard) */
-	0x0100ba0002000520ULL, /* 11894: MOVI SPR[2][29] <- 1 (L3_UNFRAG) */
-	0x0100bc0000000521ULL, /* 11895: MOVI SPR[2][31:30] <- 0b00 */
-	0x0000000000000000ULL, /* 11896: NOP (RAW guard) */
-	0x040000100000061bULL, /* 11897: ST_META meta[0x1860] <- SPR[2] */
-	0x0000000000000000ULL, /* 11898: NOP (store guard) */
-	0x0108173e0d338520ULL, /* 11899: branch -> PC 6759 (skip 6753 clear) */
-	0x0000000000000000ULL, /* 11900: pad */
-	0x0000000000000000ULL, /* 11901: pad */
-	0x0000000000000000ULL, /* 11902: pad */
-	0x0000000000000000ULL, /* 11903: pad */
 };
+
+static int zx279133_ppu_check_idle_range(const struct firmware *fw,
+					 u32 start_pc, u32 words)
+{
+	u32 i;
+
+	if (fw->size != 103456 || 16U + (start_pc + words) * 8U > fw->size)
+		return -ESTALE;
+	for (i = 0; i < words; i++) {
+		if (get_unaligned_be64(fw->data + 16 + (start_pc + i) * 8) !=
+		    ZX279133_PPU_IDLE_INSN)
+			return -ESTALE;
+	}
+	return 0;
+}
 
 static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
 					const struct firmware *fw,
 					bool *esp_active)
 {
 	static const u64 esp_hooks[3] = {
-		ZX279133_PPU_PC6004_HOOK,
-		ZX279133_PPU_PC6292_HOOK,
-		ZX279133_PPU_PC6596_HOOK,
+		ZX279133_PPU_PC8196_HOOK,
+		ZX279133_PPU_PC8464_HOOK,
+		ZX279133_PPU_PC8740_HOOK,
 	};
 	const struct zx279133_rx_hash_program *programs = rx_hash_ipv6 ?
 		zx279133_rx_hash_ipv6_programs : zx279133_rx_hash_programs;
@@ -4547,9 +4706,15 @@ static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
 
 	*esp_active = false;
 	if (want_esp) {
-		if (programs[0].inst[4] != ZX279133_PPU_PC6004_ORIG ||
-		    programs[1].inst[4] != ZX279133_PPU_PC6292_ORIG ||
-		    programs[2].inst[4] != ZX279133_PPU_PC6596_ORIG) {
+		if (programs[0].inst[4] != ZX279133_PPU_PC8196_ORIG ||
+		    programs[1].inst[4] != ZX279133_PPU_PC8464_ORIG ||
+		    programs[2].inst[4] != ZX279133_PPU_PC8740_ORIG ||
+		    zx279133_ppu_check_idle_range(fw,
+						  ZX279133_PPU_ESP_D10_PC,
+						  ZX279133_PPU_ESP_D10_WORDS) ||
+		    zx279133_ppu_check_idle_range(fw,
+						  ZX279133_PPU_TUN_D12_PC,
+						  ZX279133_PPU_TUN_D12_WORDS)) {
 			dev_warn(eth->dev,
 				 "RX hash ESP anchor mismatch; retaining TCP/UDP RSS only\n");
 			want_esp = false;
@@ -4562,17 +4727,26 @@ static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
 				if (ret)
 					return ret;
 			}
+			for (i = 0; i < ARRAY_SIZE(zx279133_l3_unfrag_d12_prog);
+			     i += 4) {
+				ret = zx279133_ppu_hash_write(
+					eth, ZX279133_PPU_TUN_D12_PC + i,
+					&zx279133_l3_unfrag_d12_prog[i]);
+				if (ret)
+					return ret;
+			}
 		}
 	}
 
-	/* The fingerprinted firmware leaves these ranges outside its loaded code.
-	 * Publish and verify all bodies before any hook, before route/RX start.
-	 */
+	/* Publish and verify all rx_hash bodies in Zone E1 (8192..8907) before hooks. */
 	for (which = 0; which < ARRAY_SIZE(zx279133_rx_hash_programs); which++) {
 		const struct zx279133_rx_hash_program *p = &programs[which];
 		u64 block[4];
 		unsigned int j;
 
+		ret = zx279133_ppu_check_idle_range(fw, p->start, p->count);
+		if (ret)
+			return ret;
 		for (i = 0; i < p->count; i += 4) {
 			memcpy(block, p->inst + i, sizeof(block));
 			if (want_esp && i == 4)
@@ -4598,8 +4772,7 @@ static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
 
 		for (i = 0; i < 4; i++)
 			block[i] = get_unaligned_be64(fw->data + 16 + ((p->hook & ~3) + i) * 8);
-		block[p->hook & 3] = 0x0108000000000520ULL |
-				    (u64)(p->hook + 1) << 31 | (u64)p->start << 15;
+		block[p->hook & 3] = ZX279133_PPU_JMP_INSN(p->start, p->hook);
 		ret = zx279133_ppu_hash_write(eth, p->hook & ~3, block);
 		if (ret)
 			return ret;
@@ -4608,31 +4781,6 @@ static int zx279133_ppu_rx_hash_prepare(struct zx279133_eth *eth,
 	return 0;
 }
 
-/*
- * Direct-port PPU fast-path extensions on calibrated mcode_intel.bin (PC 561):
- *  1. PC 6856..6863 (hook PC 807): Single-pass dual-stack PPPoE POP & PUSH
- *     with 3-state SPR[2]: 0 = IPv4 / 4in6 (including 4in6 decap inner IPv4),
- *     2 = single-pass native IPv6 (PC 635 SPR[10][3]==0), 1 = Pass-2 IPv6
- *     (PC 3579). Frees legacy 4-slot PC 6800..6803.
- *  2. PC 6804..6807 (hook PC 668): Single-pass 16-bit gemport + Active-Low BIT(1)==0 -> SPR[15]=0
- *  3. PC 6808..6811 (hook PC 3489): Pass-2 IPv6 16-bit gemport + Active-Low BIT(9)==0 -> SPR[15]=0
- *  4. PC 6812..6815 (hook PC 843): Unified IPv4/IPv6/4in6 upstream WAN egress
- *     (SPR[15]==0 -> PC 362 TM USCH -> UOPC), avoiding downstream SSCH/ZCAM
- *     Host lookup on WAN-bound packets.
- *  5. PC 6816..6827 & PC 6840..6847 (hook PC 1103, PC 1114, PC 1138, PC 1144,
- *     PC 3579): symmetric dual-stack PPPoE POP + PUSH (0x8864 / 0x0021 vs
- *     0x0057 -> 0x0800 vs 0x86dd) driven by 3-state SPR[2] and WANID.tun_4in6,
- *     bypassing dirty PC 1139 (0x296f, PC 626 meta[0x1860]) while preserving
- *     both single-pass IPv6 (PC 807 -> SPR[2]=2) and Pass-2 IPv6 (PC 3579 -> 1).
- *  6. PC 3271 & PC 3326/3384/3393 & PC 2914/2943 (when vlan_offload): populate
- *     SPR[3][15:0] from outer 802.1Q tag metadata[0x1868] for IPv6 & 4in6 flows.
- *  7. PC 6828..6839 (SPA PKT_TYPE[256, 257, 384, 385] = 0x00f7daac):
- *     Downstream PON OMCI RX handler ported from SG351 OEM mcode_133.bin
- *     (CRC32 0xf2fa4853, PC 3974 -> PC 4170..4210). Routes OMCI frames with
- *     out_port=0x0f (CPU IDM RX), QID=0x19a (0x193 + 7 = IDM RX Queue 7),
- *     GEM_ID copied from meta[0x1858] to meta[0x1878], preserving meta[0x1838]
- *     (BIT(17) omci_flag -> IDM RX desc word1 BIT(15)) and meta[0x1840] (len).
- */
 /*
  * SoC-level IPv6 / 4in6 outer-VID key injection for mcode_intel.bin
  * (PC 2914/2943 4in6 + PC 3271/3326/3384/3393 IPv6 Pass 1). Applies across
@@ -4690,114 +4838,119 @@ static int zx279133_ppu_v6_vid_prepare(struct zx279133_eth *eth,
 static int zx279133_ppu_sg351_pppoe_prepare(struct zx279133_eth *eth,
 					    const struct firmware *fw)
 {
+	/* Zone E1 (8944..8955): SPA PKT_TYPE[256,257,384,385] = 0x00f7e2f0 */
 	static const u64 sg351_omci_rx_tramp[12] = {
-		0x0701400018280523ULL, /* 6828: LD_META SPR[5]  <- meta[0x1828] */
-		0x0707800018100523ULL, /* 6829: LD_META SPR[30] <- meta[0x1810] */
-		0x0704000018580523ULL, /* 6830: LD_META SPR[16] <- meta[0x1858] */
-		0x010144001e000525ULL, /* 6831: MOVI SPR[5][2+:6]  <- 0x0f (CPU) */
-		0x01078e0334000528ULL, /* 6832: MOVI SPR[30][7+:9] <- 0x19a (Q7) */
-		0x0000000000000000ULL, /* 6833: NOP (pipeline hazard guard) */
-		0x040000280000029bULL, /* 6834: ST_META meta[0x1828] <- SPR[5] */
-		0x040000f00000011bULL, /* 6835: ST_META meta[0x1810] <- SPR[30] */
-		0x0400008000000799ULL, /* 6836: ST_META meta[0x1878] <- SPR[16] */
-		0x0018000000000000ULL, /* 6837: COMMIT_EOP */
-		0x0000000000000000ULL, /* 6838: pad */
-		0x0000000000000000ULL, /* 6839: pad */
+		0x0701400018280523ULL, /* 8944: LD_META SPR[5]  <- meta[0x1828] */
+		0x0707800018100523ULL, /* 8945: LD_META SPR[30] <- meta[0x1810] */
+		0x0704000018580523ULL, /* 8946: LD_META SPR[16] <- meta[0x1858] */
+		0x010144001e000525ULL, /* 8947: MOVI SPR[5][2+:6]  <- 0x0f (CPU) */
+		0x01078e0334000528ULL, /* 8948: MOVI SPR[30][7+:9] <- 0x19a (Q7) */
+		0x0000000000000000ULL, /* 8949: NOP (pipeline hazard guard) */
+		0x040000280000029bULL, /* 8950: ST_META meta[0x1828] <- SPR[5] */
+		0x040000f00000011bULL, /* 8951: ST_META meta[0x1810] <- SPR[30] */
+		0x0400008000000799ULL, /* 8952: ST_META meta[0x1878] <- SPR[16] */
+		0x0018000000000000ULL, /* 8953: COMMIT_EOP */
+		0x0000000000000000ULL, /* 8954: pad */
+		0x0000000000000000ULL, /* 8955: pad */
 	};
+	/* Zone G (5308..5315): self-CBR tun_4in6==2 -> 5311 (< 8192) */
 	static const u64 sg351_pppoe_tramp[8] = {
-		0x001080000000001fULL, /* 6856: SPR[2] = 0 (IPv4 / 4in6 default) */
-		0x0290d70780016041ULL, /* 6857: if WANID.tun_4in6 == 2 (decap->v4) -> 6859 */
-		0x0100800004002867ULL, /* 6858: if SPR[10][3] == 0 (single-pass IPv6) SPR[2]=2 */
-		0x0290230680014041ULL, /* 6859: if WANID.pppoe == 2 (POP)  -> PC 1098 */
-		0x0290230680036021ULL, /* 6860: if WANID.pppoe == 1 (PUSH) -> PC 1115 */
-		0x01080d6701940520ULL, /* 6861: else -> PC 808 */
-		0x0000000000000000ULL, /* 6862: pad */
-		0x0000000000000000ULL, /* 6863: pad */
+		0x001080000000001fULL, /* 5308: SPR[2] = 0 (IPv4 / 4in6 default) */
+		0x0290a5078007e041ULL, /* 5309: if WANID.tun_4in6 == 2 -> 5311 */
+		0x0100800004002867ULL, /* 5310: if SPR[10][3] == 0 (single-pass IPv6) SPR[2]=2 */
+		0x0290230680014041ULL, /* 5311: if WANID.pppoe == 2 (POP)  -> PC 1098 */
+		0x0290230680036021ULL, /* 5312: if WANID.pppoe == 1 (PUSH) -> PC 1115 */
+		0x01080a6101940520ULL, /* 5313: else -> PC 808 */
+		0x0000000000000000ULL, /* 5314: pad */
+		0x0000000000000000ULL, /* 5315: pad */
 	};
+	/* Zone E1 (8908..8911): zero CBR */
 	static const u64 sg351_v4_up_prep_tramp[4] = {
-		0x0503c13000000525ULL, /* SPR[15][5:0] = fast[20][5:0] */
-		0x050401300000052fULL, /* SPR[16][15:0] = fast[20..21] (gemport) */
-		0x0103c00000004d25ULL, /* Active-Low (== OEM PC 159): fast[29] BIT(1)==0 -> SPR[15]=0 */
-		0x01080d4c014e8520ULL, /* -> PC 669 */
+		0x0503c13000000525ULL, /* 8908: SPR[15][5:0] = fast[20][5:0] */
+		0x050401300000052fULL, /* 8909: SPR[16][15:0] = fast[20..21] (gemport) */
+		0x0103c00000004d25ULL, /* 8910: Active-Low: fast[29] BIT(1)==0 -> SPR[15]=0 */
+		0x01081168014e8520ULL, /* 8911: -> PC 669 */
 	};
+	/* Zone E1 (8912..8915): zero CBR */
 	static const u64 sg351_v6_up_prep_tramp[4] = {
-		0x0503c0d800000525ULL, /* SPR[15][5:0] = SPR[27][5:0] */
-		0x050400d80000052fULL, /* SPR[16][15:0] = SPR[27][15:0] (gemport) */
-		0x0103c00000002525ULL, /* Active-Low: SPR[9] BIT(9)==0 -> SPR[15]=0 */
-		0x01080d4e06d10520ULL, /* -> PC 3490 */
+		0x0503c0d800000525ULL, /* 8912: SPR[15][5:0] = SPR[27][5:0] */
+		0x050400d80000052fULL, /* 8913: SPR[16][15:0] = SPR[27][15:0] (gemport) */
+		0x0103c00000002525ULL, /* 8914: Active-Low: SPR[9] BIT(9)==0 -> SPR[15]=0 */
+		0x0108116a06d10520ULL, /* 8915: -> PC 3490 */
 	};
+	/* Zone E1 (8916..8919): CBR target 362 < 8192 */
 	static const u64 sg351_up_egress_tramp[4] = {
-		0x02900a7800054007ULL, /* if SPR[15] == 0 -> PC 362 (TM USCH/UOPC) */
-		0x010801a608e05820ULL, /* else original PC 843 -> PC 4544 / PC 844 */
+		0x02900a7800054007ULL, /* 8916: if SPR[15] == 0 -> PC 362 (TM USCH/UOPC) */
+		0x010801a608e05820ULL, /* 8917: else original PC 843 -> PC 4544 / PC 844 */
 		0x0000000000000000ULL,
 		0x0000000000000000ULL,
 	};
+	/* Zone E1 (8920..8923): CBR target 1104 < 8192 */
 	static const u64 sg351_pppoe_pop_proto_tramp[4] = {
-		0x0290221000020007ULL, /* 6816: if SPR[2].0 == 0 -> PC 1104 (0x0800) */
-		0x0100c10dba00052fULL, /* 6817: IPv6: SPR[3][15:0] = 0x86dd */
-		0x01080d5182280520ULL, /* 6818: -> PC 1104 (NOP before ST_PKT) */
-		0x0000000000000000ULL, /* 6819: pad */
+		0x0290221000020007ULL, /* 8920: if SPR[2].0 == 0 -> PC 1104 (0x0800) */
+		0x0100c10dba00052fULL, /* 8921: IPv6: SPR[3][15:0] = 0x86dd */
+		0x0108116d82280520ULL, /* 8922: -> PC 1104 */
+		0x0000000000000000ULL, /* 8923: pad */
 	};
+	/* Zone G (5304..5307): self-CBR tun_4in6==1 -> 5306 (< 8192) */
 	static const u64 sg351_pppoe_proto_tramp[4] = {
-		0x0290d5078004c021ULL, /* 6820: if WANID.tun_4in6 == 1 -> PC 6822 */
-		0x0290221000068007ULL, /* 6821: if SPR[2].0 == 0 -> PC 1140 (0x0021) */
-		0x0107c000ae00052fULL, /* 6822: IPv6 / 4in6: SPR[31][15:0] = 0x0057 */
-		0x01080d54023a0520ULL, /* 6823: -> PC 1140 */
+		0x0290a50780074021ULL, /* 5304: if WANID.tun_4in6 == 1 -> PC 5306 */
+		0x0290221000068007ULL, /* 5305: if SPR[2].0 == 0 -> PC 1140 (0x0021) */
+		0x0107c000ae00052fULL, /* 5306: IPv6 / 4in6: SPR[31][15:0] = 0x0057 */
+		0x01080a5e023a0520ULL, /* 5307: -> PC 1140 */
 	};
+	/* Zone E1 (8924..8927): CBR target 808 < 8192 */
 	static const u64 sg351_pppoe_ret_tramp[4] = {
-		0x0290181000050007ULL, /* 6824: if SPR[2] == 0 -> PC 808 (IPv4 / 4in6) */
-		0x0290181000050047ULL, /* 6825: if SPR[2] == 2 -> PC 808 (single-pass IPv6) */
-		0x050180a400000527ULL, /* 6826: Pass-2 IPv6: displaced PC 3579 (SPR[6]=SPR[20].2) */
-		0x01080d5606fe0520ULL, /* 6827: -> PC 3580 */
+		0x0290181000050007ULL, /* 8924: if SPR[2] == 0 -> PC 808 (IPv4 / 4in6) */
+		0x0290181000050047ULL, /* 8925: if SPR[2] == 2 -> PC 808 (single-pass IPv6) */
+		0x050180a400000527ULL, /* 8926: Pass-2 IPv6: displaced PC 3579 */
+		0x0108117006fe0520ULL, /* 8927: -> PC 3580 */
 	};
+	/* Zone E1 (8928..8935): CBR targets 1098/1115 < 8192 */
 	static const u64 sg351_v6_pppoe_tramp[8] = {
-		0x0100800002000527ULL, /* 6840: SPR[2].0 = 1 (IPv6 caller at PC 3579) */
-		0x0290230680014041ULL, /* 6841: if WANID.pppoe == 2 (POP)  -> PC 1098 */
-		0x0290230680036021ULL, /* 6842: if WANID.pppoe == 1 (PUSH) -> PC 1115 */
-		0x050180a400000527ULL, /* 6843: displaced PC 3579: SPR[6] = SPR[20].2 */
-		0x01080d5e86fe0520ULL, /* 6844: -> PC 3580 */
-		0x0000000000000000ULL, /* 6845: pad */
-		0x0000000000000000ULL, /* 6846: pad */
-		0x0000000000000000ULL, /* 6847: pad */
+		0x0100800002000527ULL, /* 8928: SPR[2].0 = 1 (IPv6 caller at PC 3579) */
+		0x0290230680014041ULL, /* 8929: if WANID.pppoe == 2 (POP)  -> PC 1098 */
+		0x0290230680036021ULL, /* 8930: if WANID.pppoe == 1 (PUSH) -> PC 1115 */
+		0x050180a400000527ULL, /* 8931: displaced PC 3579: SPR[6] = SPR[20].2 */
+		0x0108117286fe0520ULL, /* 8932: -> PC 3580 */
+		0x0000000000000000ULL, /* 8933: pad */
+		0x0000000000000000ULL, /* 8934: pad */
+		0x0000000000000000ULL, /* 8935: pad */
 	};
+	/* Zone E1 (8936..8943): SPA mem[10/12] addr 0 = 0x00c045d1 */
 	u64 sg351_xmac0_ctrl_tramp[8] = {
-		0x0700c00018580523ULL, /* 6848: LD_META SPR[3] <- meta[0x1858] (PC 5) */
-		0x0000000000000000ULL, /* 6849: NOP (PC 6) */
+		0x0700c00018580523ULL, /* 8936: LD_META SPR[3] <- meta[0x1858] */
+		0x0000000000000000ULL, /* 8937: NOP */
 		0x0100f40000000525ULL | ((u64)(eth->primary_hw_port & 0x3fU) << 25),
-				       /* 6850: MOVI SPR[3][31:26] <- primary_hw_port (5 or 6) */
-		0x0000000000000000ULL, /* 6851: NOP (PC 8) */
-		0x040000180000059bULL, /* 6852: ST_META meta[0x1858] <- SPR[3] (PC 9) */
-		0x01080d6301188520ULL, /* 6853: JMP -> PC 561 (direct UNI entry) */
-		0x0000000000000000ULL, /* 6854: pad */
-		0x0000000000000000ULL, /* 6855: pad */
+				       /* 8938: MOVI SPR[3][31:26] <- primary_hw_port */
+		0x0000000000000000ULL, /* 8939: NOP */
+		0x040000180000059bULL, /* 8940: ST_META meta[0x1858] <- SPR[3] */
+		0x0108117701188520ULL, /* 8941: JMP -> PC 561 */
+		0x0000000000000000ULL, /* 8942: pad */
+		0x0000000000000000ULL, /* 8943: pad */
 	};
 	/*
-	 * D-14 v2 @ PC 8192..8207 (hook PC 612 My-MAC==1: 622 -> 8192,
-	 * releasing legacy D-14 v1 PC 7024..7031 back to the <8192 IDLE pool):
-	 * Direct multi-port L3/PPPoE-only LAN ingress SMAC upload PLCR
-	 * (CALL 2450, buckets 0x414+slot). By hooking PC 612 yes_pc (My-MAC==1)
-	 * instead of PC 606 no_pc, pure L2 bridged LAN<->LAN traffic (My-MAC==0)
-	 * never touches CALL 2450 (fixing Issue #39), while L3/PPPoE WAN-bound
-	 * traffic re-queries SDT 9 after PC 609 (SDT 4) overwrote RES[4..7].
+	 * D-14 v2 @ PC 10808..10823 (Zone E2, hook PC 612 My-MAC==1: 622 -> 10808):
+	 * Direct multi-port L3/PPPoE-only LAN ingress SMAC upload PLCR (CALL 2450).
 	 * Zero CBR and zero 0x533/0x30..0x33 -> native on ZX279133 & ZX279132.
 	 */
 	static const u64 sg351_mac_up_plcr_v2_tramp[16] = {
-		0x0108100081375f40ULL, /* 8192: if !mac_global (SPR[23][26]==0) -> PC 622 */
-		0x0108100101373220ULL, /* 8193: if iswanport  (SPR[12][17]==1)  -> PC 622 */
-		0x0010c0000000001fULL, /* 8194: MOVI SPR[3] <- 0 (OEM PC 598) */
-		0x0500c09c00005a0bULL, /* 8195: copy SPR[3][11:0] <- SPR[19] VID if vid_en (PC 599) */
-		0x0000000000000000ULL, /* 8196: NOP (1-cycle RAW guard; OEM PC 600) */
-		0x0550001800000521ULL, /* 8197: copy KEY[0..1] <- SPR[3][15:0] (OEM PC 601) */
-		0x07502000080c0525ULL, /* 8198: LD KEY[2..7] <- PKT[L2+6] SA MAC (OEM PC 602) */
-		0x0018000120800004ULL, /* 8199: ZCAM SDT 9 lookup -> RES[4..7] (OEM PC 603) */
-		0x0108100481374be0ULL, /* 8200: if SDT 9 miss (!RES[4][31]) -> PC 622 */
-		0x0502012fc0000520ULL, /* 8201: SPR[8][0] <- RES[5][31] (upload_limit; OEM PC 82) */
-		0x0000000000000000ULL, /* 8202: NOP (1-cycle RAW guard; OEM PC 83) */
-		0x0110000004c91800ULL, /* 8203: CALL 2450 if SPR[8][0]==1 (SMAC PLCR 0x414+slot) */
-		0x0102000000000520ULL, /* 8204: MOVI SPR[8][0] <- 0 (clean state) */
-		0x0108100701370520ULL, /* 8205: JMP -> PC 622 (L3/PPPoE entry) */
-		0x0000000000000000ULL, /* 8206: pad */
-		0x0000000000000000ULL, /* 8207: pad */
+		0x0108151c81375f40ULL, /* 10808: if !mac_global -> PC 622 */
+		0x0108151d01373220ULL, /* 10809: if iswanport  -> PC 622 */
+		0x0010c0000000001fULL, /* 10810: MOVI SPR[3] <- 0 (OEM PC 598) */
+		0x0500c09c00005a0bULL, /* 10811: copy SPR[3][11:0] <- SPR[19] VID if vid_en */
+		0x0000000000000000ULL, /* 10812: NOP (RAW guard) */
+		0x0550001800000521ULL, /* 10813: copy KEY[0..1] <- SPR[3][15:0] */
+		0x07502000080c0525ULL, /* 10814: LD KEY[2..7] <- PKT[L2+6] SA MAC */
+		0x0018000120800004ULL, /* 10815: ZCAM SDT 9 lookup -> RES[4..7] */
+		0x0108152081374be0ULL, /* 10816: if SDT 9 miss -> PC 622 */
+		0x0502012fc0000520ULL, /* 10817: SPR[8][0] <- RES[5][31] (upload_limit) */
+		0x0000000000000000ULL, /* 10818: NOP (RAW guard) */
+		0x0110000004c91800ULL, /* 10819: CALL 2450 if SPR[8][0]==1 */
+		0x0102000000000520ULL, /* 10820: MOVI SPR[8][0] <- 0 */
+		0x0108152301370520ULL, /* 10821: JMP -> PC 622 */
+		0x0000000000000000ULL, /* 10822: pad */
+		0x0000000000000000ULL, /* 10823: pad */
 	};
 	u64 block[4];
 	unsigned int i;
@@ -4832,64 +4985,70 @@ static int zx279133_ppu_sg351_pppoe_prepare(struct zx279133_eth *eth,
 	    get_unaligned_be64(fw->data + 16 + 3489 * 8) !=
 		    0x0503c0d800000525ULL ||
 	    get_unaligned_be64(fw->data + 16 + 3579 * 8) !=
-		    0x050180a400000527ULL)
+		    0x050180a400000527ULL ||
+	    zx279133_ppu_check_idle_range(fw, ZX279133_PPU_SG351_PPPOE_PROTO_PC, 12U) ||
+	    zx279133_ppu_check_idle_range(fw, ZX279133_PPU_SG351_V4_PREP_PC, 48U) ||
+	    zx279133_ppu_check_idle_range(fw, ZX279133_PPU_SG351_D14_V2_PC, 16U))
 		return -ESTALE;
 
-	ret = zx279133_ppu_hash_write(eth, 6804, sg351_v4_up_prep_tramp);
+	ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_SG351_V4_PREP_PC,
+				      sg351_v4_up_prep_tramp);
 	if (ret)
 		return ret;
-	ret = zx279133_ppu_hash_write(eth, 6808, sg351_v6_up_prep_tramp);
+	ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_SG351_V6_PREP_PC,
+				      sg351_v6_up_prep_tramp);
 	if (ret)
 		return ret;
-	ret = zx279133_ppu_hash_write(eth, 6812, sg351_up_egress_tramp);
+	ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_SG351_UP_EGRESS_PC,
+				      sg351_up_egress_tramp);
 	if (ret)
 		return ret;
-	ret = zx279133_ppu_hash_write(eth, 6816, sg351_pppoe_pop_proto_tramp);
+	ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_SG351_POP_PROTO_PC,
+				      sg351_pppoe_pop_proto_tramp);
 	if (ret)
 		return ret;
-	ret = zx279133_ppu_hash_write(eth, 6820, sg351_pppoe_proto_tramp);
+	ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_SG351_PPPOE_PROTO_PC,
+				      sg351_pppoe_proto_tramp);
 	if (ret)
 		return ret;
-	ret = zx279133_ppu_hash_write(eth, 6824, sg351_pppoe_ret_tramp);
+	ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_SG351_PPPOE_RET_PC,
+				      sg351_pppoe_ret_tramp);
 	if (ret)
 		return ret;
 	if (eth->has_pon_port) {
-		ret = zx279133_ppu_hash_write(eth, 6828, &sg351_omci_rx_tramp[0]);
-		if (ret)
-			return ret;
-		ret = zx279133_ppu_hash_write(eth, 6832, &sg351_omci_rx_tramp[4]);
-		if (ret)
-			return ret;
-		ret = zx279133_ppu_hash_write(eth, 6836, &sg351_omci_rx_tramp[8]);
+		for (i = 0; i < ARRAY_SIZE(sg351_omci_rx_tramp); i += 4) {
+			ret = zx279133_ppu_hash_write(
+				eth, ZX279133_PPU_SG351_OMCI_RX_PC + i,
+				&sg351_omci_rx_tramp[i]);
+			if (ret)
+				return ret;
+		}
+	}
+	for (i = 0; i < ARRAY_SIZE(sg351_v6_pppoe_tramp); i += 4) {
+		ret = zx279133_ppu_hash_write(
+			eth, ZX279133_PPU_SG351_V6_PPPOE_PC + i,
+			&sg351_v6_pppoe_tramp[i]);
 		if (ret)
 			return ret;
 	}
-	ret = zx279133_ppu_hash_write(eth, 6840, &sg351_v6_pppoe_tramp[0]);
-	if (ret)
-		return ret;
-	ret = zx279133_ppu_hash_write(eth, 6844, &sg351_v6_pppoe_tramp[4]);
-	if (ret)
-		return ret;
-	ret = zx279133_ppu_hash_write(eth, 6848, &sg351_xmac0_ctrl_tramp[0]);
-	if (ret)
-		return ret;
-	ret = zx279133_ppu_hash_write(eth, 6852, &sg351_xmac0_ctrl_tramp[4]);
-	if (ret)
-		return ret;
-	ret = zx279133_ppu_hash_write(eth, 6856, &sg351_pppoe_tramp[0]);
-	if (ret)
-		return ret;
-	ret = zx279133_ppu_hash_write(eth, 6860, &sg351_pppoe_tramp[4]);
-	if (ret)
-		return ret;
-	for (i = 0; i < ARRAY_SIZE(sg351_mac_up_plcr_v2_tramp); i++) {
-		if (get_unaligned_be64(fw->data + 16 + (8192U + i) * 8) !=
-		    0x0018000000000040ULL)
-			return -ESTALE;
+	for (i = 0; i < ARRAY_SIZE(sg351_xmac0_ctrl_tramp); i += 4) {
+		ret = zx279133_ppu_hash_write(
+			eth, ZX279133_PPU_SG351_XMAC0_CTRL_PC + i,
+			&sg351_xmac0_ctrl_tramp[i]);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < ARRAY_SIZE(sg351_pppoe_tramp); i += 4) {
+		ret = zx279133_ppu_hash_write(
+			eth, ZX279133_PPU_SG351_PPPOE_MAIN_PC + i,
+			&sg351_pppoe_tramp[i]);
+		if (ret)
+			return ret;
 	}
 	for (i = 0; i < ARRAY_SIZE(sg351_mac_up_plcr_v2_tramp); i += 4) {
-		ret = zx279133_ppu_hash_write(eth, 8192U + i,
-					      &sg351_mac_up_plcr_v2_tramp[i]);
+		ret = zx279133_ppu_hash_write(
+			eth, ZX279133_PPU_SG351_D14_V2_PC + i,
+			&sg351_mac_up_plcr_v2_tramp[i]);
 		if (ret)
 			return ret;
 	}
@@ -4904,96 +5063,81 @@ static int zx279133_ppu_sg351_pppoe_prepare(struct zx279133_eth *eth,
 
 	for (i = 0; i < 4; i++)
 		block[i] = get_unaligned_be64(fw->data + 16 + (612 + i) * 8);
-	/* PC 612: My-MAC==1 -> 8192 (D-14 v2 L3/PPPoE upload PLCR), no -> 613 */
-	block[0] = 0x0108013290002840ULL;
+	/* PC 612: My-MAC==1 -> 10808 (D-14 v2 L3/PPPoE upload PLCR), no -> 613 */
+	block[0] = ZX279133_PPU_BR_INSN(ZX279133_PPU_SG351_D14_V2_PC, 613U, 0x2840U);
 	ret = zx279133_ppu_hash_write(eth, 612, block);
 	if (ret)
 		return ret;
 
 	for (i = 0; i < 4; i++)
 		block[i] = get_unaligned_be64(fw->data + 16 + (804 + i) * 8);
-	block[3] = 0x010801940d640520ULL;
+	block[3] = ZX279133_PPU_JMP_INSN(ZX279133_PPU_SG351_PPPOE_MAIN_PC, 807U);
 	ret = zx279133_ppu_hash_write(eth, 804, block);
 	if (ret)
 		return ret;
 
 	for (i = 0; i < 4; i++)
 		block[i] = get_unaligned_be64(fw->data + 16 + (1100 + i) * 8);
-	block[3] = 0x010802280d500520ULL;
+	block[3] = ZX279133_PPU_JMP_INSN(ZX279133_PPU_SG351_POP_PROTO_PC, 1103U);
 	ret = zx279133_ppu_hash_write(eth, 1100, block);
 	if (ret)
 		return ret;
 
 	for (i = 0; i < 4; i++)
 		block[i] = get_unaligned_be64(fw->data + 16 + (1112 + i) * 8);
-	block[2] = 0x0108022d8d540520ULL;
+	block[2] = ZX279133_PPU_JMP_INSN(ZX279133_PPU_SG351_PPPOE_RET_PC, 1114U);
 	ret = zx279133_ppu_hash_write(eth, 1112, block);
 	if (ret)
 		return ret;
 
 	for (i = 0; i < 4; i++)
 		block[i] = get_unaligned_be64(fw->data + 16 + (1136 + i) * 8);
-	block[2] = 0x010802398d520520ULL;
+	block[2] = ZX279133_PPU_JMP_INSN(ZX279133_PPU_SG351_PPPOE_PROTO_PC, 1138U);
 	ret = zx279133_ppu_hash_write(eth, 1136, block);
 	if (ret)
 		return ret;
 
 	for (i = 0; i < 4; i++)
 		block[i] = get_unaligned_be64(fw->data + 16 + (1144 + i) * 8);
-	block[0] = 0x0108023c8d540520ULL;
+	block[0] = ZX279133_PPU_JMP_INSN(ZX279133_PPU_SG351_PPPOE_RET_PC, 1144U);
 	ret = zx279133_ppu_hash_write(eth, 1144, block);
 	if (ret)
 		return ret;
 
 	for (i = 0; i < 4; i++)
 		block[i] = get_unaligned_be64(fw->data + 16 + (668 + i) * 8);
-	block[0] = 0x0108014e8d4a0520ULL;
+	block[0] = ZX279133_PPU_JMP_INSN(ZX279133_PPU_SG351_V4_PREP_PC, 668U);
 	ret = zx279133_ppu_hash_write(eth, 668, block);
 	if (ret)
 		return ret;
 
 	for (i = 0; i < 4; i++)
 		block[i] = get_unaligned_be64(fw->data + 16 + (3488 + i) * 8);
-	block[1] = 0x010806d10d4c0520ULL;
+	block[1] = ZX279133_PPU_JMP_INSN(ZX279133_PPU_SG351_V6_PREP_PC, 3489U);
 	ret = zx279133_ppu_hash_write(eth, 3488, block);
 	if (ret)
 		return ret;
 
 	for (i = 0; i < 4; i++)
 		block[i] = get_unaligned_be64(fw->data + 16 + (3576 + i) * 8);
-	block[3] = 0x010806fe0d5c0520ULL;
+	block[3] = ZX279133_PPU_JMP_INSN(ZX279133_PPU_SG351_V6_PPPOE_PC, 3579U);
 	ret = zx279133_ppu_hash_write(eth, 3576, block);
 	if (ret)
 		return ret;
 
 	for (i = 0; i < 4; i++)
 		block[i] = get_unaligned_be64(fw->data + 16 + (840 + i) * 8);
-	block[3] = 0x010801a60d4e0520ULL;
+	block[3] = ZX279133_PPU_JMP_INSN(ZX279133_PPU_SG351_UP_EGRESS_PC, 843U);
 	return zx279133_ppu_hash_write(eth, 840, block);
 }
 
-/*
- * Rear PPU Instruction SRAM NPU-SQM Zone (PC 10800..10807, 8 slots;
- * PC 11800..12199 owned by proxy/tunnel software acceleration; PC 12200..12207
- * guard band before OEM tail PC 12208..12287 on ZX279133 / 16304..16383 on
- * ZX279132):
- *   - D-07 @ PC 10800..10807 (8 slots, hooked at PC 2334 when SQM enabled):
- *     Zero-DDR-read 12-bit PLCR-4K flow policer index assembly (2,028 buckets:
- *     192..223 + 2100..4095) across all boards without built-in classification.
- *   - Built-in D-11 port/L7 pre-classification (PC 10808..11799) is retired so
- *     unclassified traffic never receives hardcoded hardware queue hints.
- */
-#define ZX279133_PPU_OEM_TAIL_START	12208U
-
-static_assert(ZX279133_PPU_SQM_PROG_END == ZX279133_PPU_TUN_PROG_START);
-static_assert(ZX279133_PPU_TUN_PROG_END < ZX279133_PPU_OEM_TAIL_START);
-
+/* D-07 @ PC 10800..10807 (Zone E2, hooked at PC 2334 when NPU-SQM enabled) */
 #define ZX279133_PPU_PC289_ORIG		0x029064efc0000020ULL
 #define ZX279133_PPU_PC806_ORIG		0x029062e7c0036020ULL
 #define ZX279133_PPU_PC2334_ORIG	0x050640e680008524ULL
-#define ZX279133_PPU_PC2334_HOOK	0x0108048f95180520ULL
+#define ZX279133_PPU_PC2334_HOOK	ZX279133_PPU_JMP_INSN(ZX279133_PPU_SQM_D07_PC, 2334U)
 
-static const u64 zx279133_sqm_ext_prog[8] = {
+static const u64 zx279133_sqm_ext_prog[ZX279133_PPU_SQM_D07_WORDS] = {
 	0x050640e680008524ULL, /* 10800: D-07: copy SPR[25][4:0] <- SPR[28][30:26], clr=1 */
 	0x029048e7c0040000ULL, /* 10801: D-07: cbr SPR[28][31]==0 -> PC 2336 (<8192) */
 	0x05064aee80000525ULL, /* 10802: D-07: copy SPR[25][10:5] <- SPR[29][31:26], clr=0 */
@@ -5003,8 +5147,6 @@ static const u64 zx279133_sqm_ext_prog[8] = {
 	0x0000000000000000ULL, /* 10806: D-07: pad */
 	0x0000000000000000ULL, /* 10807: D-07: pad */
 };
-static_assert(ZX279133_PPU_SQM_D07_PC + ARRAY_SIZE(zx279133_sqm_ext_prog) <=
-	      ZX279133_PPU_SQM_PROG_END);
 
 static int zx279133_ppu_sqm_ext_prepare(struct zx279133_eth *eth,
 					const struct firmware *fw)
@@ -5016,7 +5158,9 @@ static int zx279133_ppu_sqm_ext_prepare(struct zx279133_eth *eth,
 	WRITE_ONCE(eth->ppu_sqm_ext_active, false);
 	if (fw->size != 103456 ||
 	    get_unaligned_be64(fw->data + 16 + 2334 * 8) !=
-		    ZX279133_PPU_PC2334_ORIG)
+		    ZX279133_PPU_PC2334_ORIG ||
+	    zx279133_ppu_check_idle_range(fw, ZX279133_PPU_SQM_D07_PC,
+					  ZX279133_PPU_SQM_D07_WORDS))
 		return 0;
 
 	for (i = 0; i < ARRAY_SIZE(zx279133_sqm_ext_prog); i += 4) {
@@ -5029,357 +5173,337 @@ static int zx279133_ppu_sqm_ext_prepare(struct zx279133_eth *eth,
 	return 0;
 }
 
-#define ZX279133_PPU_WIFI_D15_PC	7176U
 #define ZX279133_PPU_PC1936_ORIG	0x02903e4e40068020ULL
 #define ZX279133_PPU_PC4842_ORIG	0x01100000051131e0ULL
-#define ZX279133_PPU_PC1936_HOOK	0x010807908e0e0520ULL
-#define ZX279133_PPU_PC4842_HOOK	0x010812eb0e040520ULL
+#define ZX279133_PPU_PC1936_HOOK	ZX279133_PPU_JMP_INSN(ZX279133_PPU_DISP_1936_PC, 1936U)
+#define ZX279133_PPU_PC4842_HOOK	ZX279133_PPU_JMP_INSN(ZX279133_PPU_WIFI_D15A_PC, 4842U)
+#define ZX279133_PPU_DISP1936_USB_CBR	0x0290a64f000120c3ULL
 
-static const u64 zx279133_wifi_d15_prog[40] = {
-	/* D-15a @ PC 7176..7195: WiFi hardware-accelerated egress -> IDM Q11/Q15 */
-	0x010401000000052fULL, /* 7176: MOVI SPR[16][15:0]  <- 0x8000 */
-	0x010420ae8c00052fULL, /* 7177: MOVI SPR[16][31:16] <- 0x5746 ('WF') */
-	0x0504007800000525ULL, /* 7178: copy SPR[16][5:0]   <- SPR[15][5:0] (da_port) */
-	0x0000000000000000ULL, /* 7179: NOP (1-cycle RAW guard per N-02) */
-	0x040000800000061bULL, /* 7180: ST_META meta[0x1860] <- SPR[16] */
-	0x01046000c8000527ULL, /* 7181: MOVI SPR[17][23:16] <- 0x64 (WiFi reason) */
-	0x0290e0780002a020ULL, /* 7182: if SPR[15][0] == 1 (odd vport) -> 7189 */
-	0x010420033c00052fULL, /* 7183: even vport: SPR[16][31:16] <- 0x019e (Q11, CPU1) */
-	0x01080e088e0b0520ULL, /* 7184: JMP PC 7190 */
-	0x0000000000000000ULL, /* 7185: pad */
-	0x0000000000000000ULL, /* 7186: pad */
-	0x0000000000000000ULL, /* 7187: pad */
-	0x0000000000000000ULL, /* 7188: pad */
-	0x010420034400052fULL, /* 7189: odd vport:  SPR[16][31:16] <- 0x01a2 (Q15, CPU0) */
-	0x0102a40000000520ULL, /* 7190: MOVI SPR[10][18] <- 0 (OEM PC 4921) */
-	0x0105e00000000527ULL, /* 7191: MOVI SPR[23][23:16] <- 0 (+ RAW guard) */
-	0x01080e0c84698520ULL, /* 7192: JMP PC 2259 (VLAN commit + word1=SPR[15] + EOP) */
-	0x0000000000000000ULL, /* 7193: pad */
-	0x0000000000000000ULL, /* 7194: pad */
-	0x0000000000000000ULL, /* 7195: pad */
-	/* D-15b @ PC 7196..7215: WiFi direct upstream ingress -> PC 561 */
-	0x0290e04f000400a3ULL, /* 7196: if SPR[9][31:28] == 0x5 -> 7200 */
-	0x02903e4e40068020ULL, /* 7197: replay OEM PC 1936 (SPR[9][25]==1 -> 2036) */
-	0x01080e0f83c88520ULL, /* 7198: JMP PC 1937 */
-	0x0000000000000000ULL, /* 7199: pad */
-	0x0700c00018580523ULL, /* 7200: LD_META SPR[3] <- meta[0x1858] */
-	0x010400000000052fULL, /* 7201: MOVI SPR[16][15:0]  <- 0 (delay slot) */
-	0x010420000000052fULL, /* 7202: MOVI SPR[16][31:16] <- 0 */
-	0x0500f44c00000525ULL, /* 7203: copy SPR[3][31:26] <- SPR[9][21:16] (vport) */
-	0x0408000018d8061fULL, /* 7204: CLR meta[0x18d8] (+ RAW guard) */
-	0x040000180000059bULL, /* 7205: ST_META meta[0x1858] <- SPR[3] (in_port=vport) */
-	0x040000800000061bULL, /* 7206: ST_META meta[0x1860] <- SPR[16] (meta3=0) */
-	0x01080e1401188520ULL, /* 7207: JMP PC 561 (direct UNI hardware ingress) */
+/*
+ * Unified PC 1936 flat dispatcher @ PC 5316..5323 (8 golden slots total):
+ *  - 5316: SPR[9][31:28] == 0x5 (Wi-Fi) -> 5320 -> 10840 (D-15b_body_ext)
+ *  - 5317: SPR[9][31:28] == 0x6 (USB)   -> 5321 -> 11148 (D-22c_body_ext;
+ *          armed by usb_d22_prepare after 11136..11163 is verified in IRAM)
+ */
+static const u64 zx279133_disp_1936_prog[ZX279133_PPU_DISP_1936_WORDS] = {
+	0x0290a64f000100a3ULL, /* 5316: if SPR[9][31:28] == 0x5 -> PC 5320 */
+	0x0000000000000000ULL, /* 5317: USB slot (armed when usb_d22_loaded) */
+	0x02903e4e40068020ULL, /* 5318: replay OEM PC 1936 (SPR[9][25]==1 -> 2036) */
+	ZX279133_PPU_JMP_INSN(1937U, ZX279133_PPU_DISP_1936_PC + 3U),
+	ZX279133_PPU_JMP_INSN(ZX279133_PPU_WIFI_D15B_PC,
+			      ZX279133_PPU_DISP_1936_PC + 4U),
+	ZX279133_PPU_JMP_INSN(ZX279133_PPU_USB_D22C_PC,
+			      ZX279133_PPU_DISP_1936_PC + 5U),
+	0x0000000000000000ULL, /* 5322: pad */
+	0x0000000000000000ULL, /* 5323: pad */
+};
+
+/* D-15a_ext (10824..10839) + D-15b_body_ext (10840..10847): 0 golden slots */
+static const u64 zx279133_wifi_d15_ext_prog[ZX279133_PPU_WIFI_D15A_WORDS +
+					    ZX279133_PPU_WIFI_D15B_WORDS] = {
+	/* D-15a_ext @ PC 10824..10839: WiFi egress -> IDM Q11/Q15 via [r2.0] branch */
+	0x010401000000052fULL, /* 10824: MOVI SPR[16][15:0]  <- 0x8000 */
+	0x010420ae8c00052fULL, /* 10825: MOVI SPR[16][31:16] <- 0x5746 ('WF') */
+	0x0504007800000525ULL, /* 10826: copy SPR[16][5:0]   <- SPR[15][5:0] (da_port) */
+	0x0500807800008520ULL, /* 10827: copy SPR[2][0]      <- SPR[15][0], clr=1 (RAW slot) */
+	0x040000800000061bULL, /* 10828: ST_META meta[0x1860] <- SPR[16] */
+	0x01046000c8000527ULL, /* 10829: MOVI SPR[17][23:16] <- 0x64 (2-cycle r2 guard) */
+	0x0108152795289000ULL, /* 10830: [r2.0] yes=10833 (odd) no=10831 (even) */
+	0x010420033c00052fULL, /* 10831: even vport: SPR[16][31:16] <- 0x019e (Q11, CPU1) */
+	0x0108152895290520ULL, /* 10832: JMP -> PC 10834 */
+	0x010420034400052fULL, /* 10833: odd vport:  SPR[16][31:16] <- 0x01a2 (Q15, CPU0) */
+	0x0102a40000000520ULL, /* 10834: MOVI SPR[10][18] <- 0 (OEM PC 4921) */
+	0x0105e00000000527ULL, /* 10835: MOVI SPR[23][23:16] <- 0 */
+	0x0108152a84698520ULL, /* 10836: JMP -> PC 2259 (VLAN commit + EOP) */
+	0x0000000000000000ULL, /* 10837: pad */
+	0x0000000000000000ULL, /* 10838: pad */
+	0x0000000000000000ULL, /* 10839: pad */
+	/* D-15b_body_ext @ PC 10840..10847: WiFi upstream ingress -> PC 561 */
+	0x0700c00018580523ULL, /* 10840: LD_META SPR[3] <- meta[0x1858] */
+	0x010400000000052fULL, /* 10841: MOVI SPR[16][15:0]  <- 0 (delay slot) */
+	0x010420000000052fULL, /* 10842: MOVI SPR[16][31:16] <- 0 */
+	0x0500f44c00000525ULL, /* 10843: copy SPR[3][31:26] <- SPR[9][21:16] (vport) */
+	0x0408000018d8061fULL, /* 10844: CLR meta[0x18d8] (+ RAW guard) */
+	0x040000180000059bULL, /* 10845: ST_META meta[0x1858] <- SPR[3] */
+	0x040000800000061bULL, /* 10846: ST_META meta[0x1860] <- SPR[16] */
+	0x0108153001188520ULL, /* 10847: JMP -> PC 561 */
 };
 
 /*
- * D-16 (PC 7240..7543): Unified mcode_intel.bin MT7916 0-CPU WOE TX/RX
- * trampolines for ZX279133 & ZX279132 (0x533-free, bank2-free, <8192 CBR,
- * 0x02c0 loop relocated, RX punt queue remapped Q16 -> polled Q11, clean
- * 0x62/0x63 punt stub at PC 7524..7543 bypassing PC 2198/2216 rx_hash).
+ * Hardware-gated WOE PPU trampolines (loaded only when DT `&woe` and >= 1 PCIe
+ * controller are available; 0 WOE slots loaded on non-Wi-Fi / PCIe-disabled boards):
+ *  - Shared Zone E2 resident blocks (both MT7916 & QCN9224):
+ *      * D-17_ext @ PC 10848..10875 (28 slots): isolation/hairpin/WMM/MC2UC
+ *      * D-16b_punt_stub @ PC 10876..10895 (20 slots): clean 0x62/0x63 punt
+ *  - Mutually-exclusive dual overlay across Zone G (5640..5715) & Zone E2 (10896..11099):
+ *      * Variant A (!woe_ext_desc_32b, mt76 MT7916): Zone G 5640..5715 (76/72) + Zone E2 10896..11099 (204/192)
+ *      * Variant B (woe_ext_desc_32b, ath12k QCN9224): Zone G 5640..5647 (8) + Zone E2 10896..11027 (132)
  */
-#define ZX279133_PPU_WIFI_D16A_PC		7240U
-#define ZX279133_PPU_WIFI_D16B_PC		7296U
-#define ZX279133_PPU_WIFI_D16B_PUNT_PC		7524U
 #define ZX279133_PPU_WOE_RX_ORIG_PC		5174U
 #define ZX279133_PPU_PC4757_ORIG		0x0108094b00053620ULL
-#define ZX279133_PPU_PC4757_MP_HOOK		0x0108094b01188520ULL
+#define ZX279133_PPU_PC4757_MP_HOOK		ZX279133_PPU_JMP_INSN(561U, 4757U)
 #define ZX279133_PPU_Q16_TRAP			0x0104200020008524ULL
 #define ZX279133_PPU_Q11_TRAP			0x0104200016008524ULL
 #define ZX279133_PPU_PC4899_ORIG		0x010809920a380520ULL
 #define ZX279133_PPU_PC4902_ORIG		0x010809938a4a8520ULL
-#define ZX279133_PPU_PC4899_D16_HOOK		0x010809920e240520ULL
-#define ZX279133_PPU_PC4902_D16_133_HOOK	0x010809938e360520ULL
-#define ZX279133_PPU_PC4902_D16_132_HOOK	0x010809938e330520ULL
+#define ZX279133_PPU_PC4899_D16_HOOK		ZX279133_PPU_JMP_INSN(ZX279133_PPU_WIFI_D16A_EXT_PC, 4899U)
+#define ZX279133_PPU_PC4902_D16_133_HOOK	ZX279133_PPU_JMP_INSN(ZX279133_PPU_WIFI_D16A_MC_EXT_PC, 4902U)
+#define ZX279133_PPU_PC4902_D16_132_HOOK	ZX279133_PPU_JMP_INSN(ZX279132_PPU_WIFI_D16A_MC_EXT_PC, 4902U)
 #define ZX279133_PPU_PC4960_ORIG		0x010809b084680520ULL
-#define ZX279133_PPU_PC4960_PUNT_HOOK		0x010809b08eb20520ULL
-
-/*
- * D-17 (PC 7544..7571, 28 slots, unified 133/132, 0x533-free, bank2-free,
- * all targets < 8192): Phase C Beyond-OEM Wi-Fi offload trampolines:
- *  - D-17a (7544..7547, Hook PC 4766): Per-VAP client isolation (r36[24]->4256)
- *    and software hairpin inspection (r36[23]->4789 0x65 trap via Q11).
- *  - D-17b (7548..7567, Hook PC 4886): NPU-SQM v5 / OAF 3.0 hw_q (SPR[16][18:16],
- *    gated by r32[28] & SPR[16][24]) -> MT7916 WMM AC (AC_VO/VI/BE/BK) via OEM
- *    ECN-preserving DSCP rewriter PC 4983..5001 (IPv4/IPv6 pre-guarded by PC 4885).
- *  - D-17c (7568..7571, Hook PC 4875 + PC 4878 safe trap): Per-VAP SDT 0x6f
- *    MC-to-UC gate (r36[22]) with miss redirected from PC 4268 DROP -> PC 4924 CPU.
- */
-#define ZX279133_PPU_WIFI_D17_PC		7544U
+#define ZX279133_PPU_PC4960_PUNT_HOOK		ZX279133_PPU_JMP_INSN(ZX279133_PPU_WIFI_D16B_PUNT_PC, 4960U)
 #define ZX279133_PPU_PC4766_ORIG		0x0701000018500523ULL
-#define ZX279133_PPU_PC4766_D17A_HOOK		0x0108094f8ebc0520ULL
+#define ZX279133_PPU_PC4766_D17A_HOOK		ZX279133_PPU_JMP_INSN(ZX279133_PPU_WIFI_D17_PC, 4766U)
 #define ZX279133_PPU_PC4875_ORIG		0x01080986099e3bc0ULL
-#define ZX279133_PPU_PC4875_D17C_HOOK		0x010809860ec80520ULL
+#define ZX279133_PPU_PC4875_D17C_HOOK		ZX279133_PPU_JMP_INSN(ZX279133_PPU_WIFI_D17_PC + 24U, 4875U)
 #define ZX279133_PPU_PC4878_ORIG		0x01080987885653e0ULL
 #define ZX279133_PPU_PC4878_SAFE_TRAP		0x01080987899e53e0ULL
 #define ZX279133_PPU_PC4886_ORIG		0x02909b720006c020ULL
-#define ZX279133_PPU_PC4886_D17B_HOOK		0x0108098b8ebe0520ULL
+#define ZX279133_PPU_PC4886_D17B_HOOK		ZX279133_PPU_JMP_INSN(ZX279133_PPU_WIFI_D17_PC + 4U, 4886U)
 
-static const u64 zx279133_ppu_d17[28] = {
-	/* D-17a (7544..7547): Per-VAP isolation & hairpin CPU gate */
-	/* 7544 */ 0x01080ebc88504b00ULL, /* [r36.24] br yes=4256 no=7545 */
-	/* 7545 */ 0x01080ebd095acae0ULL, /* [r36.23] br yes=4789 no=7546 */
-	/* 7546 */ 0x0701000018500523ULL, /* replay PC 4766: ld r4 <- meta[0x1850] */
-	/* 7547 */ 0x01080ebe094f8520ULL, /* br yes=4767 */
-	/* D-17b (7548..7567): SQM/OAF hw_q -> WMM AC via OEM PC 4983 */
-	/* 7548 */ 0x01080ebe8ec6bf80ULL, /* [!r32.28] br yes=7565 no=7549 */
-	/* 7549 */ 0x0500808400008528ULL, /* copy r2[8:0] <- r16[24:16] clr=1 */
-	/* 7550 */ 0x0000000000000000ULL, /* nop (RAW guard before cond on r2) */
-	/* 7551 */ 0x01080ec00ec69500ULL, /* [!r2.8] br yes=7565 no=7552 */
-	/* 7552 */ 0x01080ec08ec39040ULL, /* [r2.2] br yes=7559 no=7553 */
-	/* 7553 */ 0x01080ec10ec21020ULL, /* [r2.1] br yes=7556 no=7554 */
-	/* 7554 */ 0x0106400060008525ULL, /* movi r25[5:0], 0x30 (q0/1 -> AC_VO CS6) */
-	/* 7555 */ 0x01080ec209bb8520ULL, /* br yes=4983 */
-	/* 7556 */ 0x01080ec28ec59000ULL, /* [r2.0] br yes=7563 no=7557 */
-	/* 7557 */ 0x0106400040008525ULL, /* movi r25[5:0], 0x20 (q2 -> AC_VI CS4) */
-	/* 7558 */ 0x01080ec389bb8520ULL, /* br yes=4983 */
-	/* 7559 */ 0x01080ec40ec49020ULL, /* [r2.1] br yes=7561 no=7560 */
-	/* 7560 */ 0x01080ec48ec59400ULL, /* [!r2.0] br yes=7563 no=7561 */
-	/* 7561 */ 0x0106400010008525ULL, /* movi r25[5:0], 0x08 (q5..7 -> AC_BK CS1) */
-	/* 7562 */ 0x01080ec589bb8520ULL, /* br yes=4983 */
-	/* 7563 */ 0x0106400000008525ULL, /* movi r25[5:0], 0x00 (q3/4 -> AC_BE CS0) */
-	/* 7564 */ 0x01080ec689bb8520ULL, /* br yes=4983 */
-	/* 7565 */ 0x02909b720006c020ULL, /* replay PC 4886: cbr r46[8]==1 -> 4982 */
-	/* 7566 */ 0x01080ec7898b8520ULL, /* br yes=4887 */
-	/* 7567 */ 0x0000000000000000ULL, /* nop (4-align pad) */
-	/* D-17c (7568..7571): Per-VAP SDT 0x6f MC-to-UC gate */
-	/* 7568 */ 0x01080ec8899e3bc0ULL, /* [r32.30] br yes=4924 no=7569 */
-	/* 7569 */ 0x01080ec9099e4ec0ULL, /* [!r36.22] br yes=4924 no=7570 */
-	/* 7570 */ 0x01080ec989860520ULL, /* br yes=4876 */
-	/* 7571 */ 0x0000000000000000ULL, /* nop (4-align pad) */
+static const u64 zx279133_ppu_d17[ZX279133_PPU_WIFI_D17_WORDS] = {
+	/* 10848 */ 0x0108153088504b00ULL, 0x01081531095acae0ULL, 0x0701000018500523ULL, 0x01081532094f8520ULL,
+	/* 10852 */ 0x01081532953abf80ULL, 0x0500808400008528ULL, 0x0000000000000000ULL, 0x01081534153a9500ULL,
+	/* 10856 */ 0x0108153495379040ULL, 0x0108153515361020ULL, 0x0106400060008525ULL, 0x0108153609bb8520ULL,
+	/* 10860 */ 0x0108153695399000ULL, 0x0106400040008525ULL, 0x0108153789bb8520ULL, 0x0108153815389020ULL,
+	/* 10864 */ 0x0108153895399400ULL, 0x0106400010008525ULL, 0x0108153989bb8520ULL, 0x0106400000008525ULL,
+	/* 10868 */ 0x0108153a89bb8520ULL, 0x02909b720006c020ULL, 0x0108153b898b8520ULL, 0x0000000000000000ULL,
+	/* 10872 */ 0x0108153c899e3bc0ULL, 0x0108153d099e4ec0ULL, 0x0108153d89860520ULL, 0x0000000000000000ULL,
+};
+
+static const u64 zx279133_ppu_d16b_punt_stub[ZX279133_PPU_WIFI_D16B_PUNT_WORDS] = {
+	/* 10876 */ 0x0102800000000520ULL, 0x0701000018380523ULL, 0x0701400018280523ULL, 0x0707800018100523ULL,
+	/* 10880 */ 0x0706000018400523ULL, 0x0501205000000520ULL, 0x010144001e000525ULL, 0x050150a400000527ULL,
+	/* 10884 */ 0x05078e8400000528ULL, 0x050624a00000052dULL, 0x040000200000039bULL, 0x040000280000029bULL,
+	/* 10888 */ 0x040000f00000011bULL, 0x040000c00000041bULL, 0x0400008000000799ULL, 0x0400008c000007d9ULL,
+	/* 10892 */ 0x0018000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
 };
 
 /*
- * D-16b clean punt stub (PC 7524..7543): replays mcode_intel PC 2199 +
- * PC 2201..2215 + PC 2217 COMMIT_EOP directly, bypassing PC 2198 (CALL 2570
- * on RXD_DW1[15]) and PC 2216 -> PC 6592 (rx_hash/D-11/D-04/D-12, which
- * would misread r10=RXD_DW0 & r18=DDR_PA as L3/L4 offsets on 32B/48B traps).
+ * Basic-block-dissected MT7916 (mt76) 0-CPU WOE microcode (v2.0):
+ *  - Only basic blocks directly targeted by 13-bit CBR (0x0290/0x0298) reside
+ *    in Zone G WOE_LOW_OVERLAY (PC 5640..5715, 76 words total: d16a_commit [24],
+ *    d16b_uc_commit [40], d16b_cbr_traps [12]).
+ *  - All 14/16-bit SPA/JMP/BR-entered blocks sink into Zone E2 WOE_HIGH_OVERLAY
+ *    (PC 10896..11099, 204 words on 133 / 192 words on 132) with 0 extra cycles.
  */
-static const u64 zx279133_ppu_d16b_punt_stub[20] = {
-	/* 7524 */ 0x0102800000000520ULL, 0x0701000018380523ULL, 0x0701400018280523ULL, 0x0707800018100523ULL,
-	/* 7528 */ 0x0706000018400523ULL, 0x0501205000000520ULL, 0x010144001e000525ULL, 0x050150a400000527ULL,
-	/* 7532 */ 0x05078e8400000528ULL, 0x050624a00000052dULL, 0x040000200000039bULL, 0x040000280000029bULL,
-	/* 7536 */ 0x040000f00000011bULL, 0x040000c00000041bULL, 0x0400008000000799ULL, 0x0400008c000007d9ULL,
-	/* 7540 */ 0x0018000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+static const u64 zx279133_ppu_d16a_low_133[ZX279133_PPU_WIFI_D16A_LOW_WORDS] = {
+	/*  5640 */ 0x040000e400000619ULL, 0x040000d000000659ULL, 0x040000e400000699ULL, 0x040000e8000006dbULL,
+	/*  5644 */ 0x0700c00018100523ULL, 0x0701000018280523ULL, 0x0701400018400523ULL, 0x0707800018000523ULL,
+	/*  5648 */ 0x0500cf4b40000528ULL, 0x0501052980000525ULL, 0x050110a400000527ULL, 0x050122ba00000524ULL,
+	/*  5652 */ 0x05012c5080000520ULL, 0x050164a00000052dULL, 0x0507954200000520ULL, 0x0507814d80000529ULL,
+	/*  5656 */ 0x040000180000011bULL, 0x040000200000029bULL, 0x040000280000041bULL, 0x040000f00000001bULL,
+	/*  5660 */ 0x0018000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
 };
 
-static const u64 zx279133_ppu_d16a_133[48] = {
-	/*   0 */ 0x0507516200008529ULL, 0x01075007fe004f69ULL, 0x0106be0000008520ULL, 0x0106fe0002008520ULL,
-	/*   4 */ 0x020680a0000801efULL, 0x050720a00000852fULL, 0x0507412000000527ULL, 0x0107700002000527ULL,
-	/*   8 */ 0x050640a00000852fULL, 0x0298e2a000129d0fULL, 0x010640009000852fULL, 0x0000000000000000ULL,
-	/*  12 */ 0x040000e400000619ULL, 0x040000d000000659ULL, 0x040000e400000699ULL, 0x040000e8000006dbULL,
-	/*  16 */ 0x0700c00018100523ULL, 0x0701000018280523ULL, 0x0701400018400523ULL, 0x0707800018000523ULL,
-	/*  20 */ 0x0500cf4b40000528ULL, 0x0501052980000525ULL, 0x050110a400000527ULL, 0x050122ba00000524ULL,
-	/*  24 */ 0x05012c5080000520ULL, 0x050164a00000052dULL, 0x0507954200000520ULL, 0x0507814d80000529ULL,
-	/*  28 */ 0x040000180000011bULL, 0x040000200000029bULL, 0x040000280000041bULL, 0x040000f00000001bULL,
-	/*  32 */ 0x0018000000000000ULL, 0x0000000000000000ULL, 0x0507512d40008529ULL, 0x01080e360e250520ULL,
-	/*  36 */ 0x0011a0000000000fULL, 0x0601a092148000e7ULL, 0x0500c1340000852fULL, 0x0701000028022880ULL,
-	/*  40 */ 0x0701000028002861ULL, 0x0000000000000000ULL, 0x0500c02140002882ULL, 0x0500c02240002862ULL,
-	/*  44 */ 0x0540001800000523ULL, 0x0018000ce1000002ULL, 0x01080e3b89a554e0ULL, 0x01080e3c0e350520ULL,
+static const u64 zx279133_ppu_d16a_ext_133[ZX279133_PPU_WIFI_D16A_EXT_WORDS] = {
+	/* 10896 */ 0x0507516200008529ULL, 0x01075007fe004f69ULL, 0x0106be0000008520ULL, 0x0106fe0002008520ULL,
+	/* 10900 */ 0x020680a0000801efULL, 0x050720a00000852fULL, 0x0507412000000527ULL, 0x0107700002000527ULL,
+	/* 10904 */ 0x050640a00000852fULL, 0x0298b0a000111d0fULL, 0x010640009000852fULL, 0x0108154e0b040520ULL,
+	/* 10908 */ 0x0507512d40008529ULL, 0x0108154f15490520ULL, 0x0011a0000000000fULL, 0x0601a092148000e7ULL,
+	/* 10912 */ 0x0500c1340000852fULL, 0x0701000028022880ULL, 0x0701000028002861ULL, 0x0000000000000000ULL,
+	/* 10916 */ 0x0500c02140002882ULL, 0x0500c02240002862ULL, 0x0540001800000523ULL, 0x0018000ce1000002ULL,
+	/* 10920 */ 0x0108155489a554e0ULL, 0x01081555154e0520ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
 };
 
-static const u64 zx279133_ppu_d16a_132[32] = {
-	/*   0 */ 0x0507516200008529ULL, 0x01075007fe004f69ULL, 0x0106be0000008520ULL, 0x0106fe0002008520ULL,
-	/*   4 */ 0x020680a0000801efULL, 0x050720a00000852fULL, 0x0507412000000527ULL, 0x0107700002000527ULL,
-	/*   8 */ 0x050640a00000852fULL, 0x0298e2a000129d0fULL, 0x010640009000852fULL, 0x0000000000000000ULL,
-	/*  12 */ 0x040000c80000061bULL, 0x040000d80000069fULL, 0x040000e80000079fULL, 0x0700c00018100523ULL,
-	/*  16 */ 0x0701000018280523ULL, 0x0701400018400523ULL, 0x0707800018500523ULL, 0x0500cf2b00000528ULL,
-	/*  20 */ 0x0501052980000525ULL, 0x050110a400000527ULL, 0x050122ba00000523ULL, 0x050164a00000052dULL,
-	/*  24 */ 0x0507b05080000520ULL, 0x040000180000011bULL, 0x040000200000029bULL, 0x040000280000041bULL,
-	/*  28 */ 0x040000f00000051bULL, 0x0018000000000000ULL, 0x0507512d40008529ULL, 0x01080e340e250520ULL,
+static const u64 zx279133_ppu_d16a_low_132[ZX279132_PPU_WIFI_D16A_LOW_WORDS] = {
+	/*  5640 */ 0x040000c80000061bULL, 0x040000d80000069fULL, 0x040000e80000079fULL, 0x0700c00018100523ULL,
+	/*  5644 */ 0x0701000018280523ULL, 0x0701400018400523ULL, 0x0707800018500523ULL, 0x0500cf2b00000528ULL,
+	/*  5648 */ 0x0501052980000525ULL, 0x050110a400000527ULL, 0x050122ba00000523ULL, 0x050164a00000052dULL,
+	/*  5652 */ 0x0507b05080000520ULL, 0x040000180000011bULL, 0x040000200000029bULL, 0x040000280000041bULL,
+	/*  5656 */ 0x040000f00000051bULL, 0x0018000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
 };
 
-static const u64 zx279133_ppu_d16b_133[228] = {
-	/*   0 */ 0x0000000000000000ULL, 0x0140000000000523ULL, 0x0018000c80000002ULL, 0x01080e420e75bfe0ULL,
-	/*   4 */ 0x0703400019000520ULL, 0x0702c00019220527ULL, 0x01080e438e70f000ULL, 0x0703400019320527ULL,
-	/*   8 */ 0x0290e65700046421ULL, 0x0290e65e00056403ULL, 0x0013e0000000000fULL, 0x0520c85cc9638520ULL,
-	/*  12 */ 0x0521085cd9c38520ULL, 0x0103e000900031efULL, 0x0503e26380000521ULL, 0x0600c018040001efULL,
-	/*  16 */ 0x0203e07c000601efULL, 0x0000000000000000ULL, 0x0603e07c030001efULL, 0x0702400019520523ULL,
-	/*  20 */ 0x0613c0500f8001efULL, 0x0000000000000000ULL, 0x0290e6780006200fULL, 0x01080e4c0e8a0da0ULL,
-	/*  24 */ 0x0290e665c0056402ULL, 0x01080e4d0e75b2e0ULL, 0x01080e4d8e72b5c0ULL, 0x01080e4e0e76a140ULL,
-	/*  28 */ 0x01080e4e8e77a4e0ULL, 0x0750000019540520ULL, 0x0750100019520520ULL, 0x0750200019600520ULL,
-	/*  32 */ 0x07503000195e0520ULL, 0x07504000195c0520ULL, 0x07505000195a0520ULL, 0x0018000dc1800004ULL,
-	/*  36 */ 0x01080e528e79dbe0ULL, 0x0290e7670006a041ULL, 0x0500c16c0000852fULL, 0x0500c06400000522ULL,
-	/*  40 */ 0x0540001800000523ULL, 0x0018000ce1000002ULL, 0x01080e558e79d4e0ULL, 0x01080e560e823b00ULL,
-	/*  44 */ 0x0700c00019620523ULL, 0x05041d4600008525ULL, 0x050428190000052bULL, 0x0504014780000521ULL,
-	/*  48 */ 0x0700c00018580523ULL, 0x0504756080008525ULL, 0x05045a1e00000521ULL, 0x0704800019020523ULL,
-	/*  52 */ 0x0700c00019420523ULL, 0x0504f07c00008527ULL, 0x0504d4780000052dULL, 0x0504d01800000521ULL,
-	/*  56 */ 0x0505316740008521ULL, 0x05052c4a00000521ULL, 0x0505166400000523ULL, 0x050501620000052aULL,
-	/*  60 */ 0x05057f4200008520ULL, 0x0505514d80000529ULL, 0x0105500002000520ULL, 0x0015c0000001001fULL,
-	/*  64 */ 0x0505b16800000527ULL, 0x01080e610e69d640ULL, 0x040000880000101fULL, 0x040000980000111fULL,
-	/*  68 */ 0x040000a80000121fULL, 0x040000b80000131fULL, 0x0700c00018400523ULL, 0x0000000000000000ULL,
-	/*  72 */ 0x0100e4004000052dULL, 0x0500c09a8000052dULL, 0x0000000000000000ULL, 0x040000180000041bULL,
-	/*  76 */ 0x0701000018100523ULL, 0x0701400018280523ULL, 0x01010e0356000528ULL, 0x010144001e000525ULL,
-	/*  80 */ 0x040000200000011bULL, 0x040000280000029bULL, 0x0018000000000000ULL, 0x040800001902141fULL,
-	/*  84 */ 0x040800001912151fULL, 0x040000880000101fULL, 0x040000980000111fULL, 0x040000a80000121fULL,
-	/*  88 */ 0x040000b80000131fULL, 0x010500006000052dULL, 0x01046000c6000527ULL, 0x010470002c000526ULL,
-	/*  92 */ 0x001420000000000fULL, 0x0104200016008524ULL, 0x0000000000000000ULL, 0x020420840064c1efULL,
-	/*  96 */ 0x01080e708eb20520ULL, 0x0104700020000526ULL, 0x01080e718e7d8520ULL, 0x010470002e000526ULL,
-	/* 100 */ 0x01080e728e7d8520ULL, 0x0104700030000526ULL, 0x01080e738e7d8520ULL, 0x0104700032000526ULL,
-	/* 104 */ 0x01080e748e7d8520ULL, 0x0104700028000526ULL, 0x01080e758e7d8520ULL, 0x0104700026000526ULL,
-	/* 108 */ 0x01080e768e7d8520ULL, 0x0104700022000526ULL, 0x01080e778e7d8520ULL, 0x010470002a000526ULL,
-	/* 112 */ 0x01080e788e7d8520ULL, 0x0104700034000526ULL, 0x01080e798e7d8520ULL, 0x0104700008000526ULL,
-	/* 116 */ 0x01080e7a8e7d8520ULL, 0x0104700024000526ULL, 0x01080e7b8e7d8520ULL, 0x0104700038000526ULL,
-	/* 120 */ 0x01080e7c8e7d8520ULL, 0x0104700044000526ULL, 0x01080e7d8e7d8520ULL, 0x040800001902101fULL,
-	/* 124 */ 0x040800001912111fULL, 0x010500004000052dULL, 0x001420000000000fULL, 0x0104200016008524ULL,
-	/* 128 */ 0x0000000000000000ULL, 0x020420840064c1efULL, 0x01046000c4000527ULL, 0x01080e820eb20520ULL,
-	/* 132 */ 0x01080e828e5635a0ULL, 0x000e400000037f1fULL, 0x001140000001001fULL, 0x0500c0c80000852bULL,
-	/* 136 */ 0x0100ee003e000525ULL, 0x0548402800000527ULL, 0x0548001800000523ULL, 0x0018000340000003ULL,
-	/* 140 */ 0x0290e503c0058401ULL, 0x0100600008000527ULL, 0x0018000000000007ULL, 0x01080e880e88bbe0ULL,
-	/* 144 */ 0x02c000081d0e1cacULL, 0x0300000000080fd9ULL, 0x0018000000000601ULL, 0x01080e8a0e560520ULL,
-	/* 148 */ 0x001180000000001fULL, 0x0201807c002440e7ULL, 0x0000000000000000ULL, 0x028a007c40004000ULL,
-	/* 152 */ 0x0700c00008060520ULL, 0x0700c0000ffe1800ULL, 0x0000000000000000ULL, 0x0290e61800252487ULL,
-	/* 156 */ 0x07503000081c0520ULL, 0x0750300008141800ULL, 0x07502000081e0520ULL, 0x0750200008161800ULL,
-	/* 160 */ 0x0750100008100520ULL, 0x0750100008181800ULL, 0x0750000008120520ULL, 0x07500000081a1800ULL,
-	/* 164 */ 0x0750500008180520ULL, 0x0750500008201800ULL, 0x07504000081a0520ULL, 0x0750400008221800ULL,
-	/* 168 */ 0x0018000dc1800004ULL, 0x01080e950e79dbe0ULL, 0x0290e7670006a041ULL, 0x0700c00008240520ULL,
-	/* 172 */ 0x0700c000081c1800ULL, 0x0501016c0000852fULL, 0x0501001900000522ULL, 0x0503201900000523ULL,
-	/* 176 */ 0x0540002000000523ULL, 0x0018000ce1000002ULL, 0x01080e998e79d4e0ULL, 0x01080e9a0e7bd640ULL,
-	/* 180 */ 0x0290e74780072021ULL, 0x0010c0000000001fULL, 0x0700c00008200521ULL, 0x0700c00008281801ULL,
-	/* 184 */ 0x0000000000000000ULL, 0x0210c8190000416bULL, 0x0000000000000000ULL, 0x0100c81ffe00002bULL,
-	/* 188 */ 0x05041d4600008525ULL, 0x050428190000052bULL, 0x0104040002000520ULL, 0x0104000006000521ULL,
-	/* 192 */ 0x0700c00018580523ULL, 0x0504756080008525ULL, 0x05045a1e00000521ULL, 0x0704800019020523ULL,
-	/* 196 */ 0x0504f07c00008527ULL, 0x0504d4780000052dULL, 0x0104d00000000521ULL, 0x0505316740008521ULL,
-	/* 200 */ 0x05052c4a00000521ULL, 0x0105240002000520ULL, 0x0505166400000523ULL, 0x050501620000052aULL,
-	/* 204 */ 0x05057f4200008520ULL, 0x0505514d80000529ULL, 0x0105500002000520ULL, 0x0015c0000001001fULL,
-	/* 208 */ 0x040000880000101fULL, 0x040000980000111fULL, 0x040000a80000121fULL, 0x040000b80000131fULL,
-	/* 212 */ 0x0700c00018400523ULL, 0x0000000000000000ULL, 0x0100e4004000052dULL, 0x0500c09a8000052dULL,
-	/* 216 */ 0x0000000000000000ULL, 0x040000180000041bULL, 0x0701000018100523ULL, 0x0701400018280523ULL,
-	/* 220 */ 0x01010e0356000528ULL, 0x010144001e000525ULL, 0x040000200000011bULL, 0x040000280000029bULL,
-	/* 224 */ 0x0018000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+static const u64 zx279133_ppu_d16a_ext_132[ZX279132_PPU_WIFI_D16A_EXT_WORDS] = {
+	/* 10896 */ 0x0507516200008529ULL, 0x01075007fe004f69ULL, 0x0106be0000008520ULL, 0x0106fe0002008520ULL,
+	/* 10900 */ 0x020680a0000801efULL, 0x050720a00000852fULL, 0x0507412000000527ULL, 0x0107700002000527ULL,
+	/* 10904 */ 0x050640a00000852fULL, 0x0298b0a000111d0fULL, 0x010640009000852fULL, 0x0108154e0b040520ULL,
+	/* 10908 */ 0x0507512d40008529ULL, 0x0108154f15490520ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
 };
 
-static const u64 zx279133_ppu_d16b_132[224] = {
-	/*   0 */ 0x0000000000000000ULL, 0x0140000000000523ULL, 0x0018000c80000002ULL, 0x01080e420e763fe0ULL,
-	/*   4 */ 0x0703400019000520ULL, 0x0702c00019220527ULL, 0x01080e438e717000ULL, 0x0703400019320527ULL,
-	/*   8 */ 0x0290e65700048421ULL, 0x0290e65e00058403ULL, 0x0290e665c0058402ULL, 0x0013e0000000000fULL,
-	/*  12 */ 0x0520c85cc9638520ULL, 0x0521085cd9c38520ULL, 0x0103e000900031efULL, 0x0503e26380000521ULL,
-	/*  16 */ 0x0600c018040001efULL, 0x0203e07c000601efULL, 0x0000000000000000ULL, 0x0603e07c030001efULL,
-	/*  20 */ 0x0702400019520523ULL, 0x0613c0500f8001efULL, 0x0000000000000000ULL, 0x0290e6780006400fULL,
-	/*  24 */ 0x01080e4c8e898da0ULL, 0x01080e4d0e7632e0ULL, 0x01080e4d8e7335c0ULL, 0x01080e4e0e772140ULL,
-	/*  28 */ 0x01080e4e8e7824e0ULL, 0x0750000019540520ULL, 0x0750100019520520ULL, 0x0750200019600520ULL,
-	/*  32 */ 0x07503000195e0520ULL, 0x07504000195c0520ULL, 0x07505000195a0520ULL, 0x0018000dc1800004ULL,
-	/*  36 */ 0x01080e528e7a5be0ULL, 0x0290e7670006c041ULL, 0x0500c16c0000852fULL, 0x0500c06400000522ULL,
-	/*  40 */ 0x0000000000000000ULL, 0x0540001800000523ULL, 0x0018000ce1000002ULL, 0x01080e560e81bb00ULL,
-	/*  44 */ 0x0700c00019620523ULL, 0x05041d4600008525ULL, 0x050428190000052bULL, 0x0504014780000521ULL,
-	/*  48 */ 0x0700c00018580523ULL, 0x0504756080008525ULL, 0x028c5c1e800c8005ULL, 0x0704800019020523ULL,
-	/*  52 */ 0x0700c00019420523ULL, 0x0504f07c00008527ULL, 0x0504d4780000052dULL, 0x0504d01800000521ULL,
-	/*  56 */ 0x0505316740008521ULL, 0x05052c4a00000521ULL, 0x0505166400000523ULL, 0x050501620000052aULL,
-	/*  60 */ 0x0105700000008527ULL, 0x05054b4cc000052cULL, 0x0015c0000001001fULL, 0x0505b16800000527ULL,
-	/*  64 */ 0x01080e608e6a5640ULL, 0x040000880000101fULL, 0x040000980000111fULL, 0x040000a80000121fULL,
-	/*  68 */ 0x040000b80000131fULL, 0x0700c00018400523ULL, 0x0000000000000000ULL, 0x0100e4004000052dULL,
-	/*  72 */ 0x0000000000000000ULL, 0x040000180000041bULL, 0x0701000018100523ULL, 0x0701400018280523ULL,
-	/*  76 */ 0x0707800018500523ULL, 0x01010e0356000528ULL, 0x010144001e000525ULL, 0x0107b00000000520ULL,
-	/*  80 */ 0x040000200000011bULL, 0x040000280000029bULL, 0x040000f00000051bULL, 0x0018000000000000ULL,
-	/*  84 */ 0x040800001902141fULL, 0x040800001912151fULL, 0x040000880000101fULL, 0x040000980000111fULL,
-	/*  88 */ 0x040000a80000121fULL, 0x040000b80000131fULL, 0x010500006000052dULL, 0x01046000c6000527ULL,
-	/*  92 */ 0x010470002c000526ULL, 0x001420000000000fULL, 0x0104200016008524ULL, 0x0000000000000000ULL,
-	/*  96 */ 0x020420840064c1efULL, 0x01080e710eb20520ULL, 0x0104700020000526ULL, 0x01080e720e7d0520ULL,
-	/* 100 */ 0x010470002e000526ULL, 0x01080e730e7d0520ULL, 0x0104700030000526ULL, 0x01080e740e7d0520ULL,
-	/* 104 */ 0x0104700032000526ULL, 0x01080e750e7d0520ULL, 0x0104700028000526ULL, 0x01080e760e7d0520ULL,
-	/* 108 */ 0x0104700026000526ULL, 0x01080e770e7d0520ULL, 0x0104700022000526ULL, 0x01080e780e7d0520ULL,
-	/* 112 */ 0x010470002a000526ULL, 0x01080e790e7d0520ULL, 0x0104700034000526ULL, 0x01080e7a0e7d0520ULL,
-	/* 116 */ 0x0104700008000526ULL, 0x01080e7b0e7d0520ULL, 0x0104700024000526ULL, 0x01080e7c0e7d0520ULL,
-	/* 120 */ 0x0104700038000526ULL, 0x01080e7d0e7d0520ULL, 0x040800001902101fULL, 0x040800001912111fULL,
-	/* 124 */ 0x010500004000052dULL, 0x001420000000000fULL, 0x0104200016008524ULL, 0x0000000000000000ULL,
-	/* 128 */ 0x020420840064c1efULL, 0x01046000c4000527ULL, 0x01080e818eb20520ULL, 0x01080e820e5635a0ULL,
-	/* 132 */ 0x000e400000037f1fULL, 0x001140000001001fULL, 0x0500c0c80000852bULL, 0x0100ee003e000525ULL,
-	/* 136 */ 0x0548402800000527ULL, 0x0548001800000523ULL, 0x0018000340000003ULL, 0x0290e503c0058401ULL,
-	/* 140 */ 0x0100600008000527ULL, 0x0018000000000007ULL, 0x01080e878e883be0ULL, 0x02c000081d0d1cacULL,
-	/* 144 */ 0x0300000000080fd9ULL, 0x0018000000000601ULL, 0x01080e898e560520ULL, 0x001180000000001fULL,
-	/* 148 */ 0x0201807c002440e7ULL, 0x0000000000000000ULL, 0x028a007c40004000ULL, 0x0700c00008060520ULL,
-	/* 152 */ 0x0700c0000ffe1800ULL, 0x0000000000000000ULL, 0x0290e61800254487ULL, 0x07503000081c0520ULL,
-	/* 156 */ 0x0750300008141800ULL, 0x07502000081e0520ULL, 0x0750200008161800ULL, 0x0750100008100520ULL,
-	/* 160 */ 0x0750100008181800ULL, 0x0750000008120520ULL, 0x07500000081a1800ULL, 0x0750500008180520ULL,
-	/* 164 */ 0x0750500008201800ULL, 0x07504000081a0520ULL, 0x0750400008221800ULL, 0x0018000dc1800004ULL,
-	/* 168 */ 0x01080e948e7a5be0ULL, 0x0290e7670006c041ULL, 0x0700c00008240520ULL, 0x0700c000081c1800ULL,
-	/* 172 */ 0x0501016c0000852fULL, 0x0501001900000522ULL, 0x0503201900000523ULL, 0x0540002000000523ULL,
-	/* 176 */ 0x0018000ce1000002ULL, 0x01080e990e7c5640ULL, 0x0010c0000000001fULL, 0x0700c00008200521ULL,
-	/* 180 */ 0x0700c00008281801ULL, 0x0000000000000000ULL, 0x0210c8190000416bULL, 0x0000000000000000ULL,
-	/* 184 */ 0x0100c81ffe00002bULL, 0x05041d4600008525ULL, 0x050428190000052bULL, 0x0104040002000520ULL,
-	/* 188 */ 0x0104000006000521ULL, 0x0700c00018580523ULL, 0x0504756080008525ULL, 0x028c5c1e800c8005ULL,
-	/* 192 */ 0x0704800019020523ULL, 0x0504f07c00008527ULL, 0x0504d4780000052dULL, 0x0104d00000000521ULL,
-	/* 196 */ 0x0505316740008521ULL, 0x05052c4a00000521ULL, 0x0105240002000520ULL, 0x0505166400000523ULL,
-	/* 200 */ 0x050501620000052aULL, 0x0105700000008527ULL, 0x05054b4cc000052cULL, 0x0015c0000001001fULL,
-	/* 204 */ 0x040000880000101fULL, 0x040000980000111fULL, 0x040000a80000121fULL, 0x040000b80000131fULL,
-	/* 208 */ 0x0700c00018400523ULL, 0x0000000000000000ULL, 0x0100e4004000052dULL, 0x0000000000000000ULL,
-	/* 212 */ 0x040000180000041bULL, 0x0701000018100523ULL, 0x0701400018280523ULL, 0x0707800018500523ULL,
-	/* 216 */ 0x01010e0356000528ULL, 0x010144001e000525ULL, 0x0107b00000000520ULL, 0x040000200000011bULL,
-	/* 220 */ 0x040000280000029bULL, 0x040000f00000051bULL, 0x0018000000000000ULL, 0x0000000000000000ULL,
+static const u64 zx279133_ppu_d16b_low_133[ZX279133_PPU_WIFI_D16B_LOW_WORDS] = {
+	/*  5664 */ 0x0700c00019620523ULL, 0x05041d4600008525ULL, 0x050428190000052bULL, 0x0504014780000521ULL,
+	/*  5668 */ 0x0700c00018580523ULL, 0x0504756080008525ULL, 0x05045a1e00000521ULL, 0x0704800019020523ULL,
+	/*  5672 */ 0x0700c00019420523ULL, 0x0504f07c00008527ULL, 0x0504d4780000052dULL, 0x0504d01800000521ULL,
+	/*  5676 */ 0x0505316740008521ULL, 0x05052c4a00000521ULL, 0x0505166400000523ULL, 0x050501620000052aULL,
+	/*  5680 */ 0x05057f4200008520ULL, 0x0505514d80000529ULL, 0x0105500002000520ULL, 0x0015c0000001001fULL,
+	/*  5684 */ 0x0505b16800000527ULL, 0x01080b1b156c5640ULL, 0x040000880000101fULL, 0x040000980000111fULL,
+	/*  5688 */ 0x040000a80000121fULL, 0x040000b80000131fULL, 0x0700c00018400523ULL, 0x0000000000000000ULL,
+	/*  5692 */ 0x0100e4004000052dULL, 0x0500c09a8000052dULL, 0x0000000000000000ULL, 0x040000180000041bULL,
+	/*  5696 */ 0x0701000018100523ULL, 0x0701400018280523ULL, 0x01010e0356000528ULL, 0x010144001e000525ULL,
+	/*  5700 */ 0x040000200000011bULL, 0x040000280000029bULL, 0x0018000000000000ULL, 0x0000000000000000ULL,
+	/*  5704 */ 0x010470002e000526ULL, 0x01080b25157a0520ULL, 0x0104700028000526ULL, 0x01080b26157a0520ULL,
+	/*  5708 */ 0x0104700026000526ULL, 0x01080b27157a0520ULL, 0x0104700034000526ULL, 0x01080b28157a0520ULL,
+	/*  5712 */ 0x0104700024000526ULL, 0x01080b29157a0520ULL, 0x0104700044000526ULL, 0x01080b2a157a0520ULL,
+};
+
+static const u64 zx279133_ppu_d16b_ext_133[ZX279133_PPU_WIFI_D16B_EXT_WORDS] = {
+	/* 10924 */ 0x0000000000000000ULL, 0x0140000000000523ULL, 0x0018000c80000002ULL, 0x010815580b263fe0ULL,
+	/* 10928 */ 0x0703400019000520ULL, 0x0702c00019220527ULL, 0x0108155995737000ULL, 0x0703400019320527ULL,
+	/* 10932 */ 0x0290b25700010421ULL, 0x0290b25e00018403ULL, 0x0013e0000000000fULL, 0x0520c85cc9638520ULL,
+	/* 10936 */ 0x0521085cd9c38520ULL, 0x0103e000900031efULL, 0x0503e26380000521ULL, 0x0600c018040001efULL,
+	/* 10940 */ 0x0203e07c000601efULL, 0x0000000000000000ULL, 0x0603e07c030001efULL, 0x0702400019520523ULL,
+	/* 10944 */ 0x0613c0500f8001efULL, 0x0000000000000000ULL, 0x0290b2780001c00fULL, 0x0108156215868da0ULL,
+	/* 10948 */ 0x0290b265c0018402ULL, 0x010815630b2632e0ULL, 0x01081563957435c0ULL, 0x0108156415762140ULL,
+	/* 10952 */ 0x01081564957724e0ULL, 0x0750000019540520ULL, 0x0750100019520520ULL, 0x0750200019600520ULL,
+	/* 10956 */ 0x07503000195e0520ULL, 0x07504000195c0520ULL, 0x07505000195a0520ULL, 0x0018000dc1800004ULL,
+	/* 10960 */ 0x0108156895785be0ULL, 0x0290b36700020041ULL, 0x0500c16c0000852fULL, 0x0500c06400000522ULL,
+	/* 10964 */ 0x0540001800000523ULL, 0x0018000ce1000002ULL, 0x0108156b957854e0ULL, 0x01080b10157ebb00ULL,
+	/* 10968 */ 0x040800001902141fULL, 0x040800001912151fULL, 0x040000880000101fULL, 0x040000980000111fULL,
+	/* 10972 */ 0x040000a80000121fULL, 0x040000b80000131fULL, 0x010500006000052dULL, 0x01046000c6000527ULL,
+	/* 10976 */ 0x010470002c000526ULL, 0x001420000000000fULL, 0x0104200016008524ULL, 0x0000000000000000ULL,
+	/* 10980 */ 0x020420840064c1efULL, 0x01081573153e0520ULL, 0x0104700020000526ULL, 0x01081574157a0520ULL,
+	/* 10984 */ 0x0104700030000526ULL, 0x01081575157a0520ULL, 0x0104700032000526ULL, 0x01081576157a0520ULL,
+	/* 10988 */ 0x0104700022000526ULL, 0x01081577157a0520ULL, 0x010470002a000526ULL, 0x01081578157a0520ULL,
+	/* 10992 */ 0x0104700008000526ULL, 0x01081579157a0520ULL, 0x0104700038000526ULL, 0x0108157a157a0520ULL,
+	/* 10996 */ 0x040800001902101fULL, 0x040800001912111fULL, 0x010500004000052dULL, 0x001420000000000fULL,
+	/* 11000 */ 0x0104200016008524ULL, 0x0000000000000000ULL, 0x020420840064c1efULL, 0x01046000c4000527ULL,
+	/* 11004 */ 0x0108157e953e0520ULL, 0x0108157f0b1035a0ULL, 0x000e400000037f1fULL, 0x001140000001001fULL,
+	/* 11008 */ 0x0500c0c80000852bULL, 0x0100ee003e000525ULL, 0x0548402800000527ULL, 0x0548001800000523ULL,
+	/* 11012 */ 0x0018000340000003ULL, 0x0290b103c0040401ULL, 0x0100600008000527ULL, 0x0018000000000007ULL,
+	/* 11016 */ 0x0108158495853be0ULL, 0x02c000082b071620ULL, 0x0300000000080fd9ULL, 0x0018000000000601ULL,
+	/* 11020 */ 0x010815868b100520ULL, 0x001180000000001fULL, 0x0201807c002440e7ULL, 0x0000000000000000ULL,
+	/* 11024 */ 0x028a007c40004000ULL, 0x0700c00008060520ULL, 0x0700c0000ffe1800ULL, 0x0000000000000000ULL,
+	/* 11028 */ 0x0290b21800214487ULL, 0x07503000081c0520ULL, 0x0750300008141800ULL, 0x07502000081e0520ULL,
+	/* 11032 */ 0x0750200008161800ULL, 0x0750100008100520ULL, 0x0750100008181800ULL, 0x0750000008120520ULL,
+	/* 11036 */ 0x07500000081a1800ULL, 0x0750500008180520ULL, 0x0750500008201800ULL, 0x07504000081a0520ULL,
+	/* 11040 */ 0x0750400008221800ULL, 0x0018000dc1800004ULL, 0x0108159195785be0ULL, 0x0290b36700020041ULL,
+	/* 11044 */ 0x0700c00008240520ULL, 0x0700c000081c1800ULL, 0x0501016c0000852fULL, 0x0501001900000522ULL,
+	/* 11048 */ 0x0503201900000523ULL, 0x0540002000000523ULL, 0x0018000ce1000002ULL, 0x01081596157854e0ULL,
+	/* 11052 */ 0x0108159695795640ULL, 0x0290b34780024021ULL, 0x0010c0000000001fULL, 0x0700c00008200521ULL,
+	/* 11056 */ 0x0700c00008281801ULL, 0x0000000000000000ULL, 0x0210c8190000416bULL, 0x0000000000000000ULL,
+	/* 11060 */ 0x0100c81ffe00002bULL, 0x05041d4600008525ULL, 0x050428190000052bULL, 0x0104040002000520ULL,
+	/* 11064 */ 0x0104000006000521ULL, 0x0700c00018580523ULL, 0x0504756080008525ULL, 0x05045a1e00000521ULL,
+	/* 11068 */ 0x0704800019020523ULL, 0x0504f07c00008527ULL, 0x0504d4780000052dULL, 0x0104d00000000521ULL,
+	/* 11072 */ 0x0505316740008521ULL, 0x05052c4a00000521ULL, 0x0105240002000520ULL, 0x0505166400000523ULL,
+	/* 11076 */ 0x050501620000052aULL, 0x05057f4200008520ULL, 0x0505514d80000529ULL, 0x0105500002000520ULL,
+	/* 11080 */ 0x0015c0000001001fULL, 0x040000880000101fULL, 0x040000980000111fULL, 0x040000a80000121fULL,
+	/* 11084 */ 0x040000b80000131fULL, 0x0700c00018400523ULL, 0x0000000000000000ULL, 0x0100e4004000052dULL,
+	/* 11088 */ 0x0500c09a8000052dULL, 0x0000000000000000ULL, 0x040000180000041bULL, 0x0701000018100523ULL,
+	/* 11092 */ 0x0701400018280523ULL, 0x01010e0356000528ULL, 0x010144001e000525ULL, 0x040000200000011bULL,
+	/* 11096 */ 0x040000280000029bULL, 0x0018000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+};
+
+static const u64 zx279133_ppu_d16b_low_132[ZX279133_PPU_WIFI_D16B_LOW_WORDS] = {
+	/*  5664 */ 0x0700c00019620523ULL, 0x05041d4600008525ULL, 0x050428190000052bULL, 0x0504014780000521ULL,
+	/*  5668 */ 0x0700c00018580523ULL, 0x0504756080008525ULL, 0x028c5c1e800c8005ULL, 0x0704800019020523ULL,
+	/*  5672 */ 0x0700c00019420523ULL, 0x0504f07c00008527ULL, 0x0504d4780000052dULL, 0x0504d01800000521ULL,
+	/*  5676 */ 0x0505316740008521ULL, 0x05052c4a00000521ULL, 0x0505166400000523ULL, 0x050501620000052aULL,
+	/*  5680 */ 0x0105700000008527ULL, 0x05054b4cc000052cULL, 0x0015c0000001001fULL, 0x0505b16800000527ULL,
+	/*  5684 */ 0x01080b1a95665640ULL, 0x040000880000101fULL, 0x040000980000111fULL, 0x040000a80000121fULL,
+	/*  5688 */ 0x040000b80000131fULL, 0x0700c00018400523ULL, 0x0000000000000000ULL, 0x0100e4004000052dULL,
+	/*  5692 */ 0x0000000000000000ULL, 0x040000180000041bULL, 0x0701000018100523ULL, 0x0701400018280523ULL,
+	/*  5696 */ 0x0707800018500523ULL, 0x01010e0356000528ULL, 0x010144001e000525ULL, 0x0107b00000000520ULL,
+	/*  5700 */ 0x040000200000011bULL, 0x040000280000029bULL, 0x040000f00000051bULL, 0x0018000000000000ULL,
+	/*  5704 */ 0x010470002e000526ULL, 0x01080b2515740520ULL, 0x0104700028000526ULL, 0x01080b2615740520ULL,
+	/*  5708 */ 0x0104700026000526ULL, 0x01080b2715740520ULL, 0x0104700034000526ULL, 0x01080b2815740520ULL,
+	/*  5712 */ 0x0104700024000526ULL, 0x01080b2915740520ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+};
+
+static const u64 zx279133_ppu_d16b_ext_132[ZX279133_PPU_WIFI_D16B_EXT_WORDS] = {
+	/* 10912 */ 0x0000000000000000ULL, 0x0140000000000523ULL, 0x0018000c80000002ULL, 0x010815520b263fe0ULL,
+	/* 10916 */ 0x0703400019000520ULL, 0x0702c00019220527ULL, 0x01081553956d7000ULL, 0x0703400019320527ULL,
+	/* 10920 */ 0x0290b25700010421ULL, 0x0290b25e00018403ULL, 0x0290b265c0018402ULL, 0x0013e0000000000fULL,
+	/* 10924 */ 0x0520c85cc9638520ULL, 0x0521085cd9c38520ULL, 0x0103e000900031efULL, 0x0503e26380000521ULL,
+	/* 10928 */ 0x0600c018040001efULL, 0x0203e07c000601efULL, 0x0000000000000000ULL, 0x0603e07c030001efULL,
+	/* 10932 */ 0x0702400019520523ULL, 0x0613c0500f8001efULL, 0x0000000000000000ULL, 0x0290b2780001c00fULL,
+	/* 10936 */ 0x0108155c95808da0ULL, 0x0108155d0b2632e0ULL, 0x0108155d956e35c0ULL, 0x0108155e15702140ULL,
+	/* 10940 */ 0x0108155e957124e0ULL, 0x0750000019540520ULL, 0x0750100019520520ULL, 0x0750200019600520ULL,
+	/* 10944 */ 0x07503000195e0520ULL, 0x07504000195c0520ULL, 0x07505000195a0520ULL, 0x0018000dc1800004ULL,
+	/* 10948 */ 0x0108156295725be0ULL, 0x0290b36700020041ULL, 0x0500c16c0000852fULL, 0x0500c06400000522ULL,
+	/* 10952 */ 0x0000000000000000ULL, 0x0540001800000523ULL, 0x0018000ce1000002ULL, 0x01080b101578bb00ULL,
+	/* 10956 */ 0x040800001902141fULL, 0x040800001912151fULL, 0x040000880000101fULL, 0x040000980000111fULL,
+	/* 10960 */ 0x040000a80000121fULL, 0x040000b80000131fULL, 0x010500006000052dULL, 0x01046000c6000527ULL,
+	/* 10964 */ 0x010470002c000526ULL, 0x001420000000000fULL, 0x0104200016008524ULL, 0x0000000000000000ULL,
+	/* 10968 */ 0x020420840064c1efULL, 0x0108156d153e0520ULL, 0x0104700020000526ULL, 0x0108156e15740520ULL,
+	/* 10972 */ 0x0104700030000526ULL, 0x0108156f15740520ULL, 0x0104700032000526ULL, 0x0108157015740520ULL,
+	/* 10976 */ 0x0104700022000526ULL, 0x0108157115740520ULL, 0x010470002a000526ULL, 0x0108157215740520ULL,
+	/* 10980 */ 0x0104700008000526ULL, 0x0108157315740520ULL, 0x0104700038000526ULL, 0x0108157415740520ULL,
+	/* 10984 */ 0x040800001902101fULL, 0x040800001912111fULL, 0x010500004000052dULL, 0x001420000000000fULL,
+	/* 10988 */ 0x0104200016008524ULL, 0x0000000000000000ULL, 0x020420840064c1efULL, 0x01046000c4000527ULL,
+	/* 10992 */ 0x01081578953e0520ULL, 0x010815790b1035a0ULL, 0x000e400000037f1fULL, 0x001140000001001fULL,
+	/* 10996 */ 0x0500c0c80000852bULL, 0x0100ee003e000525ULL, 0x0548402800000527ULL, 0x0548001800000523ULL,
+	/* 11000 */ 0x0018000340000003ULL, 0x0290b103c0040401ULL, 0x0100600008000527ULL, 0x0018000000000007ULL,
+	/* 11004 */ 0x0108157e957f3be0ULL, 0x02c000082afb1620ULL, 0x0300000000080fd9ULL, 0x0018000000000601ULL,
+	/* 11008 */ 0x010815808b100520ULL, 0x001180000000001fULL, 0x0201807c002440e7ULL, 0x0000000000000000ULL,
+	/* 11012 */ 0x028a007c40004000ULL, 0x0700c00008060520ULL, 0x0700c0000ffe1800ULL, 0x0000000000000000ULL,
+	/* 11016 */ 0x0290b21800214487ULL, 0x07503000081c0520ULL, 0x0750300008141800ULL, 0x07502000081e0520ULL,
+	/* 11020 */ 0x0750200008161800ULL, 0x0750100008100520ULL, 0x0750100008181800ULL, 0x0750000008120520ULL,
+	/* 11024 */ 0x07500000081a1800ULL, 0x0750500008180520ULL, 0x0750500008201800ULL, 0x07504000081a0520ULL,
+	/* 11028 */ 0x0750400008221800ULL, 0x0018000dc1800004ULL, 0x0108158b95725be0ULL, 0x0290b36700020041ULL,
+	/* 11032 */ 0x0700c00008240520ULL, 0x0700c000081c1800ULL, 0x0501016c0000852fULL, 0x0501001900000522ULL,
+	/* 11036 */ 0x0503201900000523ULL, 0x0540002000000523ULL, 0x0018000ce1000002ULL, 0x0108159015735640ULL,
+	/* 11040 */ 0x0010c0000000001fULL, 0x0700c00008200521ULL, 0x0700c00008281801ULL, 0x0000000000000000ULL,
+	/* 11044 */ 0x0210c8190000416bULL, 0x0000000000000000ULL, 0x0100c81ffe00002bULL, 0x05041d4600008525ULL,
+	/* 11048 */ 0x050428190000052bULL, 0x0104040002000520ULL, 0x0104000006000521ULL, 0x0700c00018580523ULL,
+	/* 11052 */ 0x0504756080008525ULL, 0x028c5c1e800c8005ULL, 0x0704800019020523ULL, 0x0504f07c00008527ULL,
+	/* 11056 */ 0x0504d4780000052dULL, 0x0104d00000000521ULL, 0x0505316740008521ULL, 0x05052c4a00000521ULL,
+	/* 11060 */ 0x0105240002000520ULL, 0x0505166400000523ULL, 0x050501620000052aULL, 0x0105700000008527ULL,
+	/* 11064 */ 0x05054b4cc000052cULL, 0x0015c0000001001fULL, 0x040000880000101fULL, 0x040000980000111fULL,
+	/* 11068 */ 0x040000a80000121fULL, 0x040000b80000131fULL, 0x0700c00018400523ULL, 0x0000000000000000ULL,
+	/* 11072 */ 0x0100e4004000052dULL, 0x0000000000000000ULL, 0x040000180000041bULL, 0x0701000018100523ULL,
+	/* 11076 */ 0x0701400018280523ULL, 0x0707800018500523ULL, 0x01010e0356000528ULL, 0x010144001e000525ULL,
+	/* 11080 */ 0x0107b00000000520ULL, 0x040000200000011bULL, 0x040000280000029bULL, 0x040000f00000051bULL,
+	/* 11084 */ 0x0018000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
 };
 
 /*
- * D-18a (PC 7572..7635, 64 slots) & D-18b (PC 7636..7763, 128 slots):
- * QCN9224 Stock Direct WOE (REO8 + TCL3/WBM4) trampolines on mcode_intel.bin.
- *  - D-18a: Hook PC 4899 -> 7572 (TCL3 32B TX descriptor + Q433); PC 4902 -> 4924 (MC/BC CPU 0x64).
- *  - D-18b: SPA mem[49..54] -> 7636 (REO8 RX -> SDT 0x6b -> Q0x1ab loopback to SPA[16..31]=4713,
- *    or Q11 0x62 raw 32B REO trap); Hook PC 4960 -> 7524 (clean punt stub bypassing rx_hash).
+ * Basic-block-dissected QCN9224 (ath12k) Stock Direct WOE microcode (v2.0):
+ *  - Zone G WOE_LOW_OVERLAY (PC 5640..5647, 8 words): 4 CBR-targeted REO trap
+ *    reason stubs + JMP -> 11005 (dead post-EOP PC 2172 tail retired).
+ *  - Zone E2 WOE_HIGH_OVERLAY (PC 10896..11027, 132 words, mutually-exclusive
+ *    with mt76): D-18a TCL3 TX (10896..10935, 40 words) + D-18b REO8 0-CPU RX
+ *    fastpath & trap62 commit body (10936..11027, 92 words), 0 fastpath cycles.
  */
-#define ZX279133_PPU_WIFI_D18A_PC		7572U
-#define ZX279133_PPU_WIFI_D18B_PC		7636U
-#define ZX279133_PPU_PC4899_D18_HOOK		0x010809920eca0520ULL
-#define ZX279133_PPU_PC4902_D18_HOOK		0x01080993899e0520ULL
-#define ZX279133_PPU_IDLE_INSN			0x0018000000000040ULL
+#define ZX279133_PPU_PC4899_D18_HOOK		ZX279133_PPU_JMP_INSN(ZX279133_PPU_WIFI_D18A_PC, 4899U)
+#define ZX279133_PPU_PC4902_D18_HOOK		ZX279133_PPU_JMP_INSN(4924U, 4902U)
 
-static const u64 zx279133_ppu_d18a[64] = {
-	/* 7572 */ 0x0011a0000000000fULL, 0x0601a092148000e7ULL, 0x0000000000000000ULL, 0x0700e00028002860ULL,
-	/* 7576 */ 0x0700c00028022880ULL, 0x0000000000000000ULL, 0x0500c81c00002863ULL, 0x0506812280008522ULL,
-	/* 7580 */ 0x0506809f40004b42ULL, 0x0506801940004b22ULL, 0x0106c00002008521ULL, 0x050701680000852fULL,
-	/* 7584 */ 0x0107400002008520ULL, 0x0506c72000000527ULL, 0x050748d000000523ULL, 0x0506d72500000521ULL,
-	/* 7588 */ 0x0507532480000521ULL, 0x0506e52bc0000525ULL, 0x0507712000000527ULL, 0x040000a000000619ULL,
-	/* 7592 */ 0x040000d80000071bULL, 0x040000e0000007dbULL, 0x040000e80000085bULL, 0x0700c00018100523ULL,
-	/* 7596 */ 0x0701000018280523ULL, 0x0701400018400523ULL, 0x0707800018000523ULL, 0x0500cf4b40000528ULL,
-	/* 7600 */ 0x0501052980000525ULL, 0x050110a400000527ULL, 0x050122ba00000524ULL, 0x05012c5080000520ULL,
-	/* 7604 */ 0x050164a00000052dULL, 0x0507954200000520ULL, 0x0507814d80000529ULL, 0x040000180000011bULL,
-	/* 7608 */ 0x040000200000029bULL, 0x040000280000041bULL, 0x040000f00000001bULL, 0x0018000000000000ULL,
-	/* 7612 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
-	/* 7616 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
-	/* 7620 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
-	/* 7624 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
-	/* 7628 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
-	/* 7632 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+static const u64 zx279133_ppu_d18a[ZX279133_PPU_WIFI_D18A_WORDS] = {
+	/* 10896 */ 0x0011a0000000000fULL, 0x0601a092148000e7ULL, 0x0000000000000000ULL, 0x0700e00028002860ULL,
+	/* 10900 */ 0x0700c00028022880ULL, 0x0000000000000000ULL, 0x0500c81c00002863ULL, 0x0506812280008522ULL,
+	/* 10904 */ 0x0506809f40004b42ULL, 0x0506801940004b22ULL, 0x0106c00002008521ULL, 0x050701680000852fULL,
+	/* 10908 */ 0x0107400002008520ULL, 0x0506c72000000527ULL, 0x050748d000000523ULL, 0x0506d72500000521ULL,
+	/* 10912 */ 0x0507532480000521ULL, 0x0506e52bc0000525ULL, 0x0507712000000527ULL, 0x040000a000000619ULL,
+	/* 10916 */ 0x040000d80000071bULL, 0x040000e0000007dbULL, 0x040000e80000085bULL, 0x0700c00018100523ULL,
+	/* 10920 */ 0x0701000018280523ULL, 0x0701400018400523ULL, 0x0707800018000523ULL, 0x0500cf4b40000528ULL,
+	/* 10924 */ 0x0501052980000525ULL, 0x050110a400000527ULL, 0x050122ba00000524ULL, 0x05012c5080000520ULL,
+	/* 10928 */ 0x050164a00000052dULL, 0x0507954200000520ULL, 0x0507814d80000529ULL, 0x040000180000011bULL,
+	/* 10932 */ 0x040000200000029bULL, 0x040000280000041bULL, 0x040000f00000001bULL, 0x0018000000000000ULL,
 };
 
-static const u64 zx279133_ppu_d18b[128] = {
-	/* 7636 */ 0x0000000000000000ULL, 0x0140000000000523ULL, 0x0018000c80000002ULL, 0x01080eec0f0abfe0ULL,
-	/* 7640 */ 0x0701000019000523ULL, 0x0701400019080523ULL, 0x0703000019100523ULL, 0x0702800019180523ULL,
-	/* 7644 */ 0x0702c00019200523ULL, 0x0700c00019380523ULL, 0x0000000000000000ULL, 0x0290f0588003e400ULL,
-	/* 7648 */ 0x0290f01800032442ULL, 0x0290f01b00032400ULL, 0x0290f0620003e400ULL, 0x0290f0638003e400ULL,
-	/* 7652 */ 0x0290f062c0036400ULL, 0x0290f05c40032400ULL, 0x0290f05d8003e401ULL, 0x0290f05f40036441ULL,
-	/* 7656 */ 0x0298f058c003b9cdULL, 0x0298f058c1dbb18dULL, 0x0290f02800032407ULL, 0x0290f0200003201fULL,
-	/* 7660 */ 0x0500c05000008535ULL, 0x0000000000000000ULL, 0x0550001800000523ULL, 0x0018000d61800004ULL,
-	/* 7664 */ 0x01080ef88f0bdbe0ULL, 0x01080ef90f0bdfc0ULL, 0x0500c1600000852fULL, 0x0500c06700000522ULL,
-	/* 7668 */ 0x0000000000000000ULL, 0x0540001800000523ULL, 0x0018000ce1000002ULL, 0x01080efc0f0bd4e0ULL,
-	/* 7672 */ 0x0700c00018580523ULL, 0x0104000002008521ULL, 0x0504756400008525ULL, 0x050480200000053fULL,
-	/* 7676 */ 0x0104f00100008527ULL, 0x05045a1e00000521ULL, 0x0504f25d40000520ULL, 0x0504d458c000052dULL,
-	/* 7680 */ 0x050500500000852dULL, 0x05057f4200008520ULL, 0x0505514d80000529ULL, 0x0105500002000520ULL,
-	/* 7684 */ 0x001580000000001fULL, 0x0015c0000000001fULL, 0x040000880000101fULL, 0x040000980000111fULL,
-	/* 7688 */ 0x040000a80000121fULL, 0x040000b80000131fULL, 0x0700c00018400523ULL, 0x0701000018100523ULL,
-	/* 7692 */ 0x0701400018280523ULL, 0x0100e4004000052dULL, 0x0500c09a8000052dULL, 0x01010e0356000528ULL,
-	/* 7696 */ 0x010144001e000525ULL, 0x040000180000041bULL, 0x040000200000011bULL, 0x040000280000029bULL,
-	/* 7700 */ 0x0018000000000000ULL, 0x010470000e000526ULL, 0x01080f0b8f100520ULL, 0x0104700008000526ULL,
-	/* 7704 */ 0x01080f0c8f100520ULL, 0x0104700020000526ULL, 0x01080f0d8f100520ULL, 0x0104700024000526ULL,
-	/* 7708 */ 0x01080f0e8f100520ULL, 0x0104700028000526ULL, 0x01080f0f8f100520ULL, 0x010470002a000526ULL,
-	/* 7712 */ 0x010500004000052dULL, 0x001420000000000fULL, 0x0104200016008524ULL, 0x01046000c4000527ULL,
-	/* 7716 */ 0x020420840064c1efULL, 0x0102800000000520ULL, 0x0701000018380523ULL, 0x0701400018280523ULL,
-	/* 7720 */ 0x0707800018100523ULL, 0x0706000018400523ULL, 0x0501205000000520ULL, 0x010144001e000525ULL,
-	/* 7724 */ 0x050150a400000527ULL, 0x05078e8400000528ULL, 0x050624a00000052dULL, 0x040000200000039bULL,
-	/* 7728 */ 0x040000280000029bULL, 0x040000f00000011bULL, 0x040000c00000041bULL, 0x0400008000000799ULL,
-	/* 7732 */ 0x0400008c000007d9ULL, 0x0018000000000000ULL, 0x0298f07000073a05ULL, 0x0298f070000f3405ULL,
-	/* 7736 */ 0x0408000018d8061fULL, 0x0018000000000000ULL, 0x01080f1d87e58520ULL, 0x0000000000000000ULL,
-	/* 7740 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
-	/* 7744 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
-	/* 7748 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
-	/* 7752 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
-	/* 7756 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
-	/* 7760 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+static const u64 zx279133_ppu_d18b_low[ZX279133_PPU_WIFI_D18B_LOW_WORDS] = {
+	/*  5640 */ 0x0104700020000526ULL, 0x01080b05157e8520ULL, 0x0104700024000526ULL, 0x01080b06157e8520ULL,
+	/*  5644 */ 0x0104700028000526ULL, 0x01080b07157e8520ULL, 0x010470002a000526ULL, 0x01080b08157e8520ULL,
+};
+
+static const u64 zx279133_ppu_d18b_ext[ZX279133_PPU_WIFI_D18B_EXT_WORDS] = {
+	/* 10936 */ 0x0000000000000000ULL, 0x0140000000000523ULL, 0x0018000c80000002ULL, 0x0108155e157cbfe0ULL,
+	/* 10940 */ 0x0701000019000523ULL, 0x0701400019080523ULL, 0x0703000019100523ULL, 0x0702800019180523ULL,
+	/* 10944 */ 0x0702c00019200523ULL, 0x0700c00019380523ULL, 0x0000000000000000ULL, 0x0290b0588001c400ULL,
+	/* 10948 */ 0x0290b01800010442ULL, 0x0290b01b00010400ULL, 0x0290b0620001c400ULL, 0x0290b0638001c400ULL,
+	/* 10952 */ 0x0290b062c0014400ULL, 0x0290b05c40010400ULL, 0x0290b05d8001c401ULL, 0x0290b05f40014441ULL,
+	/* 10956 */ 0x0298b058c00199cdULL, 0x0298b058c1d9918dULL, 0x0290b02800010407ULL, 0x0290b0200001001fULL,
+	/* 10960 */ 0x0500c05000008535ULL, 0x0000000000000000ULL, 0x0550001800000523ULL, 0x0018000d61800004ULL,
+	/* 10964 */ 0x0108156a957ddbe0ULL, 0x0108156b157ddfc0ULL, 0x0500c1600000852fULL, 0x0500c06700000522ULL,
+	/* 10968 */ 0x0000000000000000ULL, 0x0540001800000523ULL, 0x0018000ce1000002ULL, 0x0108156e157dd4e0ULL,
+	/* 10972 */ 0x0700c00018580523ULL, 0x0104000002008521ULL, 0x0504756400008525ULL, 0x050480200000053fULL,
+	/* 10976 */ 0x0104f00100008527ULL, 0x05045a1e00000521ULL, 0x0504f25d40000520ULL, 0x0504d458c000052dULL,
+	/* 10980 */ 0x050500500000852dULL, 0x05057f4200008520ULL, 0x0505514d80000529ULL, 0x0105500002000520ULL,
+	/* 10984 */ 0x001580000000001fULL, 0x0015c0000000001fULL, 0x040000880000101fULL, 0x040000980000111fULL,
+	/* 10988 */ 0x040000a80000121fULL, 0x040000b80000131fULL, 0x0700c00018400523ULL, 0x0701000018100523ULL,
+	/* 10992 */ 0x0701400018280523ULL, 0x0100e4004000052dULL, 0x0500c09a8000052dULL, 0x01010e0356000528ULL,
+	/* 10996 */ 0x010144001e000525ULL, 0x040000180000041bULL, 0x040000200000011bULL, 0x040000280000029bULL,
+	/* 11000 */ 0x0018000000000000ULL, 0x010470000e000526ULL, 0x0108157d957e8520ULL, 0x0104700008000526ULL,
+	/* 11004 */ 0x0108157e957e8520ULL, 0x010500004000052dULL, 0x001420000000000fULL, 0x0104200016008524ULL,
+	/* 11008 */ 0x01046000c4000527ULL, 0x020420840064c1efULL, 0x0102800000000520ULL, 0x0701000018380523ULL,
+	/* 11012 */ 0x0701400018280523ULL, 0x0707800018100523ULL, 0x0706000018400523ULL, 0x0501205000000520ULL,
+	/* 11016 */ 0x010144001e000525ULL, 0x050150a400000527ULL, 0x05078e8400000528ULL, 0x050624a00000052dULL,
+	/* 11020 */ 0x040000200000039bULL, 0x040000280000029bULL, 0x040000f00000011bULL, 0x040000c00000041bULL,
+	/* 11024 */ 0x0400008000000799ULL, 0x0400008c000007d9ULL, 0x0018000000000000ULL, 0x0000000000000000ULL,
 };
 
 static int zx279133_ppu_wifi_d15_prepare(struct zx279133_eth *eth,
 					 const struct firmware *fw)
 {
-	const u64 *d16a, *d16b;
-	size_t d16a_len, d16b_len;
 	u64 blk1936[4], blk4840[4];
 	unsigned int i;
 	int ret;
@@ -5393,12 +5517,22 @@ static int zx279133_ppu_wifi_d15_prepare(struct zx279133_eth *eth,
 	    get_unaligned_be64(fw->data + 16 + 1936 * 8) !=
 		    ZX279133_PPU_PC1936_ORIG ||
 	    get_unaligned_be64(fw->data + 16 + 4842 * 8) !=
-		    ZX279133_PPU_PC4842_ORIG)
+		    ZX279133_PPU_PC4842_ORIG ||
+	    zx279133_ppu_check_idle_range(fw, ZX279133_PPU_DISP_1936_PC,
+					  ZX279133_PPU_DISP_1936_WORDS) ||
+	    zx279133_ppu_check_idle_range(fw, ZX279133_PPU_WIFI_D15A_PC,
+					  ARRAY_SIZE(zx279133_wifi_d15_ext_prog)))
 		return 0;
 
-	for (i = 0; i < ARRAY_SIZE(zx279133_wifi_d15_prog); i += 4) {
-		ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_WIFI_D15_PC + i,
-					      &zx279133_wifi_d15_prog[i]);
+	for (i = 0; i < ARRAY_SIZE(zx279133_disp_1936_prog); i += 4) {
+		ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_DISP_1936_PC + i,
+					      &zx279133_disp_1936_prog[i]);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < ARRAY_SIZE(zx279133_wifi_d15_ext_prog); i += 4) {
+		ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_WIFI_D15A_PC + i,
+					      &zx279133_wifi_d15_ext_prog[i]);
 		if (ret)
 			return ret;
 	}
@@ -5408,7 +5542,7 @@ static int zx279133_ppu_wifi_d15_prepare(struct zx279133_eth *eth,
 		blk4840[i] = get_unaligned_be64(fw->data + 16 + (4840 + i) * 8);
 	}
 	blk1936[0] = ZX279133_PPU_PC1936_HOOK;
-	/* Always arm D-15a first; D-16 activates post-SPA in woe_mode_sync */
+	/* Always arm D-15a first; WOE activates post-SPA in woe_mode_sync */
 	blk4840[2] = ZX279133_PPU_PC4842_HOOK;
 
 	ret = zx279133_ppu_hash_write(eth, 1936, blk1936);
@@ -5420,36 +5554,20 @@ static int zx279133_ppu_wifi_d15_prepare(struct zx279133_eth *eth,
 
 	eth->ppu_wifi_d15_loaded = true;
 
+	/* Non-WOE boards keep Zone G 5640..5715 & Zone E2 10848..11099 100% IDLE */
+	if (!eth->has_hw_woe)
+		return 0;
+
 	if (get_unaligned_be64(fw->data + 16 + 4899 * 8) !=
 		    ZX279133_PPU_PC4899_ORIG ||
 	    get_unaligned_be64(fw->data + 16 + 4902 * 8) !=
-		    ZX279133_PPU_PC4902_ORIG)
+		    ZX279133_PPU_PC4902_ORIG ||
+	    get_unaligned_be64(fw->data + 16 + 4960 * 8) !=
+		    ZX279133_PPU_PC4960_ORIG ||
+	    zx279133_ppu_check_idle_range(fw, ZX279133_PPU_WIFI_D16B_PUNT_PC,
+					  ZX279133_PPU_WIFI_D16B_PUNT_WORDS))
 		return 0;
 
-	if (eth->is_zx279132) {
-		d16a = zx279133_ppu_d16a_132;
-		d16a_len = ARRAY_SIZE(zx279133_ppu_d16a_132);
-		d16b = zx279133_ppu_d16b_132;
-		d16b_len = ARRAY_SIZE(zx279133_ppu_d16b_132);
-	} else {
-		d16a = zx279133_ppu_d16a_133;
-		d16a_len = ARRAY_SIZE(zx279133_ppu_d16a_133);
-		d16b = zx279133_ppu_d16b_133;
-		d16b_len = ARRAY_SIZE(zx279133_ppu_d16b_133);
-	}
-
-	for (i = 0; i < d16a_len; i += 4) {
-		ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_WIFI_D16A_PC + i,
-					      &d16a[i]);
-		if (ret)
-			return ret;
-	}
-	for (i = 0; i < d16b_len; i += 4) {
-		ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_WIFI_D16B_PC + i,
-					      &d16b[i]);
-		if (ret)
-			return ret;
-	}
 	for (i = 0; i < ARRAY_SIZE(zx279133_ppu_d16b_punt_stub); i += 4) {
 		ret = zx279133_ppu_hash_write(
 			eth, ZX279133_PPU_WIFI_D16B_PUNT_PC + i,
@@ -5457,7 +5575,6 @@ static int zx279133_ppu_wifi_d15_prepare(struct zx279133_eth *eth,
 		if (ret)
 			return ret;
 	}
-	eth->ppu_wifi_d16_loaded = true;
 
 	if (get_unaligned_be64(fw->data + 16 + 4766 * 8) ==
 		    ZX279133_PPU_PC4766_ORIG &&
@@ -5466,7 +5583,9 @@ static int zx279133_ppu_wifi_d15_prepare(struct zx279133_eth *eth,
 	    get_unaligned_be64(fw->data + 16 + 4878 * 8) ==
 		    ZX279133_PPU_PC4878_ORIG &&
 	    get_unaligned_be64(fw->data + 16 + 4886 * 8) ==
-		    ZX279133_PPU_PC4886_ORIG) {
+		    ZX279133_PPU_PC4886_ORIG &&
+	    !zx279133_ppu_check_idle_range(fw, ZX279133_PPU_WIFI_D17_PC,
+					   ZX279133_PPU_WIFI_D17_WORDS)) {
 		for (i = 0; i < ARRAY_SIZE(zx279133_ppu_d17); i += 4) {
 			ret = zx279133_ppu_hash_write(
 				eth, ZX279133_PPU_WIFI_D17_PC + i,
@@ -5477,37 +5596,94 @@ static int zx279133_ppu_wifi_d15_prepare(struct zx279133_eth *eth,
 		eth->ppu_wifi_d17_loaded = true;
 	}
 
-	if (!eth->is_zx279132 && eth->woe_ext_desc_32b &&
-	    get_unaligned_be64(fw->data + 16 + 4960 * 8) ==
-		    ZX279133_PPU_PC4960_ORIG) {
-		bool slots_free = true;
+	if (eth->woe_ext_desc_32b) {
+		/* Dual Overlay Variant B: ath12k QCN9224 (Zone G 8 + Zone E2 132) */
+		if (eth->is_zx279132 ||
+		    zx279133_ppu_check_idle_range(fw, ZX279133_PPU_WIFI_D18B_LOW_PC,
+						  ZX279133_PPU_WIFI_D18B_LOW_WORDS) ||
+		    zx279133_ppu_check_idle_range(fw, ZX279133_PPU_WIFI_D18A_PC,
+						  ZX279133_PPU_WIFI_D18A_WORDS +
+						  ZX279133_PPU_WIFI_D18B_EXT_WORDS))
+			return 0;
+		for (i = 0; i < ARRAY_SIZE(zx279133_ppu_d18b_low); i += 4) {
+			ret = zx279133_ppu_hash_write(
+				eth, ZX279133_PPU_WIFI_D18B_LOW_PC + i,
+				&zx279133_ppu_d18b_low[i]);
+			if (ret)
+				return ret;
+		}
+		for (i = 0; i < ARRAY_SIZE(zx279133_ppu_d18a); i += 4) {
+			ret = zx279133_ppu_hash_write(
+				eth, ZX279133_PPU_WIFI_D18A_PC + i,
+				&zx279133_ppu_d18a[i]);
+			if (ret)
+				return ret;
+		}
+		for (i = 0; i < ARRAY_SIZE(zx279133_ppu_d18b_ext); i += 4) {
+			ret = zx279133_ppu_hash_write(
+				eth, ZX279133_PPU_WIFI_D18B_EXT_PC + i,
+				&zx279133_ppu_d18b_ext[i]);
+			if (ret)
+				return ret;
+		}
+		eth->ppu_wifi_d18_loaded = true;
+	} else {
+		/* Dual Overlay Variant A: mt76 MT7916 (Zone G 76/72 + Zone E2 204/192) */
+		const u64 *d16a_low = eth->is_zx279132 ?
+				      zx279133_ppu_d16a_low_132 :
+				      zx279133_ppu_d16a_low_133;
+		size_t d16a_low_len = eth->is_zx279132 ?
+				      ARRAY_SIZE(zx279133_ppu_d16a_low_132) :
+				      ARRAY_SIZE(zx279133_ppu_d16a_low_133);
+		const u64 *d16a_ext = eth->is_zx279132 ?
+				      zx279133_ppu_d16a_ext_132 :
+				      zx279133_ppu_d16a_ext_133;
+		size_t d16a_ext_len = eth->is_zx279132 ?
+				      ARRAY_SIZE(zx279133_ppu_d16a_ext_132) :
+				      ARRAY_SIZE(zx279133_ppu_d16a_ext_133);
+		const u64 *d16b_low = eth->is_zx279132 ?
+				      zx279133_ppu_d16b_low_132 :
+				      zx279133_ppu_d16b_low_133;
+		const u64 *d16b_ext = eth->is_zx279132 ?
+				      zx279133_ppu_d16b_ext_132 :
+				      zx279133_ppu_d16b_ext_133;
+		u32 d16b_ext_pc = eth->is_zx279132 ?
+				  ZX279132_PPU_WIFI_D16B_EXT_PC :
+				  ZX279133_PPU_WIFI_D16B_EXT_PC;
 
-		for (i = ZX279133_PPU_WIFI_D18A_PC;
-		     i < ZX279133_PPU_WIFI_D18B_PC + ARRAY_SIZE(zx279133_ppu_d18b);
-		     i++) {
-			if (get_unaligned_be64(fw->data + 16 + i * 8) !=
-			    ZX279133_PPU_IDLE_INSN) {
-				slots_free = false;
-				break;
-			}
+		if (zx279133_ppu_check_idle_range(fw, ZX279133_PPU_WOE_LOW_OVERLAY_PC,
+						  ZX279133_PPU_WOE_LOW_OVERLAY_WORDS) ||
+		    zx279133_ppu_check_idle_range(fw, ZX279133_PPU_WOE_HIGH_OVERLAY_PC,
+						  ZX279133_PPU_WOE_HIGH_OVERLAY_WORDS))
+			return 0;
+		for (i = 0; i < d16a_low_len; i += 4) {
+			ret = zx279133_ppu_hash_write(
+				eth, ZX279133_PPU_WIFI_D16A_LOW_PC + i,
+				&d16a_low[i]);
+			if (ret)
+				return ret;
 		}
-		if (slots_free) {
-			for (i = 0; i < ARRAY_SIZE(zx279133_ppu_d18a); i += 4) {
-				ret = zx279133_ppu_hash_write(
-					eth, ZX279133_PPU_WIFI_D18A_PC + i,
-					&zx279133_ppu_d18a[i]);
-				if (ret)
-					return ret;
-			}
-			for (i = 0; i < ARRAY_SIZE(zx279133_ppu_d18b); i += 4) {
-				ret = zx279133_ppu_hash_write(
-					eth, ZX279133_PPU_WIFI_D18B_PC + i,
-					&zx279133_ppu_d18b[i]);
-				if (ret)
-					return ret;
-			}
-			eth->ppu_wifi_d18_loaded = true;
+		for (i = 0; i < ZX279133_PPU_WIFI_D16B_LOW_WORDS; i += 4) {
+			ret = zx279133_ppu_hash_write(
+				eth, ZX279133_PPU_WIFI_D16B_LOW_PC + i,
+				&d16b_low[i]);
+			if (ret)
+				return ret;
 		}
+		for (i = 0; i < d16a_ext_len; i += 4) {
+			ret = zx279133_ppu_hash_write(
+				eth, ZX279133_PPU_WIFI_D16A_EXT_PC + i,
+				&d16a_ext[i]);
+			if (ret)
+				return ret;
+		}
+		for (i = 0; i < ZX279133_PPU_WIFI_D16B_EXT_WORDS; i += 4) {
+			ret = zx279133_ppu_hash_write(
+				eth, d16b_ext_pc + i, &d16b_ext[i]);
+			if (ret)
+				return ret;
+		}
+		eth->ppu_wifi_d16_loaded = true;
 	}
 	return 0;
 }
@@ -5530,6 +5706,7 @@ static int zx279133_spa_woe_rx_pc_set_locked(struct zx279133_eth *eth,
 					     u32 start_pc)
 {
 	u32 max_mem = eth->is_zx279132 ? 50U : 54U;
+	u32 remapped = zx279132_ppu_entry_remap(eth, (u16)start_pc);
 	u32 mem_id;
 
 	for (mem_id = 49U; mem_id <= max_mem; mem_id++) {
@@ -5539,7 +5716,7 @@ static int zx279133_spa_woe_rx_pc_set_locked(struct zx279133_eth *eth,
 		ret = __zx279133_spa_indirect_read(eth, mem_id, 0, &v);
 		if (ret)
 			return ret;
-		nv = (v & ~GENMASK(14, 1)) | ((start_pc & 0x3fffU) << 1) | BIT(0);
+		nv = (v & ~GENMASK(14, 1)) | ((remapped & 0x3fffU) << 1) | BIT(0);
 		if (nv != v) {
 			ret = __zx279133_spa_indirect_write(eth, mem_id, 0, nv);
 			if (ret)
@@ -5549,11 +5726,60 @@ static int zx279133_spa_woe_rx_pc_set_locked(struct zx279133_eth *eth,
 	return 0;
 }
 
+static int zx279133_np_wifi_woe_restore_hooks_locked(struct zx279133_eth *eth,
+						     bool d17_c)
+{
+	int ret;
+
+	ret = zx279133_ppu_patch_slot_locked(
+		eth, 4840, 2, ZX279133_PPU_PC4842_HOOK);
+	if (!ret)
+		ret = zx279133_spa_woe_rx_pc_set_locked(
+			eth, ZX279133_PPU_WOE_RX_ORIG_PC);
+	if (!ret && eth->ppu_wifi_d17_loaded) {
+		ret = zx279133_ppu_patch_slot_locked(
+			eth, 4884, 2, ZX279133_PPU_PC4886_ORIG);
+		if (!ret && d17_c)
+			ret = zx279133_ppu_patch_slot_locked(
+				eth, 4872, 3, ZX279133_PPU_PC4875_ORIG);
+		if (!ret && d17_c)
+			ret = zx279133_ppu_patch_slot_locked(
+				eth, 4876, 2, ZX279133_PPU_PC4878_ORIG);
+		if (!ret)
+			ret = zx279133_ppu_patch_slot_locked(
+				eth, 4764, 2, ZX279133_PPU_PC4766_ORIG);
+	}
+	if (!ret && eth->multi_port_mode)
+		ret = zx279133_ppu_patch_slot_locked(
+			eth, 4756, 1, ZX279133_PPU_PC4757_ORIG);
+	if (!ret)
+		ret = zx279133_ppu_patch_slot_locked(
+			eth, 4960, 0, ZX279133_PPU_PC4960_ORIG);
+	if (!ret)
+		ret = zx279133_ppu_patch_slot_locked(
+			eth, 4956, 0, ZX279133_PPU_Q16_TRAP);
+	if (!ret)
+		ret = zx279133_ppu_patch_slot_locked(
+			eth, 4916, 2, ZX279133_PPU_Q16_TRAP);
+	if (!ret)
+		ret = zx279133_ppu_patch_slot_locked(
+			eth, 4796, 3, ZX279133_PPU_Q16_TRAP);
+	if (!ret)
+		ret = zx279133_ppu_patch_slot_locked(
+			eth, 4896, 3, ZX279133_PPU_PC4899_ORIG);
+	if (!ret)
+		ret = zx279133_ppu_patch_slot_locked(
+			eth, 4900, 2, ZX279133_PPU_PC4902_ORIG);
+	return ret;
+}
+
 int zx279133_np_wifi_woe_mode_sync_locked(struct zx279133_eth *eth,
 					  bool woe_hw_active)
 {
 	u64 hook_4902 = eth->is_zx279132 ? ZX279133_PPU_PC4902_D16_132_HOOK :
 					   ZX279133_PPU_PC4902_D16_133_HOOK;
+	u32 d16b_entry_pc = eth->is_zx279132 ? ZX279132_PPU_WIFI_D16B_EXT_PC :
+					       ZX279133_PPU_WIFI_D16B_EXT_PC;
 	u32 gate;
 	int ret;
 
@@ -5571,20 +5797,18 @@ int zx279133_np_wifi_woe_mode_sync_locked(struct zx279133_eth *eth,
 
 	if (woe_hw_active) {
 		/*
-		 * Race-free enable: arm D-16 TX hooks (4899/4902), remap all
-		 * three Q16 Wi-Fi traps (4799/4918/4956 -> Q11), route DUP[3]
-		 * 0x62 trap (4960) to clean punt stub 7524, force multi-port
-		 * post-Reorder WOE RX (4757) into PC 561 instead of PC 10, and
-		 * point RX SPA entries (mem[49..54] -> 7296) BEFORE unhooking
-		 * PC 4842.
-		 * Note: instruction_read(4896) preserves 132's translated 4897.
+		 * Race-free enable: arm D-16 TX hooks (4899/4902 -> Zone E2),
+		 * remap Q16 Wi-Fi traps (4799/4918/4956 -> Q11), route DUP[3]
+		 * 0x62 trap (4960) to clean punt stub 10876, force multi-port
+		 * post-Reorder WOE RX (4757) into PC 561, and point RX SPA
+		 * entries (mem[49..54/50] -> Zone E2 D-16b entry) BEFORE
+		 * unhooking PC 4842. Roll back atomically on any mid-way error.
 		 */
 		ret = zx279133_ppu_patch_slot_locked(
 			eth, 4896, 3, ZX279133_PPU_PC4899_D16_HOOK);
 		if (!ret)
 			ret = zx279133_ppu_patch_slot_locked(
 				eth, 4900, 2, hook_4902);
-		/* Redirect all Wi-Fi traps (4799 0x65, 4918 0x64, 4956 0x62) Q16 -> Q11 */
 		if (!ret)
 			ret = zx279133_ppu_patch_slot_locked(
 				eth, 4796, 3, ZX279133_PPU_Q11_TRAP);
@@ -5617,56 +5841,16 @@ int zx279133_np_wifi_woe_mode_sync_locked(struct zx279133_eth *eth,
 					ZX279133_PPU_PC4886_D17B_HOOK);
 		}
 		if (!ret)
-			ret = zx279133_spa_woe_rx_pc_set_locked(
-				eth, ZX279133_PPU_WIFI_D16B_PC);
+			ret = zx279133_spa_woe_rx_pc_set_locked(eth,
+								d16b_entry_pc);
 		if (!ret)
 			ret = zx279133_ppu_patch_slot_locked(
 				eth, 4840, 2, ZX279133_PPU_PC4842_ORIG);
+		if (ret)
+			(void)zx279133_np_wifi_woe_restore_hooks_locked(eth,
+									true);
 	} else {
-		/* Race-free disable: re-arm D-15a & restore SPA before 4899/4902 */
-		ret = zx279133_ppu_patch_slot_locked(
-			eth, 4840, 2, ZX279133_PPU_PC4842_HOOK);
-		if (!ret && eth->ppu_wifi_d16_loaded) {
-			ret = zx279133_spa_woe_rx_pc_set_locked(
-				eth, ZX279133_PPU_WOE_RX_ORIG_PC);
-			if (!ret && eth->ppu_wifi_d17_loaded) {
-				ret = zx279133_ppu_patch_slot_locked(
-					eth, 4884, 2, ZX279133_PPU_PC4886_ORIG);
-				if (!ret)
-					ret = zx279133_ppu_patch_slot_locked(
-						eth, 4872, 3,
-						ZX279133_PPU_PC4875_ORIG);
-				if (!ret)
-					ret = zx279133_ppu_patch_slot_locked(
-						eth, 4876, 2,
-						ZX279133_PPU_PC4878_ORIG);
-				if (!ret)
-					ret = zx279133_ppu_patch_slot_locked(
-						eth, 4764, 2,
-						ZX279133_PPU_PC4766_ORIG);
-			}
-			if (!ret && eth->multi_port_mode)
-				ret = zx279133_ppu_patch_slot_locked(
-					eth, 4756, 1, ZX279133_PPU_PC4757_ORIG);
-			if (!ret)
-				ret = zx279133_ppu_patch_slot_locked(
-					eth, 4960, 0, ZX279133_PPU_PC4960_ORIG);
-			if (!ret)
-				ret = zx279133_ppu_patch_slot_locked(
-					eth, 4956, 0, ZX279133_PPU_Q16_TRAP);
-			if (!ret)
-				ret = zx279133_ppu_patch_slot_locked(
-					eth, 4916, 2, ZX279133_PPU_Q16_TRAP);
-			if (!ret)
-				ret = zx279133_ppu_patch_slot_locked(
-					eth, 4796, 3, ZX279133_PPU_Q16_TRAP);
-			if (!ret)
-				ret = zx279133_ppu_patch_slot_locked(
-					eth, 4896, 3, ZX279133_PPU_PC4899_ORIG);
-			if (!ret)
-				ret = zx279133_ppu_patch_slot_locked(
-					eth, 4900, 2, ZX279133_PPU_PC4902_ORIG);
-		}
+		ret = zx279133_np_wifi_woe_restore_hooks_locked(eth, true);
 	}
 
 	if (!ret)
@@ -5801,46 +5985,15 @@ int zx279133_np_qca_woe_mode_sync_locked(struct zx279133_eth *eth, bool active)
 		}
 		if (!ret)
 			ret = zx279133_spa_woe_rx_pc_set_locked(
-				eth, ZX279133_PPU_WIFI_D18B_PC);
+				eth, ZX279133_PPU_WIFI_D18B_EXT_PC);
 		if (!ret)
 			ret = zx279133_ppu_patch_slot_locked(
 				eth, 4840, 2, ZX279133_PPU_PC4842_ORIG);
+		if (ret)
+			(void)zx279133_np_wifi_woe_restore_hooks_locked(eth,
+									false);
 	} else {
-		ret = zx279133_ppu_patch_slot_locked(
-			eth, 4840, 2, ZX279133_PPU_PC4842_HOOK);
-		if (!ret && eth->ppu_wifi_d18_loaded) {
-			ret = zx279133_spa_woe_rx_pc_set_locked(
-				eth, ZX279133_PPU_WOE_RX_ORIG_PC);
-			if (!ret && eth->ppu_wifi_d17_loaded) {
-				ret = zx279133_ppu_patch_slot_locked(
-					eth, 4884, 2, ZX279133_PPU_PC4886_ORIG);
-				if (!ret)
-					ret = zx279133_ppu_patch_slot_locked(
-						eth, 4764, 2,
-						ZX279133_PPU_PC4766_ORIG);
-			}
-			if (!ret && eth->multi_port_mode)
-				ret = zx279133_ppu_patch_slot_locked(
-					eth, 4756, 1, ZX279133_PPU_PC4757_ORIG);
-			if (!ret)
-				ret = zx279133_ppu_patch_slot_locked(
-					eth, 4960, 0, ZX279133_PPU_PC4960_ORIG);
-			if (!ret)
-				ret = zx279133_ppu_patch_slot_locked(
-					eth, 4956, 0, ZX279133_PPU_Q16_TRAP);
-			if (!ret)
-				ret = zx279133_ppu_patch_slot_locked(
-					eth, 4916, 2, ZX279133_PPU_Q16_TRAP);
-			if (!ret)
-				ret = zx279133_ppu_patch_slot_locked(
-					eth, 4796, 3, ZX279133_PPU_Q16_TRAP);
-			if (!ret)
-				ret = zx279133_ppu_patch_slot_locked(
-					eth, 4896, 3, ZX279133_PPU_PC4899_ORIG);
-			if (!ret)
-				ret = zx279133_ppu_patch_slot_locked(
-					eth, 4900, 2, ZX279133_PPU_PC4902_ORIG);
-		}
+		ret = zx279133_np_wifi_woe_restore_hooks_locked(eth, false);
 	}
 
 	if (!ret)
@@ -6893,301 +7046,117 @@ err_rollback:
 #define ZX279133_PPU_PC607_BLK_PC	604U
 #define ZX279133_PPU_PC607_BLK_IDX	3U
 #define ZX279133_PPU_PC607_ORIG		0x0290128c00144127ULL
-#define ZX279133_PPU_PC607_HOOK		0x010801300d780520ULL
+#define ZX279133_PPU_PC607_HOOK		ZX279133_PPU_JMP_INSN(ZX279133_PPU_L2BR_D13_PC, 607U)
 
-/* Base: PC 6896..7023 (128 words) */
+#define ZX279133_D13_PON_PORT_PC	(ZX279133_PPU_L2BR_D13_PC + 3U)
+#define ZX279133_D13_PON_TAG_PC		(ZX279133_PPU_L2BR_D13_PC + 5U)
+#define ZX279133_D13_PON_HIT0_PC	(ZX279133_PPU_L2BR_D13_PC + 11U)
+#define ZX279133_D13_PROTO_CHK_PC	(ZX279133_PPU_L2BR_D13_PC + 28U)
+#define ZX279133_D13_EG_UNTAG_PC	(ZX279133_PPU_L2BR_D13_PC + 101U)
+#define ZX279133_D13_EG_UNTAG_OUT_PC	(ZX279133_PPU_L2BR_D13_PC + 116U)
+#define ZX279133_D13_OEM_607_PC		(ZX279133_PPU_L2BR_D13_PC + 126U)
+
+#define ZX279133_D13_EXT_UT_HIT0_PC	(ZX279133_PPU_L2BR_D13_EXT_PC + 9U)
+#define ZX279133_D13_EXT_TG_NXT0_PC	(ZX279133_PPU_L2BR_D13_EXT_PC + 36U)
+#define ZX279133_D13_EXT_TG_HIT0_PC	(ZX279133_PPU_L2BR_D13_EXT_PC + 58U)
+#define ZX279133_D13_EXT_EG_LAN0_PC	(ZX279133_PPU_L2BR_D13_EXT_PC + 82U)
+#define ZX279133_D13_EXT_EG_TAG_PC	(ZX279133_PPU_L2BR_D13_EXT_PC + 114U)
+#define ZX279133_D13_EXT_EG_TAG_OUT_PC	(ZX279133_PPU_L2BR_D13_EXT_PC + 126U)
+#define ZX279133_D13_EXT_EG_PUSH_OUT_PC	(ZX279133_PPU_L2BR_D13_EXT_PC + 137U)
+
+/* D-13 v2 Base: PC 5356..5483 (128 words in Zone G, contiguous with Ext) */
 static const u64 zx279133_l2br_d13_tmpl[ZX279133_PPU_L2BR_D13_WORDS] = {
-	0x01080d788db72840ULL, /* 6896: SPR[10][2] (0x2840, DMAC == SPA_ONU_MAC) -> oem_607 (7022) */
-	0x0290da960005c401ULL, /* 6897: SPR[18][25:24] != 0 (non-unicast) -> oem_607 */
-	0x01080dbc0d79b220ULL, /* 6898: SPR[12][17] (0x3220, SPA attr19 iswanport) ? pon_in : lan_in (ext) */
-	0x0290da700005c405ULL, /* 6899: ZX279132 default: in_port != 0 -> oem_607 */
-	0x0000000000000000ULL, /* 6900: ZX279132 align NOP (patched on ZX279133 for port 0/6) */
-	0x0290da940005c442ULL, /* 6901: tag_cnt != 2 (1x 802.1Q tag) -> oem_607 */
-	0x0000000000000000ULL, /* 6902: br0 wire_vid cbr (default inactive NOP) */
-	0x0000000000000000ULL, /* 6903: br1 wire_vid cbr (default inactive NOP) */
-	0x0000000000000000ULL, /* 6904: br2 wire_vid cbr (default inactive NOP) */
-	0x0000000000000000ULL, /* 6905: br3 wire_vid cbr (default inactive NOP) */
-	0x01080d7d8db70520ULL, /* 6906: wire_vid not in any active D-13 bridge -> oem_607 */
-	0x0102000002008523ULL, /* 6907: SPR[8] <- BIT(0) */
-	0x01080d7e8d810520ULL, /* 6908: -> pon_matched */
-	0x0102000004008523ULL, /* 6909: SPR[8] <- BIT(1) */
-	0x01080d7f8d810520ULL, /* 6910: -> pon_matched */
-	0x0102000008008523ULL, /* 6911: SPR[8] <- BIT(2) */
-	0x01080d808d810520ULL, /* 6912: -> pon_matched */
-	0x0102000010008523ULL, /* 6913: SPR[8] <- BIT(3) */
-	0x0010c0000000001fULL, /* 6914: MOVI SPR[3] <- 0 (32b clear) */
-	0x0000000000000000ULL, /* 6915: NOP (RAW guard SPR[3]) */
-	0x0550001800000521ULL, /* 6916: copy KEY[0..1] <- SPR[3][15:0] */
-	0x07502000080c0525ULL, /* 6917: LD KEY[2..7] <- PKT[L2 + 6] (SA MAC) */
-	0x0018000120800004ULL, /* 6918: ZCAM SDT 9 SA lookup -> 0x24..0x27 */
-	0x01080d84031bcbe0ULL, /* 6919: SA miss -> punt CPU (learn SA) */
-	0x029031258006e405ULL, /* 6920: roamed SA (sa_port != 0) -> punt CPU */
-	0x0500812280008523ULL, /* 6921: SPR[2][3:0] <- sa_br_mask */
-	0x0201a030000100e7ULL, /* 6922: SPR[6][23:16] = L2_off + 4 (OEM PC 310, RAW guard SPR[2]) */
-	0x0100880002000520ULL, /* 6923: SPR[2][4] <- 1 (in_tagged=1) */
-	0x0010c0000000001fULL, /* 6924: MOVI SPR[3] <- 0 (and RAW guard for SPR[6].hi) */
-	0x0701c00028180523ULL, /* 6925: LD_PKT SPR[7] <- [hdr+12..15] (etype + L3[0..1]) */
-	0x0550001800000521ULL, /* 6926: copy KEY[0..1] <- SPR[3][15:0] (and RAW guard for SPR[7]) */
-	0x0290d83c221ca08fULL, /* 6927: etype == 0x8864 (PPPoE Session) -> da_lookup */
-	0x0290d83c0203800fULL, /* 6928: etype == 0x0800 (IPv4) -> chk_ipv4 */
-	0x0290303c21b6e7afULL, /* 6929: etype != 0x86dd -> punt CPU */
-	0x0290303b0006e4c3ULL, /* 6930: IPv6 version != 6 -> punt CPU */
-	0x0701c00028280520ULL, /* 6931: LD_PKT SPR[7][7:0] <- [hdr+20] (ip6h->nexthdr) */
-	0x0000000000000000ULL, /* 6932: NOP (RAW guard SPR[7]) */
-	0x029030380006e007ULL, /* 6933: IPv6 Hop-by-Hop / MLD (0) -> punt CPU */
-	0x02903038000ee347ULL, /* 6934: ICMPv6 / NDP / RA (58) -> punt CPU */
-	0x0290d8380004a627ULL, /* 6935: non-UDP IPv6 -> da_lookup */
-	0x0701c00028700521ULL, /* 6936: LD_PKT SPR[7][15:0] <- [hdr+56..57] (UDPv6 dport) */
-	0x0000000000000000ULL, /* 6937: NOP (RAW guard SPR[7]) */
-	0x029030384046e22eULL, /* 6938: DHCPv6 dport 546/547 -> punt CPU */
-	0x01080d8e0d928520ULL, /* 6939: other UDPv6 -> da_lookup */
-	0x0290303a0016e4a7ULL, /* 6940: ver_ihl != 0x45 -> punt CPU */
-	0x0701c000282e0520ULL, /* 6941: LD_PKT SPR[7][7:0] <- [hdr+23] (iph->protocol) */
-	0x0000000000000000ULL, /* 6942: NOP (RAW guard SPR[7]) */
-	0x029030380006e047ULL, /* 6943: IGMP (2) -> punt CPU */
-	0x0290d8380004a627ULL, /* 6944: non-UDP IPv4 -> da_lookup */
-	0x0701c00028480521ULL, /* 6945: LD_PKT SPR[7][15:0] <- [hdr+36..37] (UDP dport) */
-	0x0000000000000000ULL, /* 6946: NOP (RAW guard SPR[7]) */
-	0x029030380016e06fULL, /* 6947: DHCPv4 dport 67 -> punt CPU */
-	0x029030380016e08fULL, /* 6948: DHCPv4 dport 68 -> punt CPU */
-	0x0750200008000525ULL, /* 6949: LD KEY[2..7] <- PKT[L2 + 0] (DA MAC; KEY[0..1]=0) */
-	0x0018000120800004ULL, /* 6950: ZCAM SDT 9 DA lookup -> 0x24..0x27 */
-	0x01080d94031bcbe0ULL, /* 6951: DA miss -> punt CPU (bridge flood) */
-	0x0290d84000066023ULL, /* 6952: SPR[8] == BIT(0) -> br_0 */
-	0x0290d84000074043ULL, /* 6953: SPR[8] == BIT(1) -> br_1 */
-	0x0290da4000002083ULL, /* 6954: SPR[8] == BIT(2) -> br_2 */
-	0x029030400006e503ULL, /* 6955: SPR[8] != BIT(3) -> punt CPU */
-	0x02903010c006e000ULL, /* 6956: !(sa_br_mask & BIT(3)) -> punt CPU */
-	0x029031234006e000ULL, /* 6957: !(da_br_mask & BIT(3)) -> punt CPU (cross-bridge) */
-	0x0290db258002a405ULL, /* 6958: da_port != 0 -> eg_lan_out_untag (or eg_lan_3 if tagged LAN) */
-	0x0100c0000200052fULL, /* 6959: SPR[3][15:0] <- pon_tci_3 */
-	0x010400000000052fULL, /* 6960: SPR[16][15:0] <- gem_3 */
-	0x0104200000000528ULL, /* 6961: SPR[16][24:16] <- qid_3 */
-	0x01080d998da38520ULL, /* 6962: -> egress_pon */
-	0x029030100006e000ULL, /* 6963: !(sa_br_mask & BIT(0)) -> punt CPU */
-	0x029031228006e000ULL, /* 6964: !(da_br_mask & BIT(0)) -> punt CPU (cross-bridge) */
-	0x0290db258002a405ULL, /* 6965: da_port != 0 -> eg_lan_out_untag (or eg_lan_0 if tagged LAN) */
-	0x0100c0000200052fULL, /* 6966: SPR[3][15:0] <- pon_tci_0 */
-	0x010400000000052fULL, /* 6967: SPR[16][15:0] <- gem_0 */
-	0x0104200000000528ULL, /* 6968: SPR[16][24:16] <- qid_0 */
-	0x01080d9d0da38520ULL, /* 6969: -> egress_pon */
-	0x029030104006e000ULL, /* 6970: !(sa_br_mask & BIT(1)) -> punt CPU */
-	0x02903122c006e000ULL, /* 6971: !(da_br_mask & BIT(1)) -> punt CPU (cross-bridge) */
-	0x0290db258002a405ULL, /* 6972: da_port != 0 -> eg_lan_out_untag (or eg_lan_1 if tagged LAN) */
-	0x0100c0000200052fULL, /* 6973: SPR[3][15:0] <- pon_tci_1 */
-	0x010400000000052fULL, /* 6974: SPR[16][15:0] <- gem_1 */
-	0x0104200000000528ULL, /* 6975: SPR[16][24:16] <- qid_1 */
-	0x01080da08da38520ULL, /* 6976: -> egress_pon */
-	0x029030108006e000ULL, /* 6977: !(sa_br_mask & BIT(2)) -> punt CPU */
-	0x029031230006e000ULL, /* 6978: !(da_br_mask & BIT(2)) -> punt CPU (cross-bridge) */
-	0x0290db258002a405ULL, /* 6979: da_port != 0 -> eg_lan_out_untag (or eg_lan_2 if tagged LAN) */
-	0x0100c0000200052fULL, /* 6980: SPR[3][15:0] <- pon_tci_2 */
-	0x010400000000052fULL, /* 6981: SPR[16][15:0] <- gem_2 */
-	0x0104200000000528ULL, /* 6982: SPR[16][24:16] <- qid_2 */
-	0x01080da4031bb220ULL, /* 6983: PON->PON hairpin (SPR[12][17] 0x3220 iswanport==1) -> punt CPU */
-	0x0290da110004a020ULL, /* 6984: in_tagged == 1 (tagged LAN -> PON) -> eg_pon_rewrite */
-	0x021520a4000100e7ULL, /* 6985: L2_off -= 4 (OEM PC 879) */
-	0x020500a0000101efULL, /* 6986: pkt_len += 4 (OEM PC 880) */
-	0x0105d00000000524ULL, /* 6987: SPR[23][12:8] <- 0 (no meter, RAW guard for SPR[20]) */
-	0x050180a400000527ULL, /* 6988: SPR[6][7:0] <- new L2_off */
-	0x0501a0a400000527ULL, /* 6989: SPR[6][23:16] <- new L2_off */
-	0x0103c00000000525ULL, /* 6990: SPR[15][5:0] <- 0 (PON, and RAW guard for SPR[6]) */
-	0x040800002808000dULL, /* 6991: MEMMOVE 6B DA [new_L2+0] <- [new_L2+4] (OEM PC 884) */
-	0x04080000281400cdULL, /* 6992: MEMMOVE 6B SA [new_L2+6] <- [new_L2+10] (OEM PC 885) */
-	0x0300000408000189ULL, /* 6993: ST_PKT16 [new_L2+12] <- 0x8100 (OEM PC 886) */
-	0x04000018000001c9ULL, /* 6994: ST_PKT16 [new_L2+14] <- SPR[3][15:0] (pon_tci) */
-	0x0102840000000520ULL, /* 6995: SPR[10][2] <- 0 (no policer) */
-	0x01080daa80b58520ULL, /* 6996: -> PC 363 (TM USCH) */
-	0x0690307024b6e0a5ULL, /* 6997: BREG in_port == da_port -> PC 1591 (hairpin CPU punt) */
-	0x0104200000000528ULL, /* 6998: SPR[16][24:16] <- 0 (SSCH Q0) */
-	0x0000000000000000ULL, /* 6999: NOP (hairpin check folded into PC 6997) */
-	0x0290da1100042000ULL, /* 7000: in_tagged == 0 (untag -> untag) -> PC 7009 */
-	0x029030a18006e007ULL, /* 7001: pkt_len < 64 (tag -> untag runt) -> punt CPU (keeps SPR[10][2]) */
-	0x050180a400000527ULL, /* 7002: SPR[6][7:0] <- L2_off (OEM PC 869) */
-	0x0501a0a400000527ULL, /* 7003: SPR[6][23:16] <- L2_off (OEM PC 870) */
-	0x0503c12580000525ULL, /* 7004: SPR[15][5:0] <- da_port (RAW guard SPR[6]) */
-	0x04080000280c014dULL, /* 7005: MEMMOVE 6B SA [L2+10] <- [L2+6] (OEM PC 872) */
-	0x040800002800008dULL, /* 7006: MEMMOVE 6B DA [L2+4] <- [L2+0] (OEM PC 873) */
-	0x021500a0000101efULL, /* 7007: pkt_len -= 4 (OEM PC 874) */
-	0x020520a4000100e7ULL, /* 7008: L2_off += 4 (OEM PC 875) */
-	0x0503c12580000525ULL, /* 7009: SPR[15][5:0] <- da_port */
-	0x0105d00000000524ULL, /* 7010: SPR[23][12:8] <- 0 (no meter) */
-	0x0102840000000520ULL, /* 7011: SPR[10][2] <- 0 (clear policer_en for PC 930) */
-	0x01080db281ce0520ULL, /* 7012: -> PC 924 (TM SSCH) */
-	0x0105d00000000524ULL, /* 7013: eg_pon_rewrite: SPR[23][12:8] <- 0 (no meter) */
-	0x050180a400000527ULL, /* 7014: eg_pon_rewrite: SPR[6][7:0] <- L2_off */
-	0x0501a0a400000527ULL, /* 7015: eg_pon_rewrite: SPR[6][23:16] <- L2_off */
-	0x0103c00000000525ULL, /* 7016: eg_pon_rewrite: SPR[15][5:0] <- 0 (PON, RAW guard SPR[6]) */
-	0x0300000408000189ULL, /* 7017: eg_pon_rewrite: ST_PKT16 [L2+12] <- 0x8100 */
-	0x04000018000001c9ULL, /* 7018: eg_pon_rewrite: ST_PKT16 [L2+14] <- SPR[3][15:0] (pon_tci) */
-	0x0102840000000520ULL, /* 7019: eg_pon_rewrite: SPR[10][2] <- 0 (no policer) */
-	0x01080db680b58520ULL, /* 7020: eg_pon_rewrite: -> PC 363 (TM USCH) */
-	0x0000000000000000ULL, /* 7021: pad NOP */
-	0x0290128c00144127ULL, /* 7022: oem_607: replay OEM PC 607 (SPR[17][23:16]==0x49 -> 610) */
-	0x01080db801300520ULL, /* 7023: jmp PC 608 (runs PC 608 -> PC 609 SDT4 -> PC 610..612) */
+	/*  5356 */ 0x01080a768ab52840ULL, 0x0290aa9600054401ULL, 0x01080ab60a77b220ULL, 0x0290aa7000054405ULL,
+	/*  5360 */ 0x0000000000000000ULL, 0x0290aa9400054442ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+	/*  5364 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x01080a7b8ab50520ULL, 0x0102000002008523ULL,
+	/*  5368 */ 0x01080a7c8a7f0520ULL, 0x0102000004008523ULL, 0x01080a7d8a7f0520ULL, 0x0102000008008523ULL,
+	/*  5372 */ 0x01080a7e8a7f0520ULL, 0x0102000010008523ULL, 0x0010c0000000001fULL, 0x0000000000000000ULL,
+	/*  5376 */ 0x0550001800000521ULL, 0x07502000080c0525ULL, 0x0018000120800004ULL, 0x01080a82031bcbe0ULL,
+	/*  5380 */ 0x029031258006e405ULL, 0x0500812280008523ULL, 0x0201a030000100e7ULL, 0x0100880002000520ULL,
+	/*  5384 */ 0x0010c0000000001fULL, 0x0701c00028180523ULL, 0x0550001800000521ULL, 0x0290a83c221c208fULL,
+	/*  5388 */ 0x0290a83c0203000fULL, 0x0290303c21b6e7afULL, 0x0290303b0006e4c3ULL, 0x0701c00028280520ULL,
+	/*  5392 */ 0x0000000000000000ULL, 0x029030380006e007ULL, 0x02903038000ee347ULL, 0x0290a83800042627ULL,
+	/*  5396 */ 0x0701c00028700521ULL, 0x0000000000000000ULL, 0x029030384046e22eULL, 0x01080a8c0a908520ULL,
+	/*  5400 */ 0x0290303a0016e4a7ULL, 0x0701c000282e0520ULL, 0x0000000000000000ULL, 0x029030380006e047ULL,
+	/*  5404 */ 0x0290a83800042627ULL, 0x0701c00028480521ULL, 0x0000000000000000ULL, 0x029030380016e06fULL,
+	/*  5408 */ 0x029030380016e08fULL, 0x0750200008000525ULL, 0x0018000120800004ULL, 0x01080a92031bcbe0ULL,
+	/*  5412 */ 0x0290a8400005e023ULL, 0x0290a8400006c043ULL, 0x0290a8400007a083ULL, 0x029030400006e503ULL,
+	/*  5416 */ 0x02903010c006e000ULL, 0x029031234006e000ULL, 0x0290ab2580022405ULL, 0x0100c0000200052fULL,
+	/*  5420 */ 0x010400000000052fULL, 0x0104200000000528ULL, 0x01080a978aa18520ULL, 0x029030100006e000ULL,
+	/*  5424 */ 0x029031228006e000ULL, 0x0290ab2580022405ULL, 0x0100c0000200052fULL, 0x010400000000052fULL,
+	/*  5428 */ 0x0104200000000528ULL, 0x01080a9b0aa18520ULL, 0x029030104006e000ULL, 0x02903122c006e000ULL,
+	/*  5432 */ 0x0290ab2580022405ULL, 0x0100c0000200052fULL, 0x010400000000052fULL, 0x0104200000000528ULL,
+	/*  5436 */ 0x01080a9e8aa18520ULL, 0x029030108006e000ULL, 0x029031230006e000ULL, 0x0290ab2580022405ULL,
+	/*  5440 */ 0x0100c0000200052fULL, 0x010400000000052fULL, 0x0104200000000528ULL, 0x01080aa2031bb220ULL,
+	/*  5444 */ 0x0290aa1100042020ULL, 0x021520a4000100e7ULL, 0x020500a0000101efULL, 0x0105d00000000524ULL,
+	/*  5448 */ 0x050180a400000527ULL, 0x0501a0a400000527ULL, 0x0103c00000000525ULL, 0x040800002808000dULL,
+	/*  5452 */ 0x04080000281400cdULL, 0x0300000408000189ULL, 0x04000018000001c9ULL, 0x0102840000000520ULL,
+	/*  5456 */ 0x01080aa880b58520ULL, 0x0690307024b6e0a5ULL, 0x0104200000000528ULL, 0x0000000000000000ULL,
+	/*  5460 */ 0x0290aa110003a000ULL, 0x029030a18006e007ULL, 0x050180a400000527ULL, 0x0501a0a400000527ULL,
+	/*  5464 */ 0x0503c12580000525ULL, 0x04080000280c014dULL, 0x040800002800008dULL, 0x021500a0000101efULL,
+	/*  5468 */ 0x020520a4000100e7ULL, 0x0503c12580000525ULL, 0x0105d00000000524ULL, 0x0102840000000520ULL,
+	/*  5472 */ 0x01080ab081ce0520ULL, 0x0105d00000000524ULL, 0x050180a400000527ULL, 0x0501a0a400000527ULL,
+	/*  5476 */ 0x0103c00000000525ULL, 0x0300000408000189ULL, 0x04000018000001c9ULL, 0x0102840000000520ULL,
+	/*  5480 */ 0x01080ab480b58520ULL, 0x0000000000000000ULL, 0x0290128c00144127ULL, 0x01080ab601300520ULL,
 };
 
-/* Ext: PC 7032..7175 (144 words) */
+/* D-13 v2 Ext: PC 5484..5627 (144 words in Zone G, 0 gap after Base) */
 static const u64 zx279133_l2br_d13_ext_tmpl[ZX279133_PPU_L2BR_D13_EXT_WORDS] = {
-	0x0290dc940002a042ULL, /* 7032: tag_cnt == 2 (1x 802.1Q tag) -> tg_in */
-	0x0290da940005c402ULL, /* 7033: tag_cnt != 0 (QinQ) -> oem_607 */
-	0x01080dbd8db70520ULL, /* 7034: ut_in[0]: default jmp oem_607 (patched with packed port cbrs) */
-	0x0000000000000000ULL, /* 7035: ut_in[1]: dynamic cbr / jmp slot */
-	0x0000000000000000ULL, /* 7036: ut_in[2]: dynamic cbr / jmp slot */
-	0x0000000000000000ULL, /* 7037: ut_in[3]: dynamic cbr / jmp slot */
-	0x0000000000000000ULL, /* 7038: ut_in[4]: dynamic cbr / jmp slot */
-	0x0000000000000000ULL, /* 7039: ut_in[5]: dynamic cbr / jmp slot */
-	0x01080dc08db70520ULL, /* 7040: ut_in[6]: fallback -> oem_607 */
-	0x029031228006e000ULL, /* 7041: ut_hit_0: !(sa_br_mask & BIT(0)) -> punt CPU */
-	0x0102000002008523ULL, /* 7042: ut_hit_0: SPR[8] <- BIT(0) */
-	0x0500812280008523ULL, /* 7043: ut_hit_0: SPR[2][3:0] <- sa_br_mask (in_tagged=0) */
-	0x0501a0a400000527ULL, /* 7044: ut_hit_0: SPR[6][23:16] <- L2_off */
-	0x01080dc30d860520ULL, /* 7045: ut_hit_0: -> proto_chk */
-	0x02903122c006e000ULL, /* 7046: ut_hit_1: !(sa_br_mask & BIT(1)) -> punt CPU */
-	0x0102000004008523ULL, /* 7047: ut_hit_1: SPR[8] <- BIT(1) */
-	0x0500812280008523ULL, /* 7048: ut_hit_1: SPR[2][3:0] <- sa_br_mask (in_tagged=0) */
-	0x0501a0a400000527ULL, /* 7049: ut_hit_1: SPR[6][23:16] <- L2_off */
-	0x01080dc58d860520ULL, /* 7050: ut_hit_1: -> proto_chk */
-	0x029031230006e000ULL, /* 7051: ut_hit_2: !(sa_br_mask & BIT(2)) -> punt CPU */
-	0x0102000008008523ULL, /* 7052: ut_hit_2: SPR[8] <- BIT(2) */
-	0x0500812280008523ULL, /* 7053: ut_hit_2: SPR[2][3:0] <- sa_br_mask (in_tagged=0) */
-	0x0501a0a400000527ULL, /* 7054: ut_hit_2: SPR[6][23:16] <- L2_off */
-	0x01080dc80d860520ULL, /* 7055: ut_hit_2: -> proto_chk */
-	0x029031234006e000ULL, /* 7056: ut_hit_3: !(sa_br_mask & BIT(3)) -> punt CPU */
-	0x0102000010008523ULL, /* 7057: ut_hit_3: SPR[8] <- BIT(3) */
-	0x0500812280008523ULL, /* 7058: ut_hit_3: SPR[2][3:0] <- sa_br_mask (in_tagged=0) */
-	0x0501a0a400000527ULL, /* 7059: ut_hit_3: SPR[6][23:16] <- L2_off */
-	0x01080dca8d860520ULL, /* 7060: ut_hit_3: -> proto_chk */
-	0x01080dcb0dce0520ULL, /* 7061: chk_tg_0: default skip -> chk_tg_1 */
-	0x0000000000000000ULL, /* 7062: chk_tg_0[1]: dynamic port cbr / skip jmp */
-	0x0000000000000000ULL, /* 7063: chk_tg_0[2]: dynamic port cbr / skip jmp */
-	0x0000000000000000ULL, /* 7064: chk_tg_0[3]: dynamic port cbr / skip jmp */
-	0x0000000000000000ULL, /* 7065: chk_tg_0[4]: dynamic port cbr / skip jmp */
-	0x0000000000000000ULL, /* 7066: chk_tg_0[5]: dynamic port cbr / skip jmp */
-	0x0000000000000000ULL, /* 7067: chk_tg_0[6]: dynamic port cbr / skip jmp */
-	0x01080dce8dd18520ULL, /* 7068: chk_tg_1: default skip -> chk_tg_2 */
-	0x0000000000000000ULL, /* 7069: chk_tg_1[1]: dynamic port cbr / skip jmp */
-	0x0000000000000000ULL, /* 7070: chk_tg_1[2]: dynamic port cbr / skip jmp */
-	0x0000000000000000ULL, /* 7071: chk_tg_1[3]: dynamic port cbr / skip jmp */
-	0x0000000000000000ULL, /* 7072: chk_tg_1[4]: dynamic port cbr / skip jmp */
-	0x0000000000000000ULL, /* 7073: chk_tg_1[5]: dynamic port cbr / skip jmp */
-	0x0000000000000000ULL, /* 7074: chk_tg_1[6]: dynamic port cbr / skip jmp */
-	0x01080dd20dd50520ULL, /* 7075: chk_tg_2: default skip -> chk_tg_3 */
-	0x0000000000000000ULL, /* 7076: chk_tg_2[1]: dynamic port cbr / skip jmp */
-	0x0000000000000000ULL, /* 7077: chk_tg_2[2]: dynamic port cbr / skip jmp */
-	0x0000000000000000ULL, /* 7078: chk_tg_2[3]: dynamic port cbr / skip jmp */
-	0x0000000000000000ULL, /* 7079: chk_tg_2[4]: dynamic port cbr / skip jmp */
-	0x0000000000000000ULL, /* 7080: chk_tg_2[5]: dynamic port cbr / skip jmp */
-	0x0000000000000000ULL, /* 7081: chk_tg_2[6]: dynamic port cbr / skip jmp */
-	0x01080dd58dd88520ULL, /* 7082: chk_tg_3: default skip -> tg_unmatched */
-	0x0000000000000000ULL, /* 7083: chk_tg_3[1]: dynamic port cbr / skip jmp */
-	0x0000000000000000ULL, /* 7084: chk_tg_3[2]: dynamic port cbr / skip jmp */
-	0x0000000000000000ULL, /* 7085: chk_tg_3[3]: dynamic port cbr / skip jmp */
-	0x0000000000000000ULL, /* 7086: chk_tg_3[4]: dynamic port cbr / skip jmp */
-	0x0000000000000000ULL, /* 7087: chk_tg_3[5]: dynamic port cbr / skip jmp */
-	0x0000000000000000ULL, /* 7088: chk_tg_3[6]: dynamic port cbr / skip jmp */
-	0x01080dd90db70520ULL, /* 7089: tg_in unmatched (L3 WAN/LAN VLAN) -> oem_607 */
-	0x029031228006e000ULL, /* 7090: tg_hit_0: !(sa_br_mask & BIT(0)) -> punt CPU */
-	0x0102000002008523ULL, /* 7091: tg_hit_0: SPR[8] <- BIT(0) */
-	0x0500812280008523ULL, /* 7092: tg_hit_0: SPR[2][3:0] <- sa_br_mask */
-	0x0201a030000100e7ULL, /* 7093: tg_hit_0: SPR[6][23:16] = L2_off + 4 (RAW guard SPR[2]) */
-	0x0100880002000520ULL, /* 7094: tg_hit_0: SPR[2][4] <- 1 (in_tagged=1) */
-	0x01080ddc0d860520ULL, /* 7095: tg_hit_0: -> proto_chk */
-	0x02903122c006e000ULL, /* 7096: tg_hit_1: !(sa_br_mask & BIT(1)) -> punt CPU */
-	0x0102000004008523ULL, /* 7097: tg_hit_1: SPR[8] <- BIT(1) */
-	0x0500812280008523ULL, /* 7098: tg_hit_1: SPR[2][3:0] <- sa_br_mask */
-	0x0201a030000100e7ULL, /* 7099: tg_hit_1: SPR[6][23:16] = L2_off + 4 (RAW guard SPR[2]) */
-	0x0100880002000520ULL, /* 7100: tg_hit_1: SPR[2][4] <- 1 (in_tagged=1) */
-	0x01080ddf0d860520ULL, /* 7101: tg_hit_1: -> proto_chk */
-	0x029031230006e000ULL, /* 7102: tg_hit_2: !(sa_br_mask & BIT(2)) -> punt CPU */
-	0x0102000008008523ULL, /* 7103: tg_hit_2: SPR[8] <- BIT(2) */
-	0x0500812280008523ULL, /* 7104: tg_hit_2: SPR[2][3:0] <- sa_br_mask */
-	0x0201a030000100e7ULL, /* 7105: tg_hit_2: SPR[6][23:16] = L2_off + 4 (RAW guard SPR[2]) */
-	0x0100880002000520ULL, /* 7106: tg_hit_2: SPR[2][4] <- 1 (in_tagged=1) */
-	0x01080de20d860520ULL, /* 7107: tg_hit_2: -> proto_chk */
-	0x029031234006e000ULL, /* 7108: tg_hit_3: !(sa_br_mask & BIT(3)) -> punt CPU */
-	0x0102000010008523ULL, /* 7109: tg_hit_3: SPR[8] <- BIT(3) */
-	0x0500812280008523ULL, /* 7110: tg_hit_3: SPR[2][3:0] <- sa_br_mask */
-	0x0201a030000100e7ULL, /* 7111: tg_hit_3: SPR[6][23:16] = L2_off + 4 (RAW guard SPR[2]) */
-	0x0100880002000520ULL, /* 7112: tg_hit_3: SPR[2][4] <- 1 (in_tagged=1) */
-	0x01080de50d860520ULL, /* 7113: tg_hit_3: -> proto_chk */
-	0x0100c0000200052fULL, /* 7114: eg_lan_0: SPR[3][15:0] <- lan_tci_0 */
-	0x01080de60daa8520ULL, /* 7115: eg_lan_0[1]: default -> eg_lan_out_untag */
-	0x0000000000000000ULL, /* 7116: eg_lan_0[2]: dynamic port cbr / untag jmp */
-	0x0000000000000000ULL, /* 7117: eg_lan_0[3]: dynamic port cbr / untag jmp */
-	0x0000000000000000ULL, /* 7118: eg_lan_0[4]: dynamic port cbr / untag jmp */
-	0x0000000000000000ULL, /* 7119: eg_lan_0[5]: dynamic port cbr / untag jmp */
-	0x0000000000000000ULL, /* 7120: eg_lan_0[6]: dynamic port cbr / untag jmp */
-	0x01080de90daa8520ULL, /* 7121: eg_lan_0[7]: fallback -> eg_lan_out_untag */
-	0x0100c0000200052fULL, /* 7122: eg_lan_1: SPR[3][15:0] <- lan_tci_1 */
-	0x01080dea0daa8520ULL, /* 7123: eg_lan_1[1]: default -> eg_lan_out_untag */
-	0x0000000000000000ULL, /* 7124: eg_lan_1[2]: dynamic port cbr / untag jmp */
-	0x0000000000000000ULL, /* 7125: eg_lan_1[3]: dynamic port cbr / untag jmp */
-	0x0000000000000000ULL, /* 7126: eg_lan_1[4]: dynamic port cbr / untag jmp */
-	0x0000000000000000ULL, /* 7127: eg_lan_1[5]: dynamic port cbr / untag jmp */
-	0x0000000000000000ULL, /* 7128: eg_lan_1[6]: dynamic port cbr / untag jmp */
-	0x01080ded0daa8520ULL, /* 7129: eg_lan_1[7]: fallback -> eg_lan_out_untag */
-	0x0100c0000200052fULL, /* 7130: eg_lan_2: SPR[3][15:0] <- lan_tci_2 */
-	0x01080dee0daa8520ULL, /* 7131: eg_lan_2[1]: default -> eg_lan_out_untag */
-	0x0000000000000000ULL, /* 7132: eg_lan_2[2]: dynamic port cbr / untag jmp */
-	0x0000000000000000ULL, /* 7133: eg_lan_2[3]: dynamic port cbr / untag jmp */
-	0x0000000000000000ULL, /* 7134: eg_lan_2[4]: dynamic port cbr / untag jmp */
-	0x0000000000000000ULL, /* 7135: eg_lan_2[5]: dynamic port cbr / untag jmp */
-	0x0000000000000000ULL, /* 7136: eg_lan_2[6]: dynamic port cbr / untag jmp */
-	0x01080df10daa8520ULL, /* 7137: eg_lan_2[7]: fallback -> eg_lan_out_untag */
-	0x0100c0000200052fULL, /* 7138: eg_lan_3: SPR[3][15:0] <- lan_tci_3 */
-	0x01080df20daa8520ULL, /* 7139: eg_lan_3[1]: default -> eg_lan_out_untag */
-	0x0000000000000000ULL, /* 7140: eg_lan_3[2]: dynamic port cbr / untag jmp */
-	0x0000000000000000ULL, /* 7141: eg_lan_3[3]: dynamic port cbr / untag jmp */
-	0x0000000000000000ULL, /* 7142: eg_lan_3[4]: dynamic port cbr / untag jmp */
-	0x0000000000000000ULL, /* 7143: eg_lan_3[5]: dynamic port cbr / untag jmp */
-	0x0000000000000000ULL, /* 7144: eg_lan_3[6]: dynamic port cbr / untag jmp */
-	0x01080df50daa8520ULL, /* 7145: eg_lan_3[7]: fallback -> eg_lan_out_untag */
-	0x0690307024b6e0a5ULL, /* 7146: eg_lan_out_tag: BREG in_port == da_port -> PC 1591 (hairpin) */
-	0x0104200000000528ULL, /* 7147: eg_lan_out_tag: SPR[16][24:16] <- 0 (SSCH Q0) */
-	0x0000000000000000ULL, /* 7148: eg_lan_out_tag: NOP (hairpin check folded into PC 7146) */
-	0x0503c12580000525ULL, /* 7149: eg_lan_out_tag: SPR[15][5:0] <- da_port */
-	0x0105d00000000524ULL, /* 7150: eg_lan_out_tag: SPR[23][12:8] <- 0 (no meter) */
-	0x0102840000000520ULL, /* 7151: eg_lan_out_tag: SPR[10][2] <- 0 (clear policer_en) */
-	0x0290de110006e000ULL, /* 7152: eg_lan_out_tag: in_tagged == 0 (untag->tag) -> eg_lan_push_tag */
-	0x050180a400000527ULL, /* 7153: eg_lan_out_tag (tag->tag): SPR[6][7:0] <- L2_off */
-	0x0501a0a400000527ULL, /* 7154: eg_lan_out_tag (tag->tag): SPR[6][23:16] <- L2_off */
-	0x0000000000000000ULL, /* 7155: eg_lan_out_tag (tag->tag): NOP (RAW guard SPR[6]) */
-	0x0300000408000189ULL, /* 7156: eg_lan_out_tag (tag->tag): ST_PKT16 [L2+12] <- 0x8100 */
-	0x04000018000001c9ULL, /* 7157: eg_lan_out_tag (tag->tag): ST_PKT16 [L2+14] <- SPR[3][15:0] (lan_tci) */
-	0x01080dfb81ce0520ULL, /* 7158: eg_lan_out_tag (tag->tag): -> PC 924 (TM SSCH) */
-	0x021520a4000100e7ULL, /* 7159: eg_lan_push_tag: L2_off -= 4 (OEM PC 879) */
-	0x020500a0000101efULL, /* 7160: eg_lan_push_tag: pkt_len += 4 (OEM PC 880) */
-	0x0000000000000000ULL, /* 7161: eg_lan_push_tag: NOP (RAW guard SPR[20]) */
-	0x050180a400000527ULL, /* 7162: eg_lan_push_tag: SPR[6][7:0] <- new L2_off */
-	0x0501a0a400000527ULL, /* 7163: eg_lan_push_tag: SPR[6][23:16] <- new L2_off */
-	0x0000000000000000ULL, /* 7164: eg_lan_push_tag: NOP (RAW guard SPR[6]) */
-	0x040800002808000dULL, /* 7165: eg_lan_push_tag: MEMMOVE 6B DA [new_L2+0] <- [new_L2+4] */
-	0x04080000281400cdULL, /* 7166: eg_lan_push_tag: MEMMOVE 6B SA [new_L2+6] <- [new_L2+10] */
-	0x0300000408000189ULL, /* 7167: eg_lan_push_tag: ST_PKT16 [new_L2+12] <- 0x8100 */
-	0x04000018000001c9ULL, /* 7168: eg_lan_push_tag: ST_PKT16 [new_L2+14] <- SPR[3][15:0] (lan_tci) */
-	0x01080e0101ce0520ULL, /* 7169: eg_lan_push_tag: -> PC 924 (TM SSCH) */
-	0x0000000000000000ULL, /* 7170: pad NOP */
-	0x0000000000000000ULL, /* 7171: pad NOP */
-	0x0000000000000000ULL, /* 7172: pad NOP */
-	0x0000000000000000ULL, /* 7173: pad NOP */
-	0x0000000000000000ULL, /* 7174: pad NOP */
-	0x0000000000000000ULL, /* 7175: pad NOP */
+	/*  5484 */ 0x0290ac9400012042ULL, 0x0290aa9400054402ULL, 0x01080ab78ab50520ULL, 0x0000000000000000ULL,
+	/*  5488 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+	/*  5492 */ 0x01080aba8ab50520ULL, 0x029031228006e000ULL, 0x0102000002008523ULL, 0x0500812280008523ULL,
+	/*  5496 */ 0x0501a0a400000527ULL, 0x01080abd0a840520ULL, 0x02903122c006e000ULL, 0x0102000004008523ULL,
+	/*  5500 */ 0x0500812280008523ULL, 0x0501a0a400000527ULL, 0x01080abf8a840520ULL, 0x029031230006e000ULL,
+	/*  5504 */ 0x0102000008008523ULL, 0x0500812280008523ULL, 0x0501a0a400000527ULL, 0x01080ac20a840520ULL,
+	/*  5508 */ 0x029031234006e000ULL, 0x0102000010008523ULL, 0x0500812280008523ULL, 0x0501a0a400000527ULL,
+	/*  5512 */ 0x01080ac48a840520ULL, 0x01080ac50ac80520ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+	/*  5516 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+	/*  5520 */ 0x01080ac88acb8520ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+	/*  5524 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x01080acc0acf0520ULL,
+	/*  5528 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+	/*  5532 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x01080acf8ad28520ULL, 0x0000000000000000ULL,
+	/*  5536 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+	/*  5540 */ 0x0000000000000000ULL, 0x01080ad30ab50520ULL, 0x029031228006e000ULL, 0x0102000002008523ULL,
+	/*  5544 */ 0x0500812280008523ULL, 0x0201a030000100e7ULL, 0x0100880002000520ULL, 0x01080ad60a840520ULL,
+	/*  5548 */ 0x02903122c006e000ULL, 0x0102000004008523ULL, 0x0500812280008523ULL, 0x0201a030000100e7ULL,
+	/*  5552 */ 0x0100880002000520ULL, 0x01080ad90a840520ULL, 0x029031230006e000ULL, 0x0102000008008523ULL,
+	/*  5556 */ 0x0500812280008523ULL, 0x0201a030000100e7ULL, 0x0100880002000520ULL, 0x01080adc0a840520ULL,
+	/*  5560 */ 0x029031234006e000ULL, 0x0102000010008523ULL, 0x0500812280008523ULL, 0x0201a030000100e7ULL,
+	/*  5564 */ 0x0100880002000520ULL, 0x01080adf0a840520ULL, 0x0100c0000200052fULL, 0x01080ae00aa88520ULL,
+	/*  5568 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+	/*  5572 */ 0x0000000000000000ULL, 0x01080ae30aa88520ULL, 0x0100c0000200052fULL, 0x01080ae40aa88520ULL,
+	/*  5576 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+	/*  5580 */ 0x0000000000000000ULL, 0x01080ae70aa88520ULL, 0x0100c0000200052fULL, 0x01080ae80aa88520ULL,
+	/*  5584 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+	/*  5588 */ 0x0000000000000000ULL, 0x01080aeb0aa88520ULL, 0x0100c0000200052fULL, 0x01080aec0aa88520ULL,
+	/*  5592 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+	/*  5596 */ 0x0000000000000000ULL, 0x01080aef0aa88520ULL, 0x0690307024b6e0a5ULL, 0x0104200000000528ULL,
+	/*  5600 */ 0x0000000000000000ULL, 0x0503c12580000525ULL, 0x0105d00000000524ULL, 0x0102840000000520ULL,
+	/*  5604 */ 0x0290ae1100056000ULL, 0x050180a400000527ULL, 0x0501a0a400000527ULL, 0x0000000000000000ULL,
+	/*  5608 */ 0x0300000408000189ULL, 0x04000018000001c9ULL, 0x01080af581ce0520ULL, 0x021520a4000100e7ULL,
+	/*  5612 */ 0x020500a0000101efULL, 0x0000000000000000ULL, 0x050180a400000527ULL, 0x0501a0a400000527ULL,
+	/*  5616 */ 0x0000000000000000ULL, 0x040800002808000dULL, 0x04080000281400cdULL, 0x0300000408000189ULL,
+	/*  5620 */ 0x04000018000001c9ULL, 0x01080afb01ce0520ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+	/*  5624 */ 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
 };
 
 static u64 zx279133_ppu_jmp_raw(u16 target_pc, u16 cur_pc)
 {
-	return 0x0108000000000520ULL | ((u64)(cur_pc + 1U) << 31) |
-	       ((u64)target_pc << 15);
+	return ZX279133_PPU_JMP_INSN(target_pc, cur_pc);
 }
 
 static u64 zx279133_ppu_cbr_raw(u16 target_pc, u8 src, u8 lsb,
 				u8 width, u16 imm16, bool neq)
 {
-	u64 t_hi = (target_pc >> 6) & 0xffU;
-	u64 t_lo = target_pc & 0x3fU;
-	u64 i_hi = (imm16 >> 5) & 0x7ffU;
-	u64 i_lo = imm16 & 0x1fU;
+	u64 t_hi, t_lo, i_hi, i_lo;
+
+	if (WARN_ON_ONCE(target_pc >= ZX279133_PPU_CBR_TARGET_LIMIT))
+		target_pc &= 0x1fffU;
+	/* Mask to 7 bits [47:41]; BIT(48) is primary opcode bit 0! */
+	t_hi = (target_pc >> 6) & 0x7fU;
+	t_lo = target_pc & 0x3fU;
+	i_hi = (imm16 >> 5) & 0x7ffU;
+	i_lo = imm16 & 0x1fU;
 
 	return 0x0290000000000000ULL | (t_hi << 41) |
 	       ((u64)(src & 0x3fU) << 35) | ((u64)(lsb & 0x1fU) << 30) |
@@ -7205,76 +7174,46 @@ static u64 zx279133_ppu_movi_u16(u8 dst, u8 dst_bit, u8 width, u16 imm16)
 	       ((u64)((width - 1U) & 0x1fU));
 }
 
-#define ZX279133_PPU_COMP_D19_PC		7764U
-#define ZX279133_PPU_COMP_D20_PC		7796U
-#define ZX279133_PPU_COMP_D20_STUB_C_PC		7840U
-#define ZX279133_PPU_PC590_ORIG			0x0110000004db31e0ULL
-#define ZX279133_PPU_PC590_D19_HOOK		0x010801278f2a0520ULL
-#define ZX279133_PPU_PC344_ORIG			0x0298967800055607ULL
-#define ZX279133_PPU_PC344_D20_HOOK		0x010800ac8f3a0520ULL
-#define ZX279133_PPU_PC921_ORIG			0x0298967800055607ULL
-#define ZX279133_PPU_PC921_D20_HOOK		0x010801cd0f3e0520ULL
+#define ZX279133_PPU_PC590_ORIG		0x0110000004db31e0ULL
+#define ZX279133_PPU_PC590_D19_HOOK	ZX279133_PPU_JMP_INSN(ZX279133_PPU_COMP_D19_PC, 590U)
+#define ZX279133_PPU_PC344_ORIG		0x0298967800055607ULL
+#define ZX279133_PPU_PC344_D20_HOOK	ZX279133_PPU_JMP_INSN(ZX279133_PPU_COMP_D20_STUB_A_PC, 344U)
+#define ZX279133_PPU_PC921_ORIG		0x0298967800055607ULL
+#define ZX279133_PPU_PC921_D20_HOOK	ZX279133_PPU_JMP_INSN(ZX279133_PPU_COMP_D20_STUB_B_PC, 921U)
 
-static const u64 zx279133_ppu_comp_d19_prog[4] = {
-	0x0110000004db31e0ULL, /* 7764: replay PC 590: [r11.15] call 2486 */
-	0x011000000529b1a0ULL, /* 7765: [r11.13] call 2643 (OEM mode-2 strip -> UNI57) */
-	0x01080f2b8446a820ULL, /* 7766: [r10.1] br yes=2189 no=7767 (0x0701 OMCI -> CPU) */
-	0x01080f2c01278520ULL, /* 7767: jmp 591 (resume before SDT9/D-14/D-13) */
+/*
+ * Zone E2 @ PC 11124..11135 (12 words, 0 golden slots):
+ *  - 11124..11127: D-19_ext (Hook PC 590)
+ *  - 11128..11131: D-20 Stub A'_ext (Hook PC 344; wired <16 returns in 1 cycle)
+ *  - 11132..11135: D-20 Stub B'_ext (Hook PC 921; wired <16 returns in 1 cycle)
+ */
+static const u64 zx279133_ppu_comp_ext_prog[ZX279133_PPU_COMP_EXT_WORDS] = {
+	/* 11124 */ 0x0110000004db31e0ULL, 0x011000000529b1a0ULL,
+	ZX279133_PPU_BR_INSN(2189U, ZX279133_PPU_COMP_D19_PC + 3U, 0x2820U),
+	ZX279133_PPU_JMP_INSN(591U, ZX279133_PPU_COMP_D19_PC + 3U),
+	/* 11128 */ 0x02980a7800033a07ULL, 0x02909678000d4727ULL,
+	ZX279133_PPU_CALL_INSN(ZX279133_PPU_COMP_D20_CORE_PC),
+	ZX279133_PPU_JMP_INSN(345U, ZX279133_PPU_COMP_D20_STUB_A_PC + 3U),
+	/* 11132 */ 0x02981c7800035a07ULL, 0x02909678000d4727ULL,
+	ZX279133_PPU_CALL_INSN(ZX279133_PPU_COMP_D20_CORE_PC),
+	ZX279133_PPU_JMP_INSN(922U, ZX279133_PPU_COMP_D20_STUB_B_PC + 3U),
 };
 
-static const u64 zx279133_ppu_comp_d20_prog[48] = {
-	/* Stub A (PC 7796..7803): Hook PC 344 (LAN->LAN / LAN->SSCH-WAN) */
-	0x0290f278000f0327ULL, /* 7796: b.eq r15[7:0], 57 -> 7800 */
-	0x0298967800055607ULL, /* 7797: replay PC 344: b.ge r15[7:0], 16 -> 4842 */
-	0x01080f3b80ac8520ULL, /* 7798: jmp 345 */
-	0x0000000000000000ULL, /* 7799: nop */
-	0x011000000f420520ULL, /* 7800: call 7812 (d20_uni57_tx) */
-	0x01080f3d00ac8520ULL, /* 7801: jmp 345 */
-	0x0000000000000000ULL, /* 7802: nop */
-	0x0000000000000000ULL, /* 7803: nop */
-	/* Stub B (PC 7804..7811): Hook PC 921 (WAN->LAN / SSCH) */
-	0x0290f47800080327ULL, /* 7804: b.eq r15[7:0], 57 -> 7808 */
-	0x0298967800055607ULL, /* 7805: replay PC 921: b.ge r15[7:0], 16 -> 4842 */
-	0x01080f3f81cd0520ULL, /* 7806: jmp 922 */
-	0x0000000000000000ULL, /* 7807: nop */
-	0x011000000f420520ULL, /* 7808: call 7812 (d20_uni57_tx) */
-	0x01080f4101cd0520ULL, /* 7809: jmp 922 */
-	0x0000000000000000ULL, /* 7810: nop */
-	0x0000000000000000ULL, /* 7811: nop */
-	/* Shared d20_uni57_tx (PC 7812..7839): <60B zero-pad + 4B 0x0703 push + r15=5 */
-	0x0298f4a0000a978dULL, /* 7812: b.ge r20[13:0], 60 -> 7828 */
-	0x0500c0300000053fULL, /* 7813: mov r3 <- r6 */
-	0x050100a00000852dULL, /* 7814: mov.x r4[13:0] <- r20[13:0] */
-	0x050180a400008527ULL, /* 7815: mov.x r6[7:0] <- r20[23:16] (h1 = live L2_off) */
-	0x0000000000000000ULL, /* 7816: nop */
-	0x0601a030140001e8ULL, /* 7817: add r6[24:16] = r6[7:0] + r20[8:0] (h5 = L2+len) */
-	0x0000000000000000ULL, /* 7818: nop */
-	0x0300000000010008ULL, /* 7819: st_pkt8 [h5+0] <- 0x00 */
-	0x02010020000041efULL, /* 7820: add r4[15:0], 1 */
-	0x0201a03400004108ULL, /* 7821: add r6[24:16], 1 */
-	0x0000000000000000ULL, /* 7822: nop */
-	0x0298f42000097b8fULL, /* 7823: b.lt r4[15:0], 60 -> 7819 */
-	0x050180180000053fULL, /* 7824: mov r6 <- r3 */
-	0x010500007800052fULL, /* 7825: movi r20[15:0] <- 60 */
-	0x0000000000000000ULL, /* 7826: nop */
-	0x0000000000000000ULL, /* 7827: nop */
-	0x029884a4000fda87ULL, /* 7828: b.lt r20[23:16], 52 -> 4286 (headroom drop) */
-	0x021520a4000100e7ULL, /* 7829: sub r20[23:16], 4 (L2_off -= 4) */
-	0x020500a0000101efULL, /* 7830: add r20[13:0], 4 (pkt_len += 4) */
-	0x0103c0000a000525ULL, /* 7831: movi r15[5:0] <- 5 (XMAC0) */
-	0x050180a400008527ULL, /* 7832: mov.x r6[7:0] <- r20[23:16] (h1 = new L2_off) */
-	0x0501a0a400000527ULL, /* 7833: mov r6[23:16] <- r20[23:16] (h5 = new L2_off) */
-	0x0000000000000000ULL, /* 7834: nop */
-	0x040800002808000dULL, /* 7835: memmove 6B DA [h1+0] <- [h5+4] */
-	0x04080000281400cdULL, /* 7836: memmove 6B SA [h1+6] <- [h5+10] */
-	0x0300000038180189ULL, /* 7837: st_pkt16 [h1+12] <- 0x0703 */
-	0x03000000000001c9ULL, /* 7838: st_pkt16 [h1+14] <- 0x0000 */
-	0x0508000800000520ULL, /* 7839: ret */
-	/* Stub C (PC 7840..7843): D-13 v2 / D-21b companion egress -> PC 924 */
-	0x02901c78000b8727ULL, /* 7840: b.ne r15[7:0], 57 -> 924 */
-	0x011000000f420520ULL, /* 7841: call 7812 (d20_uni57_tx) */
-	0x01080f5181ce0520ULL, /* 7842: jmp 924 */
-	0x0000000000000000ULL, /* 7843: nop */
+/*
+ * Zone G @ PC 5324..5355 (32 golden slots):
+ *  - 5324..5351: d20_uni57_tx (<60B zero-pad loop + 4B 0x0703 push + r15=5)
+ *  - 5352..5355: Stub C (CBR target from D-21b & JMP target from D-13 -> PC 924)
+ */
+static const u64 zx279133_ppu_comp_d20_core_prog[ZX279133_PPU_COMP_D20_CORE_WORDS +
+						 ZX279133_PPU_COMP_D20_STUB_C_WORDS] = {
+	/*  5324 */ 0x0298a6a0000b978dULL, 0x0500c0300000053fULL, 0x050100a00000852dULL, 0x050180a400008527ULL,
+	/*  5328 */ 0x0000000000000000ULL, 0x0601a030140001e8ULL, 0x0000000000000000ULL, 0x0300000000010008ULL,
+	/*  5332 */ 0x02010020000041efULL, 0x0201a03400004108ULL, 0x0000000000000000ULL, 0x0298a620000a7b8fULL,
+	/*  5336 */ 0x050180180000053fULL, 0x010500007800052fULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
+	/*  5340 */ 0x029884a4000fda87ULL, 0x021520a4000100e7ULL, 0x020500a0000101efULL, 0x0103c0000a000525ULL,
+	/*  5344 */ 0x050180a400008527ULL, 0x0501a0a400000527ULL, 0x0000000000000000ULL, 0x040800002808000dULL,
+	/*  5348 */ 0x04080000281400cdULL, 0x0300000038180189ULL, 0x03000000000001c9ULL, 0x0508000800000520ULL,
+	/*  5352 */ 0x02901c78000b8727ULL, 0x011000000a660520ULL, 0x01080a7581ce0520ULL, 0x0000000000000000ULL,
 };
 
 static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
@@ -7289,29 +7228,24 @@ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
 
 	if (get_unaligned_be64(fw->data + 16 + 590 * 8) != ZX279133_PPU_PC590_ORIG ||
 	    get_unaligned_be64(fw->data + 16 + 344 * 8) != ZX279133_PPU_PC344_ORIG ||
-	    get_unaligned_be64(fw->data + 16 + 921 * 8) != ZX279133_PPU_PC921_ORIG)
+	    get_unaligned_be64(fw->data + 16 + 921 * 8) != ZX279133_PPU_PC921_ORIG ||
+	    zx279133_ppu_check_idle_range(fw, ZX279133_PPU_COMP_D19_PC,
+					  ARRAY_SIZE(zx279133_ppu_comp_ext_prog)) ||
+	    zx279133_ppu_check_idle_range(fw, ZX279133_PPU_COMP_D20_CORE_PC,
+					  ARRAY_SIZE(zx279133_ppu_comp_d20_core_prog)))
 		return -ESTALE;
 
-	for (i = 0; i < ARRAY_SIZE(zx279133_ppu_comp_d19_prog); i++)
-		if (get_unaligned_be64(fw->data + 16 +
-				       (ZX279133_PPU_COMP_D19_PC + i) * 8) !=
-		    0x0018000000000040ULL)
-			return -ESTALE;
-	for (i = 0; i < ARRAY_SIZE(zx279133_ppu_comp_d20_prog); i++)
-		if (get_unaligned_be64(fw->data + 16 +
-				       (ZX279133_PPU_COMP_D20_PC + i) * 8) !=
-		    0x0018000000000040ULL)
-			return -ESTALE;
-
-	for (i = 0; i < ARRAY_SIZE(zx279133_ppu_comp_d19_prog); i += 4) {
-		ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_COMP_D19_PC + i,
-					      &zx279133_ppu_comp_d19_prog[i]);
+	for (i = 0; i < ARRAY_SIZE(zx279133_ppu_comp_d20_core_prog); i += 4) {
+		ret = zx279133_ppu_hash_write(
+			eth, ZX279133_PPU_COMP_D20_CORE_PC + i,
+			&zx279133_ppu_comp_d20_core_prog[i]);
 		if (ret)
 			return ret;
 	}
-	for (i = 0; i < ARRAY_SIZE(zx279133_ppu_comp_d20_prog); i += 4) {
-		ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_COMP_D20_PC + i,
-					      &zx279133_ppu_comp_d20_prog[i]);
+	for (i = 0; i < ARRAY_SIZE(zx279133_ppu_comp_ext_prog); i += 4) {
+		ret = zx279133_ppu_hash_write(
+			eth, ZX279133_PPU_COMP_D19_PC + i,
+			&zx279133_ppu_comp_ext_prog[i]);
 		if (ret)
 			return ret;
 	}
@@ -7344,51 +7278,43 @@ static int zx279133_ppu_companion_prepare(struct zx279133_eth *eth,
 }
 
 /*
- * D-13u (PC 7908..7931): untagged EPON <-> LAN companion for D-13 v2.
- *
- * Ingress (entered from PC 6901 "tag_cnt != 2" when an untagged PON slot is
- * armed): QinQ/other tag counts still go to oem_607; untagged frames do the
- * same SDT 9 SA lookup as PC 6914..6920 and then reuse the LAN untagged
- * ut_hit_<k> block (sa_br_mask check, SPR[8], in_tagged=0, L2_off) before
- * joining proto_chk (PC 6924).
- *
- * Egress (entered from the slot's br_<k> block after gem/qid MOVI): send the
- * frame untouched to the PON TM USCH (PC 363), i.e. eg_pon_rewrite without
- * the 802.1Q tag store. PON->PON hairpins and tagged LAN sources punt to CPU.
+ * D-13u split companion for untagged EPON <-> LAN L2 bridge (saving 12 golden
+ * slots over monolithic < 8192 placement):
+ *  - Ingress (d13u[0..11] @ Zone G PC 5628..5639, entered via CBR from PC 5361):
+ *    QinQ -> oem_607 (5482); untagged -> SDT 9 SA lookup -> ut_hit_<k>.
+ *  - Egress  (d13u[12..19] @ Zone E2 PC 11116..11123, entered via 16-bit JMP):
+ *    PON->PON hairpins & tagged-LAN sources punt to PC 1591; untagged LAN->PON
+ *    forwards untouched to TM USCH (PC 363).
  */
-#define ZX279133_D13U_IN_PC	(ZX279133_PPU_L2BR_D13U_PC + 0U)
-#define ZX279133_D13U_EG_PC	(ZX279133_PPU_L2BR_D13U_PC + 9U)
-
 static void zx279133_ppu_l2br_build_d13u(u64 d13u[ZX279133_PPU_L2BR_D13U_WORDS],
 					 u16 ut_hit_pc)
 {
-	const u16 b = ZX279133_PPU_L2BR_D13U_PC;
+	const u16 in_b = ZX279133_PPU_L2BR_D13U_IN_PC;
+	const u16 eg_b = ZX279133_PPU_L2BR_D13U_EG_PC;
+	u64 *eg = &d13u[ZX279133_PPU_L2BR_D13U_IN_WORDS];
 
 	memset(d13u, 0, sizeof(u64) * ZX279133_PPU_L2BR_D13U_WORDS);
-	/* 7908: tag_cnt != 0 (QinQ) -> oem_607 (same as PC 7033) */
-	d13u[0] = zx279133_ppu_cbr_raw(7022U, 0x12U, 16U, 3U, 0U, true);
+	/* Zone G 5628..5636: untagged EPON ingress */
+	d13u[0] = zx279133_ppu_cbr_raw(ZX279133_D13_OEM_607_PC,
+				       0x12U, 16U, 3U, 0U, true);
 	d13u[1] = 0x0010c0000000001fULL; /* MOVI SPR[3] <- 0 */
 	d13u[2] = 0x0000000000000000ULL; /* NOP (RAW guard SPR[3]) */
 	d13u[3] = 0x0550001800000521ULL; /* copy KEY[0..1] <- SPR[3][15:0] */
 	d13u[4] = 0x07502000080c0525ULL; /* LD KEY[2..7] <- PKT[L2 + 6] (SA) */
 	d13u[5] = 0x0018000120800004ULL; /* ZCAM SDT 9 SA lookup -> 0x24..0x27 */
-	/* SA miss -> punt CPU (learn SA), else fall through (as PC 6919) */
-	d13u[6] = 0x0108000000000000ULL | ((u64)(b + 7U) << 31) |
-		  ((u64)1591U << 15) | 0x4be0ULL;
-	/* roamed SA (sa_port != 0) -> punt CPU (as PC 6920) */
+	d13u[6] = ZX279133_PPU_BR_INSN(1591U, in_b + 7U, 0x4be0U);
 	d13u[7] = zx279133_ppu_cbr_raw(1591U, 0x24U, 22U, 6U, 0U, true);
-	d13u[8] = zx279133_ppu_jmp_raw(ut_hit_pc, b + 8U);
-	/* 7917: PON->PON hairpin (iswanport) -> punt CPU (as PC 6983) */
-	d13u[9] = 0x0108000000000000ULL | ((u64)(b + 10U) << 31) |
-		  ((u64)1591U << 15) | 0x3220ULL;
-	/* tagged LAN -> untagged PON needs a tag strip: leave it to the CPU */
-	d13u[10] = zx279133_ppu_cbr_raw(1591U, 2U, 4U, 1U, 1U, false);
-	d13u[11] = 0x0105d00000000524ULL; /* SPR[23][12:8] <- 0 (no meter) */
-	d13u[12] = 0x050180a400000527ULL; /* SPR[6][7:0] <- L2_off */
-	d13u[13] = 0x0501a0a400000527ULL; /* SPR[6][23:16] <- L2_off */
-	d13u[14] = 0x0103c00000000525ULL; /* SPR[15][5:0] <- 0 (PON, RAW guard SPR[6]) */
-	d13u[15] = 0x0102840000000520ULL; /* SPR[10][2] <- 0 (no policer) */
-	d13u[16] = zx279133_ppu_jmp_raw(363U, b + 16U); /* -> PC 363 (TM USCH) */
+	d13u[8] = zx279133_ppu_jmp_raw(ut_hit_pc, in_b + 8U);
+
+	/* Zone E2 11116..11123: untagged EPON egress (0 self-CBR, 0 pad) */
+	eg[0] = ZX279133_PPU_BR_INSN(1591U, eg_b + 1U, 0x3220U);
+	eg[1] = zx279133_ppu_cbr_raw(1591U, 2U, 4U, 1U, 1U, false);
+	eg[2] = 0x0105d00000000524ULL; /* SPR[23][12:8] <- 0 (no meter) */
+	eg[3] = 0x050180a400000527ULL; /* SPR[6][7:0] <- L2_off */
+	eg[4] = 0x0501a0a400000527ULL; /* SPR[6][23:16] <- L2_off */
+	eg[5] = 0x0103c00000000525ULL; /* SPR[15][5:0] <- 0 (PON, RAW guard SPR[6]) */
+	eg[6] = 0x0102840000000520ULL; /* SPR[10][2] <- 0 (no policer) */
+	eg[7] = zx279133_ppu_jmp_raw(363U, eg_b + 7U); /* -> PC 363 (TM USCH) */
 }
 
 static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
@@ -7403,22 +7329,34 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
 		70U, 77U, 84U, 63U
 	};
 	static const u16 ut_hit_pcs[ZX279133_MAX_L2_PON_BRIDGES] = {
-		7041U, 7046U, 7051U, 7056U
+		ZX279133_D13_EXT_UT_HIT0_PC + 0U,
+		ZX279133_D13_EXT_UT_HIT0_PC + 5U,
+		ZX279133_D13_EXT_UT_HIT0_PC + 10U,
+		ZX279133_D13_EXT_UT_HIT0_PC + 15U,
 	};
 	static const u8 tg_chk_offs[ZX279133_MAX_L2_PON_BRIDGES] = {
 		29U, 36U, 43U, 50U
 	};
 	static const u16 tg_nxt_pcs[ZX279133_MAX_L2_PON_BRIDGES] = {
-		7068U, 7075U, 7082U, 7089U
+		ZX279133_D13_EXT_TG_NXT0_PC + 0U,
+		ZX279133_D13_EXT_TG_NXT0_PC + 7U,
+		ZX279133_D13_EXT_TG_NXT0_PC + 14U,
+		ZX279133_D13_EXT_TG_NXT0_PC + 21U,
 	};
 	static const u16 tg_hit_pcs[ZX279133_MAX_L2_PON_BRIDGES] = {
-		7090U, 7096U, 7102U, 7108U
+		ZX279133_D13_EXT_TG_HIT0_PC + 0U,
+		ZX279133_D13_EXT_TG_HIT0_PC + 6U,
+		ZX279133_D13_EXT_TG_HIT0_PC + 12U,
+		ZX279133_D13_EXT_TG_HIT0_PC + 18U,
 	};
 	static const u8 eg_lan_offs[ZX279133_MAX_L2_PON_BRIDGES] = {
 		82U, 90U, 98U, 106U
 	};
 	static const u16 eg_lan_pcs[ZX279133_MAX_L2_PON_BRIDGES] = {
-		7114U, 7122U, 7130U, 7138U
+		ZX279133_D13_EXT_EG_LAN0_PC + 0U,
+		ZX279133_D13_EXT_EG_LAN0_PC + 8U,
+		ZX279133_D13_EXT_EG_LAN0_PC + 16U,
+		ZX279133_D13_EXT_EG_LAN0_PC + 24U,
 	};
 	u64 *ext_prog = prog + ZX279133_PPU_L2BR_D13_WORDS;
 	bool pon_ok = eth->has_pon_port &&
@@ -7429,11 +7367,14 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
 	memcpy(prog, zx279133_l2br_d13_tmpl, sizeof(zx279133_l2br_d13_tmpl));
 	memcpy(ext_prog, zx279133_l2br_d13_ext_tmpl, sizeof(zx279133_l2br_d13_ext_tmpl));
 	if (!pon_ok || !READ_ONCE(eth->l2br_pon_active_count)) {
-		prog[3] = zx279133_ppu_jmp_raw(7022U, 6899U);
+		prog[3] = zx279133_ppu_jmp_raw(ZX279133_D13_OEM_607_PC,
+					       ZX279133_D13_PON_PORT_PC);
 		prog[4] = 0ULL;
 	} else if (!eth->is_zx279132) {
-		prog[3] = zx279133_ppu_cbr_raw(6901U, 14U, 0U, 6U, 0U, false);
-		prog[4] = zx279133_ppu_cbr_raw(7022U, 14U, 0U, 6U, 6U, true);
+		prog[3] = zx279133_ppu_cbr_raw(ZX279133_D13_PON_TAG_PC,
+					       14U, 0U, 6U, 0U, false);
+		prog[4] = zx279133_ppu_cbr_raw(ZX279133_D13_OEM_607_PC,
+					       14U, 0U, 6U, 6U, true);
 	}
 	memset(d13u_prog, 0, sizeof(u64) * ZX279133_PPU_L2BR_D13U_WORDS);
 	if (pon_ok && !eth->is_zx279132) {
@@ -7442,9 +7383,10 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
 
 			if (!s->active || !s->has_pon || !s->pon_untagged)
 				continue;
-			/* 6901: tag_cnt != 2 -> D-13u (untagged check) */
-			prog[5] = zx279133_ppu_cbr_raw(ZX279133_D13U_IN_PC, 0x12U,
-						       16U, 3U, 2U, true);
+			/* PC 5361: tag_cnt != 2 -> D-13u_in (PC 5628 < 8192) */
+			prog[5] = zx279133_ppu_cbr_raw(
+				ZX279133_PPU_L2BR_D13U_IN_PC,
+				0x12U, 16U, 3U, 2U, true);
 			zx279133_ppu_l2br_build_d13u(d13u_prog, ut_hit_pcs[k]);
 			break;
 		}
@@ -7487,16 +7429,13 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
 		}
 		if (want_d21) {
 			/*
-			 * D-21a (PC 7860..7867): Wi-Fi vport (16..47) ingress
-			 * bridge selector reusing D-13 v2 ut_hit_0..3.
-			 * D-21b (PC 7868..7875): D-13 v2 egress router sending
-			 * wired 1..15 -> PC 924, companion 48..63 -> PC 921,
-			 * untagged Wi-Fi 16..47 -> PC 4842 (D-17/D-16a/D-18a).
+			 * D-21_ext @ Zone E2 PC 11100..11115 (0 golden slots):
+			 * all internal CBR targets (< 8192) jump into Zone G / B.
 			 */
-			d21_prog[0] = zx279133_ppu_cbr_raw(7022U, 14U, 4U, 2U,
-							   0U, false);
-			d21_prog[1] = zx279133_ppu_cbr_raw(7022U, 14U, 4U, 2U,
-							   3U, false);
+			d21_prog[0] = zx279133_ppu_cbr_raw(
+				ZX279133_D13_OEM_607_PC, 14U, 4U, 2U, 0U, false);
+			d21_prog[1] = zx279133_ppu_cbr_raw(
+				ZX279133_D13_OEM_607_PC, 14U, 4U, 2U, 3U, false);
 			for (k = 0; k < ZX279133_MAX_L2_PON_BRIDGES; k++) {
 				const struct zx279133_l2br_slot *s =
 					&eth->l2br_slots[k];
@@ -7508,7 +7447,8 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
 						(u8)(10U + k), 1U, 0U, true);
 			}
 			d21_prog[6] = zx279133_ppu_jmp_raw(
-				7022U, ZX279133_PPU_L2BR_D21_PC + 6U);
+				ZX279133_D13_OEM_607_PC,
+				ZX279133_PPU_L2BR_D21_PC + 6U);
 			d21_prog[8] = zx279133_ppu_cbr_raw(924U, 15U, 4U, 2U,
 							   0U, false);
 			d21_prog[9] = zx279133_ppu_cbr_raw(
@@ -7523,27 +7463,32 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
 			ext_prog[2U + ut_idx] = zx279133_ppu_jmp_raw(
 				ZX279133_PPU_L2BR_D21_PC,
 				(u16)(ZX279133_PPU_L2BR_D13_EXT_PC + 2U + ut_idx));
-			/* Redirect D-13 v2 PC 7012 (eg_lan_out_untag) -> D-21b */
-			prog[7012U - ZX279133_PPU_L2BR_D13_PC] =
+			prog[ZX279133_D13_EG_UNTAG_OUT_PC - ZX279133_PPU_L2BR_D13_PC] =
 				zx279133_ppu_jmp_raw(
-					ZX279133_PPU_L2BR_D21_PC + 8U, 7012U);
+					ZX279133_PPU_L2BR_D21_PC + 8U,
+					ZX279133_D13_EG_UNTAG_OUT_PC);
 		} else {
 			ext_prog[2U + ut_idx] = zx279133_ppu_jmp_raw(
-				7022U,
+				ZX279133_D13_OEM_607_PC,
 				(u16)(ZX279133_PPU_L2BR_D13_EXT_PC + 2U + ut_idx));
 			if (eth->zx201_tagging)
-				prog[7012U - ZX279133_PPU_L2BR_D13_PC] =
+				prog[ZX279133_D13_EG_UNTAG_OUT_PC -
+				     ZX279133_PPU_L2BR_D13_PC] =
 					zx279133_ppu_jmp_raw(
 						ZX279133_PPU_COMP_D20_STUB_C_PC,
-						7012U);
+						ZX279133_D13_EG_UNTAG_OUT_PC);
 		}
 		if (eth->zx201_tagging) {
-			ext_prog[7158U - ZX279133_PPU_L2BR_D13_EXT_PC] =
+			ext_prog[ZX279133_D13_EXT_EG_TAG_OUT_PC -
+				 ZX279133_PPU_L2BR_D13_EXT_PC] =
 				zx279133_ppu_jmp_raw(
-					ZX279133_PPU_COMP_D20_STUB_C_PC, 7158U);
-			ext_prog[7169U - ZX279133_PPU_L2BR_D13_EXT_PC] =
+					ZX279133_PPU_COMP_D20_STUB_C_PC,
+					ZX279133_D13_EXT_EG_TAG_OUT_PC);
+			ext_prog[ZX279133_D13_EXT_EG_PUSH_OUT_PC -
+				 ZX279133_PPU_L2BR_D13_EXT_PC] =
 				zx279133_ppu_jmp_raw(
-					ZX279133_PPU_COMP_D20_STUB_C_PC, 7169U);
+					ZX279133_PPU_COMP_D20_STUB_C_PC,
+					ZX279133_D13_EXT_EG_PUSH_OUT_PC);
 		}
 	}
 
@@ -7554,19 +7499,13 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
 		if (!s->active || (s->has_pon && !pon_ok))
 			continue;
 		if (s->has_pon && s->pon_untagged) {
-			/*
-			 * Untagged EPON slot: no wire_vid match at PC 6902..6905
-			 * (ingress enters via D-13u); LAN->PON loads gem/qid and
-			 * leaves through the D-13u untagged PON egress. Without
-			 * D-13u (ZX279132) seal the PON egress with a CPU punt.
-			 */
 			if (d13u_prog[0]) {
 				prog[off + 0U] = zx279133_ppu_movi_u16(
 					16U, 0U, 16U, s->gem_id);
 				prog[off + 1U] = zx279133_ppu_movi_u16(
 					16U, 16U, 9U, s->usch_qid & 0x01ffU);
 				prog[off + 2U] = zx279133_ppu_jmp_raw(
-					ZX279133_D13U_EG_PC,
+					ZX279133_PPU_L2BR_D13U_EG_PC,
 					(u16)(ZX279133_PPU_L2BR_D13_PC + off + 2U));
 			} else {
 				prog[off + 0U] = zx279133_ppu_jmp_raw(
@@ -7580,7 +7519,8 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
 				       0x0fffU;
 
 			prog[6U + k] = zx279133_ppu_cbr_raw(
-				6907U + 2U * k, 19U, 16U, 12U, wire_vid, false);
+				ZX279133_D13_PON_HIT0_PC + 2U * k,
+				19U, 16U, 12U, wire_vid, false);
 			prog[off + 0U] = zx279133_ppu_movi_u16(
 				3U, 0U, 16U, s->pon_tci ? s->pon_tci : wire_vid);
 			prog[off + 1U] = zx279133_ppu_movi_u16(
@@ -7588,13 +7528,6 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
 			prog[off + 2U] = zx279133_ppu_movi_u16(
 				16U, 16U, 9U, s->usch_qid & 0x01ffU);
 		} else {
-			/*
-			 * Pure local LAN bridge (!has_pon): keep prog[6 + k] as
-			 * NOP so PON/WAN ingress never matches wire_vid=0, and
-			 * seal off the da_port==0 PON egress fallthrough with a
-			 * clean CPU punt (PC 1591) so TM USCH (PC 363) is
-			 * physically unreachable.
-			 */
 			prog[off + 0U] = zx279133_ppu_jmp_raw(
 				1591U,
 				(u16)(ZX279133_PPU_L2BR_D13_PC + off));
@@ -7639,12 +7572,13 @@ static bool zx279133_ppu_l2br_build_prog(const struct zx279133_eth *eth,
 				if (!(s->lan_tag_mask & BIT(p)))
 					continue;
 				ext_prog[eloff + idx] = zx279133_ppu_cbr_raw(
-					7146U, 0x24U, 22U, 6U, lp, false);
+					ZX279133_D13_EXT_EG_TAG_PC,
+					0x24U, 22U, 6U, lp, false);
 				idx++;
 			}
 			if (idx <= 6U)
 				ext_prog[eloff + idx] = zx279133_ppu_jmp_raw(
-					6997U,
+					ZX279133_D13_EG_UNTAG_PC,
 					(u16)(ZX279133_PPU_L2BR_D13_EXT_PC + eloff + idx));
 		}
 	}
@@ -7742,9 +7676,6 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
 		goto out_gate;
 	}
 
-	/* Disarm PC 607 and drain in-flight PPU microthreads (which perform two
-	 * ZCAM lookups at PC 6918 & PC 6950) before rewriting D-13 v2 IRAM.
-	 */
 	if (blk[ZX279133_PPU_PC607_BLK_IDX] != ZX279133_PPU_PC607_ORIG) {
 		blk[ZX279133_PPU_PC607_BLK_IDX] = ZX279133_PPU_PC607_ORIG;
 		ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_PC607_BLK_PC,
@@ -7761,14 +7692,22 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
 	memset(eth->ppu_l2br_d13u_prog, 0, sizeof(eth->ppu_l2br_d13u_prog));
 
 	if (arm) {
-		const u64 *ext_prog = prog + ZX279133_PPU_L2BR_D13_WORDS;
-
 		if (arm_d13u) {
-			/* Write D-13u before the D-13 base that branches to it. */
-			for (i = 0; i < ZX279133_PPU_L2BR_D13U_WORDS; i += 4) {
+			const u64 *d13u_eg =
+				&d13u_prog[ZX279133_PPU_L2BR_D13U_IN_WORDS];
+
+			/* Write split D-13u (5628..5639 & 11116..11123) before D-13. */
+			for (i = 0; i < ZX279133_PPU_L2BR_D13U_IN_WORDS; i += 4) {
 				ret = zx279133_ppu_hash_write(
-					eth, ZX279133_PPU_L2BR_D13U_PC + i,
+					eth, ZX279133_PPU_L2BR_D13U_IN_PC + i,
 					&d13u_prog[i]);
+				if (ret)
+					goto out_gate;
+			}
+			for (i = 0; i < ZX279133_PPU_L2BR_D13U_EG_WORDS; i += 4) {
+				ret = zx279133_ppu_hash_write(
+					eth, ZX279133_PPU_L2BR_D13U_EG_PC + i,
+					&d13u_eg[i]);
 				if (ret)
 					goto out_gate;
 			}
@@ -7782,16 +7721,16 @@ int zx279133_np_l2br_runtime_sync(struct zx279133_eth *eth)
 					goto out_gate;
 			}
 		}
-		for (i = 0; i < ZX279133_PPU_L2BR_D13_WORDS; i += 4) {
+		/* Contiguous D-13 v2 Base + Ext @ PC 5356..5627 (Ext first, then Base). */
+		for (i = ZX279133_PPU_L2BR_D13_WORDS; i < total_words; i += 4) {
 			ret = zx279133_ppu_hash_write(
 				eth, ZX279133_PPU_L2BR_D13_PC + i, &prog[i]);
 			if (ret)
 				goto out_gate;
 		}
-		for (i = 0; i < ZX279133_PPU_L2BR_D13_EXT_WORDS; i += 4) {
+		for (i = 0; i < ZX279133_PPU_L2BR_D13_WORDS; i += 4) {
 			ret = zx279133_ppu_hash_write(
-				eth, ZX279133_PPU_L2BR_D13_EXT_PC + i,
-				&ext_prog[i]);
+				eth, ZX279133_PPU_L2BR_D13_PC + i, &prog[i]);
 			if (ret)
 				goto out_gate;
 		}
@@ -7830,8 +7769,7 @@ static u64 zx279133_ppu_branch_bit(u16 match_pc, u16 miss_pc,
 	u16 no_pc = want_one ? miss_pc : match_pc;
 	u16 cond = 0x2800U | ((u16)(bit & 0xfU) << 5);
 
-	return 0x0108000000000000ULL | ((u64)no_pc << 31) |
-	       ((u64)yes_pc << 15) | cond;
+	return ZX279133_PPU_BR_INSN(yes_pc, no_pc, cond);
 }
 
 static const u64 zx279133_tun_d04_tmpl[14] = {
@@ -7848,7 +7786,7 @@ static const u64 zx279133_tun_d04_tmpl[14] = {
 	0x01043a0004000521ULL, /* 10: 11851 MOVI SPR[16][30:29] <- 0b10 (Hit) */
 	0x050280100000053fULL, /* 11: 11852 SPR[10] <- SPR[2] */
 	0x040000800000061bULL, /* 12: 11853 ST_META meta[0x1860] <- SPR[16] */
-	0x01080cf60d06a860ULL, /* 13: 11855 replay PC 6635 -> 6669/6636 */
+	ZX279133_PPU_PC8779_ORIG, /* 13: 11855 replay PC 8779 -> 8813/8780 */
 };
 
 static void zx279133_ppu_tun_build_prog(u64 prog[ZX279133_PPU_TUN_D04_WORDS],
@@ -8026,34 +7964,39 @@ int zx279133_np_tun_runtime_sync(struct zx279133_eth *eth)
 		goto out_gate;
 	}
 
-	ret = zx279133_ppu_instruction_read(eth, 6632, blk);
+	ret = zx279133_ppu_instruction_read(eth, ZX279133_PPU_RX_HASH2_TUN_BLK_PC,
+					    blk);
 	if (ret)
 		goto out_gate;
-	if (blk[3] != ZX279133_PPU_PC6635_ORIG &&
-	    blk[3] != ZX279133_PPU_PC6635_HOOK) {
+	if (blk[3] != ZX279133_PPU_PC8779_ORIG &&
+	    blk[3] != ZX279133_PPU_PC8779_HOOK) {
 		ret = -ESTALE;
 		goto out_gate;
 	}
 
-	/* Disarm PC 6635 and drain in-flight PPU microthreads before rewriting
+	/* Disarm PC 8779 and drain in-flight PPU microthreads before rewriting
 	 * PC 11800..11855 (D-04) so live packets never fetch half-written code.
 	 */
-	if (blk[3] != ZX279133_PPU_PC6635_ORIG) {
-		blk[3] = ZX279133_PPU_PC6635_ORIG;
-		ret = zx279133_ppu_hash_write(eth, 6632, blk);
+	if (blk[3] != ZX279133_PPU_PC8779_ORIG) {
+		blk[3] = ZX279133_PPU_PC8779_ORIG;
+		ret = zx279133_ppu_hash_write(eth,
+					      ZX279133_PPU_RX_HASH2_TUN_BLK_PC,
+					      blk);
 		if (ret)
 			goto out_gate;
 		usleep_range(10, 20);
 	}
 	{
-		u64 blk6736[4];
+		u64 blk8880[4];
 
-		ret = zx279133_ppu_instruction_read(eth, 6736, blk6736);
+		ret = zx279133_ppu_instruction_read(
+			eth, ZX279133_PPU_RX_HASH2_KEEP_BLK_PC, blk8880);
 		if (ret)
 			goto out_gate;
-		if (blk6736[3] == ZX279133_PPU_PC6739_KEEP_TUN) {
-			blk6736[3] = ZX279133_PPU_PC6739_CLEAR_TUN;
-			ret = zx279133_ppu_hash_write(eth, 6736, blk6736);
+		if (blk8880[3] == ZX279133_PPU_PC8883_KEEP_TUN) {
+			blk8880[3] = ZX279133_PPU_PC8883_CLEAR_TUN;
+			ret = zx279133_ppu_hash_write(
+				eth, ZX279133_PPU_RX_HASH2_KEEP_BLK_PC, blk8880);
 			if (ret)
 				goto out_gate;
 		}
@@ -8062,7 +8005,7 @@ int zx279133_np_tun_runtime_sync(struct zx279133_eth *eth)
 	memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
 
 	if (arm) {
-		u64 blk6736[4];
+		u64 blk8880[4];
 
 		for (i = 0; i < ARRAY_SIZE(prog); i += 4) {
 			ret = zx279133_ppu_hash_write(
@@ -8070,16 +8013,20 @@ int zx279133_np_tun_runtime_sync(struct zx279133_eth *eth)
 			if (ret)
 				goto out_gate;
 		}
-		blk[3] = ZX279133_PPU_PC6635_HOOK;
-		ret = zx279133_ppu_hash_write(eth, 6632, blk);
+		blk[3] = ZX279133_PPU_PC8779_HOOK;
+		ret = zx279133_ppu_hash_write(eth,
+					      ZX279133_PPU_RX_HASH2_TUN_BLK_PC,
+					      blk);
 		if (ret)
 			goto out_gate;
-		ret = zx279133_ppu_instruction_read(eth, 6736, blk6736);
+		ret = zx279133_ppu_instruction_read(
+			eth, ZX279133_PPU_RX_HASH2_KEEP_BLK_PC, blk8880);
 		if (ret)
 			goto out_gate;
-		if (blk6736[3] == ZX279133_PPU_PC6739_CLEAR_TUN) {
-			blk6736[3] = ZX279133_PPU_PC6739_KEEP_TUN;
-			ret = zx279133_ppu_hash_write(eth, 6736, blk6736);
+		if (blk8880[3] == ZX279133_PPU_PC8883_CLEAR_TUN) {
+			blk8880[3] = ZX279133_PPU_PC8883_KEEP_TUN;
+			ret = zx279133_ppu_hash_write(
+				eth, ZX279133_PPU_RX_HASH2_KEEP_BLK_PC, blk8880);
 			if (ret)
 				goto out_gate;
 		}
@@ -8100,20 +8047,6 @@ out_gate:
 	return ret;
 }
 
-/*
- * ZX279132 PPU runtime binary translator for unified mcode_intel.bin:
- *  - ZX279132 silicon lacks ZX279133's fused direct-SMMU0 opcode
- *    0x0018_06xx_YYYY_0533 (57 sites) and second response bank 0x30..0x33
- *    (0 occurrences in OEM G7615 mcode_mtk.bin).
- *  - 54 of 57 sites have a literal NOP at PC-1 and zero branch targets hitting
- *    PC, so they expand in-place to ZX279132-native 2-instruction lookup:
- *      PC-1: 0x0540_0000_0000_0523 | (src << 35)  (KEY[0..3] <- SPR[src])
- *      PC:   0x0018_0000_0000_0002 | (sdt << 30) | (b29 << 29) | (off << 22)
- *  - The remaining 3 sites (PC 2039, 3719, 3770) branch to 4-slot trampolines
- *    in the standard adaptation zone PC 6864..6895 (< 8192).
- *  - All b3=1 (0x533) / BIT(25)=1 (0x0002) lookups and their 0x30..0x33
- *    consumers (0x06, 0x0400, 0x050, 0x028/0x029) remap to native 0x20..0x23.
- */
 static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
 					u64 *img, u32 first)
 {
@@ -8195,46 +8128,45 @@ static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
 
 /*
  * ZX279132 PPU hardware does not auto-zero microthread SPRs on cold boot or
- * between packets (factory mcode_mtk.bin runs an 8-instruction clr.hi pair-
- * clear prologue at every entry point). Install a shared clr.hi r3..r31
- * subroutine (zeroing r2..r31 in pairs) at PC 7936..7951 plus 4-word call+br
- * stubs at PC 7952..8031 (< 8192) for all mcode_intel.bin and ZWRT entry PCs.
+ * between packets. Because SPA PORT_FLOW/PKT_TYPE (14-bit), PPU DUP[21:6]
+ * (16-bit), CALL (16-bit) and BR (16-bit) all address >= 8192 natively, place
+ * the shared clr.hi r3..r31 subroutine (PC 8972..8987) and 19x 4-word entry
+ * stubs (PC 8988..9063) in Zone E1 (0 golden slots on both 133 and 132), and
+ * keep stubs for unloaded optional features IDLE.
  */
 static int zx279132_ppu_prolog_prepare(struct zx279133_eth *eth,
 				       const struct firmware *fw)
 {
-	static const u64 sub[16] = {
-		0x0010c0000001001fULL, /* 7936: clr.hi r3  (r2,  r3)  */
-		0x001140000001001fULL, /* 7937: clr.hi r5  (r4,  r5)  */
-		0x0011c0000001001fULL, /* 7938: clr.hi r7  (r6,  r7)  */
-		0x001240000001001fULL, /* 7939: clr.hi r9  (r8,  r9)  */
-		0x0012c0000001001fULL, /* 7940: clr.hi r11 (r10, r11) */
-		0x001340000001001fULL, /* 7941: clr.hi r13 (r12, r13) */
-		0x0013c0000001001fULL, /* 7942: clr.hi r15 (r14, r15) */
-		0x001440000001001fULL, /* 7943: clr.hi r17 (r16, r17) */
-		0x0014c0000001001fULL, /* 7944: clr.hi r19 (r18, r19) */
-		0x001540000001001fULL, /* 7945: clr.hi r21 (r20, r21) */
-		0x0015c0000001001fULL, /* 7946: clr.hi r23 (r22, r23) */
-		0x001640000001001fULL, /* 7947: clr.hi r25 (r24, r25) */
-		0x0016c0000001001fULL, /* 7948: clr.hi r27 (r26, r27) */
-		0x001740000001001fULL, /* 7949: clr.hi r29 (r28, r29) */
-		0x0017c0000001001fULL, /* 7950: clr.hi r31 (r30, r31) */
-		0x0508000800000520ULL, /* 7951: jr r1                 */
+	static const u64 sub[ZX279132_PPU_PROLOG_SUB_WORDS] = {
+		0x0010c0000001001fULL, /* 8972: clr.hi r3  (r2,  r3)  */
+		0x001140000001001fULL, /* 8973: clr.hi r5  (r4,  r5)  */
+		0x0011c0000001001fULL, /* 8974: clr.hi r7  (r6,  r7)  */
+		0x001240000001001fULL, /* 8975: clr.hi r9  (r8,  r9)  */
+		0x0012c0000001001fULL, /* 8976: clr.hi r11 (r10, r11) */
+		0x001340000001001fULL, /* 8977: clr.hi r13 (r12, r13) */
+		0x0013c0000001001fULL, /* 8978: clr.hi r15 (r14, r15) */
+		0x001440000001001fULL, /* 8979: clr.hi r17 (r16, r17) */
+		0x0014c0000001001fULL, /* 8980: clr.hi r19 (r18, r19) */
+		0x001540000001001fULL, /* 8981: clr.hi r21 (r20, r21) */
+		0x0015c0000001001fULL, /* 8982: clr.hi r23 (r22, r23) */
+		0x001640000001001fULL, /* 8983: clr.hi r25 (r24, r25) */
+		0x0016c0000001001fULL, /* 8984: clr.hi r27 (r26, r27) */
+		0x001740000001001fULL, /* 8985: clr.hi r29 (r28, r29) */
+		0x0017c0000001001fULL, /* 8986: clr.hi r31 (r30, r31) */
+		0x0508000800000520ULL, /* 8987: jr r1                 */
 	};
 	u32 end_pc = ZX279132_PPU_PROLOG_STUB_PC +
 		     4U * ARRAY_SIZE(zx279132_ppu_entry_pcs);
-	u32 i;
+	u32 i, active_entries = 0;
 	int ret;
 
 	if (fw->size != 103456)
 		return -EINVAL;
-	for (i = ZX279132_PPU_PROLOG_SUB_PC; i < end_pc; i++) {
-		if (get_unaligned_be64(fw->data + 16 + i * 8) !=
-		    ZX279133_PPU_IDLE_INSN) {
-			dev_err(eth->dev,
-				"ZX279132 PPU prologue slot PC %u not IDLE\n", i);
-			return -EINVAL;
-		}
+	if (zx279133_ppu_check_idle_range(fw, ZX279132_PPU_PROLOG_SUB_PC,
+					  end_pc - ZX279132_PPU_PROLOG_SUB_PC)) {
+		dev_err(eth->dev,
+			"ZX279132 PPU prologue Zone E1 range not IDLE\n");
+		return -EINVAL;
 	}
 	for (i = 0; i < ARRAY_SIZE(sub); i += 4) {
 		ret = zx279133_ppu_hash_write(eth,
@@ -8247,22 +8179,27 @@ static int zx279132_ppu_prolog_prepare(struct zx279133_eth *eth,
 		u32 tpc = ZX279132_PPU_PROLOG_STUB_PC + 4U * i;
 		u16 orig = zx279132_ppu_entry_pcs[i];
 		u64 blk[4] = {
-			0x0110000000000520ULL |
-				((u64)ZX279132_PPU_PROLOG_SUB_PC << 15),
-			0x0108000000000520ULL |
-				((u64)(tpc + 2) << 31) | ((u64)orig << 15),
-			0,
-			0,
+			ZX279133_PPU_IDLE_INSN,
+			ZX279133_PPU_IDLE_INSN,
+			ZX279133_PPU_IDLE_INSN,
+			ZX279133_PPU_IDLE_INSN,
 		};
 
+		if (zx279132_ppu_entry_loaded(eth, orig)) {
+			blk[0] = ZX279133_PPU_CALL_INSN(ZX279132_PPU_PROLOG_SUB_PC);
+			blk[1] = ZX279133_PPU_JMP_INSN(orig, tpc + 1U);
+			blk[2] = 0ULL;
+			blk[3] = 0ULL;
+			active_entries++;
+		}
 		ret = zx279133_ppu_hash_write(eth, tpc, blk);
 		if (ret)
 			return ret;
 	}
 	eth->ppu_prolog_active = true;
 	dev_info(eth->dev,
-		 "ZX279132 PPU SPR zero-prologue installed at PC %u..%u (%zu entries)\n",
-		 ZX279132_PPU_PROLOG_SUB_PC, end_pc - 1,
+		 "ZX279132 PPU SPR zero-prologue installed in Zone E1 PC %u..%u (%u/%zu entries)\n",
+		 ZX279132_PPU_PROLOG_SUB_PC, end_pc - 1, active_entries,
 		 ARRAY_SIZE(zx279132_ppu_entry_pcs));
 	return 0;
 }
@@ -8270,26 +8207,24 @@ static int zx279132_ppu_prolog_prepare(struct zx279133_eth *eth,
 static int zx279133_ppu_usb_d22_prepare(struct zx279133_eth *eth,
 					const struct firmware *fw)
 {
-	static const u64 program[32] = {
-		/* 7876..7887: SMAC0 shaped egress -> IDM RX Q11 (meta3 = 0x55538000) */
+	static const u64 program[ZX279133_PPU_USB_D22_WORDS] = {
+		/* 11136..11147: SMAC0 shaped egress -> IDM RX Q11 (meta3 = 0x55538000) */
 		0x0701400018280523ULL, 0x0707800018100523ULL,
 		0x010401000000052fULL, 0x010420aaa600052fULL,
 		0x010144001e000525ULL, 0x01078e033c000528ULL,
 		0x0000000000000000ULL, 0x040000280000029bULL,
 		0x040000f00000011bULL, 0x040000800000061bULL,
 		0x0018000000000000ULL, 0x0000000000000000ULL,
-		/* 7888..7891: PC 1936 dispatch (meta4[31:28]==6 -> 7892, else D-15b 7196) */
-		0x0290f64f000280c3ULL, 0x01080f690e0e0520ULL,
-		0x0000000000000000ULL, 0x0000000000000000ULL,
-		/* 7892..7907: USB WAN downstream ingress -> PC 561 (in_port=47, WAN attr) */
+		/* 11148..11163: USB WAN downstream ingress -> PC 561 (in_port=47, WAN attr) */
 		0x0700c00018580523ULL, 0x0701000018500523ULL,
 		0x010140000000052fULL, 0x010160291c00052fULL,
 		0x0500f44c00000525ULL, 0x0101300002000520ULL,
 		0x010400000000852fULL, 0x040000180000059bULL,
 		0x040000200000051bULL, 0x0400002800000b9bULL,
 		0x0408000018d8061fULL, 0x040000800000061bULL,
-		0x01080f7081188520ULL, 0x0000000000000000ULL,
+		ZX279133_PPU_JMP_INSN(561U, ZX279133_PPU_USB_D22C_PC + 12U),
 		0x0000000000000000ULL, 0x0000000000000000ULL,
+		0x0000000000000000ULL,
 	};
 	u64 block[4];
 	unsigned int slot;
@@ -8297,17 +8232,12 @@ static int zx279133_ppu_usb_d22_prepare(struct zx279133_eth *eth,
 
 	if (!zx279133_usb_smac0_available(eth) || !eth->ppu_wifi_d15_loaded)
 		return 0;
-	if (fw->size != 103456)
-		return -EINVAL;
 	if (get_unaligned_be64(fw->data + 16 + 1936 * 8) !=
-	    ZX279133_PPU_PC1936_ORIG)
+	    ZX279133_PPU_PC1936_ORIG ||
+	    zx279133_ppu_check_idle_range(fw, ZX279133_PPU_USB_D22_PC,
+					  ARRAY_SIZE(program)))
 		return -EINVAL;
-	for (slot = 0; slot < ARRAY_SIZE(program); slot++) {
-		if (get_unaligned_be64(fw->data + 16 +
-			(ZX279133_PPU_USB_D22_PC + slot) * 8) !=
-		    ZX279133_PPU_IDLE_INSN)
-			return -EINVAL;
-	}
+
 	for (slot = 0; slot < ARRAY_SIZE(program); slot += 4) {
 		ret = zx279133_ppu_hash_write(eth,
 					      ZX279133_PPU_USB_D22_PC + slot,
@@ -8320,8 +8250,13 @@ static int zx279133_ppu_usb_d22_prepare(struct zx279133_eth *eth,
 		return ret;
 	if (block[0] != ZX279133_PPU_PC1936_HOOK)
 		return -ESTALE;
-	block[0] = 0x010803c88f680520ULL;
-	ret = zx279133_ppu_hash_write(eth, 1936, block);
+	/* Arm slot 5317 (meta4[31:28] == 6 -> 5321 -> 11148) in unified Disp 1936 */
+	ret = zx279133_ppu_instruction_read(eth, ZX279133_PPU_DISP_1936_PC,
+					    block);
+	if (ret)
+		return ret;
+	block[1] = ZX279133_PPU_DISP1936_USB_CBR;
+	ret = zx279133_ppu_hash_write(eth, ZX279133_PPU_DISP_1936_PC, block);
 	if (ret)
 		return ret;
 	eth->ppu_usb_d22_loaded = true;

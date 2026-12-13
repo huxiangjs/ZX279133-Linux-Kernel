@@ -26,7 +26,7 @@ struct seq_file;
 
 /*
  * D-15 PPU <-> IDM metadata signatures (zero 0x533, unified 133/132):
- *  - Downstream/cross-band egress (D-15a @ PC 7176..7195):
+ *  - Downstream/cross-band egress (D-15a @ PC 10824..10839):
  *    desc->metadata[3] = 0x57468000 | (da_port & 0x3f)
  *    desc->length_flags[21:16] = da_port (16..47)
  *  - Native NP2/WOE downlink Wi-Fi TX trap (desc->metadata[0] & 0xff == 0x64):

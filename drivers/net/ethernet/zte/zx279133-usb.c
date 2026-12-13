@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * ZTE ZX279133 USB WAN NPU hardware flow offload & SMAC0/PHY10 SQM shaper
- * loopback adapter (D-22 @ PC 7876..7907, dedicated vport 47 / SSCH Port 0).
+ * loopback adapter (D-22 @ PC 11136..11163 + Disp 5317, dedicated vport 47 / SSCH Port 0).
  */
 
 #include <linux/debugfs.h>
@@ -759,7 +759,7 @@ static int zx279133_usb_debugfs_show(struct seq_file *seq, void *unused)
 		   "ifname=%s driver=%s vport=%u d22_pc=%u..%u smac0_active=%u shaped=%u blocked=%u max_loop_mbps=940\n",
 		   ndev ? ndev->name : "none", zx279133_usb_driver(ndev),
 		   usb->vport, ZX279133_PPU_USB_D22_PC,
-		   ZX279133_PPU_USB_D22_PC + 31U, usb->smac0_active ? 1U : 0U,
+		   ZX279133_PPU_USB_D22_PC + ZX279133_PPU_USB_D22_WORDS - 1U, usb->smac0_active ? 1U : 0U,
 		   zx279133_qos_port_shaped(eth, 0) ? 1U : 0U,
 		   usb->blocked ? 1U : 0U);
 	seq_printf(seq, "rx_ppu_pkts=%lld rx_ppu_bytes=%lld rx_punt_pkts=%lld\n",

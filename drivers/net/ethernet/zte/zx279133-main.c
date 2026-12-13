@@ -1529,7 +1529,28 @@ static int zx279133_eth_probe(struct platform_device *pdev)
 			eth->primary_hw_port = 6;
 		}
 	}
-	eth->woe_ext_desc_32b = !eth->is_zx279132 &&
+	{
+		const char *woe_compat = eth->is_zx279132 ?
+					 "zte,zx279132-woe" : "zte,zx279133-woe";
+		const char *pcie_compat = eth->is_zx279132 ?
+					  "zte,zx279132-pcie" : "zte,zx279133-pcie";
+		struct device_node *woe_np =
+			of_find_compatible_node(NULL, NULL, woe_compat);
+		struct device_node *pcie_np;
+		bool pcie_avail = false;
+
+		for_each_compatible_node(pcie_np, NULL, pcie_compat) {
+			if (of_device_is_available(pcie_np)) {
+				pcie_avail = true;
+				of_node_put(pcie_np);
+				break;
+			}
+		}
+		eth->has_hw_woe = woe_np && of_device_is_available(woe_np) &&
+				  pcie_avail;
+		of_node_put(woe_np);
+	}
+	eth->woe_ext_desc_32b = eth->has_hw_woe && !eth->is_zx279132 &&
 		of_property_read_bool(dev->of_node, "zte,woe-ext-desc-32b");
 	eth->zx201_tagging = !eth->is_zx279132 && eth->multi_port_mode &&
 		eth->primary_hw_port == 5 &&
