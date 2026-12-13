@@ -405,13 +405,31 @@ static int zx279133_xpcs_2500basex_quirk(struct zx279133_eth *eth)
 	if (ret)
 		return ret;
 
-	return zx279133_xpcs_modify(eth, MDIO_MMD_VEND2,
-				    ZX279133_XPCS_VR_MII_AN_CTRL,
-				    ZX279133_XPCS_AN_INTR_EN |
-				    ZX279133_XPCS_SGMII_LINK_STS |
-				    ZX279133_XPCS_PCS_MODE_MASK,
-				    eth->is_zx279132 ? 0 :
-				    FIELD_PREP(ZX279133_XPCS_PCS_MODE_MASK, 2));
+	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2,
+				   ZX279133_XPCS_VR_MII_AN_CTRL,
+				   ZX279133_XPCS_AN_INTR_EN |
+				   ZX279133_XPCS_SGMII_LINK_STS |
+				   ZX279133_XPCS_PCS_MODE_MASK,
+				   eth->is_zx279132 ? 0 :
+				   FIELD_PREP(ZX279133_XPCS_PCS_MODE_MASK, 2));
+	if (ret)
+		return ret;
+
+	/*
+	 * Board instrumentation: the lane-fix findings for the 1G-class lane
+	 * pinned the working/broken distinction to VEND2 BMCR BIT(12) (AN
+	 * enable: the loader leaves 0x1140, the AN-disabled path here writes
+	 * 0x0140 and the lane loses its code).  Whether BIT(12) matters for
+	 * the 2.5GBASE-X PCS class is untested, so log the readback instead
+	 * of changing the polarity blind.
+	 */
+	val = zx279133_xpcs_read(eth, MDIO_MMD_VEND2, MII_BMCR);
+	if (val >= 0)
+		dev_info(eth->dev,
+			 "XPCS0 VEND2 BMCR after 2500basex quirk: 0x%04x\n",
+			 (unsigned int)val);
+
+	return 0;
 }
 
 int zx279133_xpcs_set_bypass(struct zx279133_eth *eth, bool enabled)

@@ -2112,6 +2112,93 @@ static int rtl822xb_zte_arm_serdes(struct phy_device *phydev, u16 serdes_mode,
 	u16 ctrl3_mode;
 	bool ctrl3_ok;
 
+	/*
+	 * ZX279133 2500BASE-X WAN jack (RTL8221B/RTL8226): the loopback
+	 * latch handshake below times out on this hardware -- 31.0xa434
+	 * BIT(2) never acks the 31.0xa400 BIT(14) hold request -- and the
+	 * give-up path leaves 30.0x7580 in the 0x1f SerDes-off state.
+	 * The skip condition then reads 0x1f as a valid armed state (30.0x
+	 * 0x75b5[3:0] is already 8 from the first attempt), so a dead lane
+	 * is never retried.
+	 *
+	 * The U-Boot bring-up for this jack (board-verified) uses a minimal
+	 * live sequence instead: the three vendor phy_init wake-up words,
+	 * then a direct 2500BASE-X restore of 30.0x7580 bits 5:0.  The
+	 * mode change applies live with no SerDes reset; once the SoC XPCS
+	 * drives signal the PCS syncs by itself and 30.0x758d BIT(2)
+	 * ("lane carries code") follows within about a second.  After the
+	 * lane is up nothing may be written again: on this board an
+	 * auto-negotiation restart or the Gen2 tuning writes below drop
+	 * the line link.  A lane that is already up is therefore never
+	 * touched.
+	 */
+	if (phydev->interface == PHY_INTERFACE_MODE_2500BASEX) {
+		int lane, lane_old, ctrl3_7580, ctrl3_new, physr;
+		int i;
+
+		ctrl3_7580 = phy_read_mmd(phydev, MDIO_MMD_VEND1,
+					  RTL822X_VND1_SERDES_CTRL3);
+		lane = phy_read_mmd(phydev, MDIO_MMD_VEND1, 0x758d);
+		if (ctrl3_7580 < 0)
+			return ctrl3_7580;
+		if (lane < 0)
+			return lane;
+
+		if ((ctrl3_7580 & RTL822X_VND1_SERDES_CTRL3_MODE_MASK) ==
+		    RTL822X_VND1_SERDES_CTRL3_MODE_2500BASEX &&
+		    (lane & BIT(2)))
+			return 0;
+
+		lane_old = lane;
+
+		/* Vendor phy_init serdes/PLL wake-up words. */
+		ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, 8, 0xa4fa);
+		if (ret < 0)
+			return ret;
+		ret = phy_write_mmd(phydev, 0, 27, 0x1f00);
+		if (ret < 0)
+			return ret;
+		ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, 1, 0x3f0);
+		if (ret < 0)
+			return ret;
+		msleep(20);
+
+		/*
+		 * Restore 2500BASE-X live.  The factory default mode is
+		 * HiSGMII (0x12): the PMA links in both directions but the
+		 * PCS never synchronises, so 30.0x758d BIT(2) stays 0 and
+		 * no frame reaches the wire.  Bits above 5:0 are left as
+		 * the PHY has them (the firmware keeps them at 0x94xx).
+		 */
+		ret = phy_modify_mmd(phydev, MDIO_MMD_VEND1,
+				     RTL822X_VND1_SERDES_CTRL3,
+				     RTL822X_VND1_SERDES_CTRL3_MODE_MASK,
+				     RTL822X_VND1_SERDES_CTRL3_MODE_2500BASEX);
+		if (ret < 0)
+			return ret;
+
+		/* Read-only wait for the lane to carry code. */
+		for (i = 0; i < 200; i++) {
+			usleep_range(10000, 11000);
+			lane = phy_read_mmd(phydev, MDIO_MMD_VEND1, 0x758d);
+			if (lane < 0 || (lane & BIT(2)))
+				break;
+		}
+
+		ctrl3_new = phy_read_mmd(phydev, MDIO_MMD_VEND1,
+					 RTL822X_VND1_SERDES_CTRL3);
+		physr = phy_read_mmd(phydev, MDIO_MMD_VEND2, 0xa434);
+		phydev_info(phydev,
+			    "ZTE 2500B lane: 7580 %02x->%02x 758d %04x->%04x a434 %04x\n",
+			    (unsigned int)(ctrl3_7580 &
+					   RTL822X_VND1_SERDES_CTRL3_MODE_MASK),
+			    ctrl3_new < 0 ? 0 :
+			    (unsigned int)(ctrl3_new &
+					   RTL822X_VND1_SERDES_CTRL3_MODE_MASK),
+			    lane_old, lane < 0 ? 0 : lane, physr);
+		return 0;
+	}
+
 	dly = phy_read_mmd(phydev, MDIO_MMD_VEND1, 0x75b5);
 	if (dly < 0)
 		return dly;
