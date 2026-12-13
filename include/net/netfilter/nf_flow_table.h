@@ -607,6 +607,9 @@ void nf_flow_sqm_pack_scope(struct net *net, const struct flow_offload *flow,
 			    enum flow_offload_tuple_dir dir, u32 path[4]);
 void nf_flow_sqm_account_scope(struct net *net, const u32 path[4],
 			       u64 pkts, u64 bytes);
+void nf_flow_sqm_scope_set_queue(struct flow_stats_scope *scope, u8 queue);
+void nf_flow_sqm_flow_set_queue(struct flow_offload *flow,
+				enum flow_offload_tuple_dir dir, u8 queue);
 u8 nf_flow_sqm_stats_tag(struct net *net, const struct flow_offload *flow);
 u32 nf_flow_sqm_qos_token(struct net *net, const struct flow_offload *flow);
 bool nf_flow_sqm_should_teardown(struct net *net, struct flow_offload *flow);
@@ -881,6 +884,11 @@ static inline void nf_flow_sqm_pack_scope(struct net *n,
 					  u32 path[4]) {}
 static inline void nf_flow_sqm_account_scope(struct net *n, const u32 path[4],
 					     u64 p, u64 b) {}
+static inline void nf_flow_sqm_scope_set_queue(struct flow_stats_scope *s,
+					       u8 q) {}
+static inline void nf_flow_sqm_flow_set_queue(struct flow_offload *f,
+					      enum flow_offload_tuple_dir d,
+					      u8 q) {}
 static inline u8 nf_flow_sqm_stats_tag(struct net *n,
 				       const struct flow_offload *f)
 {

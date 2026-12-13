@@ -3916,6 +3916,13 @@ static u8 nf_sqm_flow_queue(const struct nf_sqm_net *sqm,
 			if (nf_sqm_split_active(sqm) &&
 			    nf_sqm_mark_is_explicit(raw_mark, flags))
 				return q & 7U;
+			/*
+			 * Pre-offload hint only. Unclassified flows are spread by
+			 * the NPU over the isoweight default qmask and the offload
+			 * driver re-tags their stats scope and bound queue with
+			 * the queue it picked, so this value must not be treated
+			 * as the hardware queue.
+			 */
 			return nf_sqm_split_active(sqm) ? 4U : nf_sqm_ct_hash_q8(flow->ct);
 		}
 	}
@@ -3932,21 +3939,61 @@ static void nf_sqm_flow_update_bound_queue(struct nf_sqm_net *sqm,
 					   u8 new_q)
 {
 	u8 old_q = 0;
-	bool changed = false;
 
 	spin_lock_bh(&flow->hw_lock);
 	if (flow->sqm_bound && flow->sqm_bound_queue != new_q) {
 		old_q = flow->sqm_bound_queue;
 		flow->sqm_bound_queue = new_q;
-		changed = true;
-	}
-	spin_unlock_bh(&flow->hw_lock);
-
-	if (changed) {
+		/* Counter moves stay inside the lock: deactivate() and the
+		 * driver-driven correction take the same lock, so a flow can
+		 * never be moved twice or dropped from both buckets.
+		 */
 		atomic_dec(&sqm->qstats[old_q & 7].flows);
 		atomic_inc(&sqm->qstats[new_q & 7].flows);
 	}
+	spin_unlock_bh(&flow->hw_lock);
 }
+
+/*
+ * Driver-driven queue correction: the NPU decides the hardware egress queue
+ * after the flowtable has already booked its per-queue flow count through
+ * nf_sqm_flow_queue() (both in split mode across the isoweight default qmask
+ * and in uniform mode where the driver hashes the 5-tuple flower key). Move
+ * the counter onto the queue the offload really programmed; the WAN-egress
+ * direction owns the single counter because the two directions may be hashed
+ * onto different queues.
+ */
+void nf_flow_sqm_flow_set_queue(struct flow_offload *flow,
+				enum flow_offload_tuple_dir dir, u8 queue)
+{
+	struct nf_sqm_net *sqm;
+	struct net *net;
+	u8 new_q = queue & 7U;
+
+	if (!flow || !flow->ct || (unsigned int)dir >= FLOW_OFFLOAD_DIR_MAX)
+		return;
+	net = nf_ct_net(flow->ct);
+	if (!net)
+		return;
+	rcu_read_lock();
+	sqm = rcu_dereference(net->ft.sqm);
+	if (!sqm)
+		goto unlock;
+	if (!nf_sqm_tuple_egress_is_wan(net, sqm, flow, dir))
+		goto unlock;
+	spin_lock_bh(&flow->hw_lock);
+	if (flow->sqm_bound && flow->sqm_bound_queue != new_q) {
+		u8 old_q = flow->sqm_bound_queue;
+
+		flow->sqm_bound_queue = new_q;
+		atomic_dec(&sqm->qstats[old_q & 7].flows);
+		atomic_inc(&sqm->qstats[new_q].flows);
+	}
+	spin_unlock_bh(&flow->hw_lock);
+unlock:
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL_GPL(nf_flow_sqm_flow_set_queue);
 
 static __maybe_unused void nf_sqm_flow_release_probe(struct nf_sqm_net *sqm,
 				      struct flow_offload *flow)
@@ -4190,6 +4237,7 @@ void nf_flow_sqm_flow_deactivate(struct flow_offload *flow)
 		cap_cookie = flow->sqm_cap_cookie;
 		flow->sqm_cap_id = 0;
 		flow->sqm_cap_cookie = 0;
+		atomic_dec(&sqm->qstats[q & 7].flows);
 		was_bound = true;
 	}
 	if (flow->sqm_hw_probe) {
@@ -4209,10 +4257,8 @@ void nf_flow_sqm_flow_deactivate(struct flow_offload *flow)
 	}
 	spin_unlock_bh(&sqm->lock);
 
-	if (was_bound) {
+	if (was_bound)
 		nf_sqm_flush_flow_mac_pend(net, sqm, flow, q & 7);
-		atomic_dec(&sqm->qstats[q & 7].flows);
-	}
 	if (had_probe)
 		atomic_dec(&sqm->active_probes);
 }
@@ -4537,6 +4583,25 @@ void nf_flow_sqm_pack_scope(struct net *net, const struct flow_offload *flow,
 		  ((u32)scope_app << 16);
 }
 
+/*
+ * Re-tag a packed stats scope with the egress queue the datapath really uses.
+ * nf_flow_sqm_pack_scope() runs before the offload driver resolves a flow: in
+ * split mode the NPU hashes unclassified flows across the isoweight default
+ * qmask, so the scope would otherwise book every default flow into the Q4
+ * bucket. Drivers that know the final queue call this before handing the scope
+ * to their counter groups. The queue stays part of the scope key, so a
+ * client's flows on different queues keep separate accounting groups. A zero
+ * tag means SQM accounting is disabled for this flow and is left untouched.
+ */
+void nf_flow_sqm_scope_set_queue(struct flow_stats_scope *scope, u8 queue)
+{
+	if (!scope || !((scope->path[0] >> 24) & 0x0fU))
+		return;
+	scope->path[0] = (scope->path[0] & ~(0x0fU << 24)) |
+			 ((u32)((queue & 7U) + 1U) << 24);
+}
+EXPORT_SYMBOL_GPL(nf_flow_sqm_scope_set_queue);
+
 void nf_flow_sqm_account_scope(struct net *net, const u32 path[4],
 			       u64 pkts, u64 bytes)
 {
@@ -4673,10 +4738,10 @@ u32 nf_flow_sqm_qos_token(struct net *net, const struct flow_offload *flow)
 					ds_act = 2U;
 			}
 		} else {
-			q = 0U;
+			q = nf_sqm_flow_queue(sqm, flow, NULL, NULL);
 		}
 	} else {
-		q = 0U;
+		q = nf_sqm_flow_queue(sqm, flow, NULL, NULL);
 	}
 	gen = READ_ONCE(sqm->policy_gen) & 0x3fU;
 
