@@ -108,6 +108,8 @@
 
 /* Protocol info prepended to the packets (when IFF_NO_PI is not set) */
 #define TUN_PKT_STRIP	0x0001
+/* Optional 32-bit XDP metadata magic marking L4 checksum verified by NPU */
+#define TUN_XDP_META_CSUM_VALID_MAGIC	0x5a585456U
 struct tun_pi {
 	__u16  flags;
 	__be16 proto;
