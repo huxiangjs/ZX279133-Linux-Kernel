@@ -789,6 +789,13 @@ static void zx279133_mac_link_up(struct phylink_config *config,
 		}
 	}
 
+	if (eth->zx201_tagging) {
+		ret = zx279133_spa_install_zx201_tpids(eth);
+		if (ret)
+			dev_warn(eth->dev,
+				 "ZX279201 SPA TPID setup failed: %d\n", ret);
+	}
+
 	zx279133_xmac_set_pause(eth, tx_pause, rx_pause);
 	WRITE_ONCE(eth->primary_link_up, true);
 

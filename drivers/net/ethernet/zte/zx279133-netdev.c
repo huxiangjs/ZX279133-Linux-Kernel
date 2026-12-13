@@ -485,39 +485,50 @@ static netdev_tx_t zx279133_start_xmit_common(struct sk_buff *skb,
 		goto drop;
 	if (unlikely(READ_ONCE(eth->l2br_active_count) > 0))
 		zx279133_nppt_l2br_observe_skb(eth, ndev, skb);
-	if (skb->ip_summed == CHECKSUM_PARTIAL) {
-		bool zx201_sw_csum = eth->zx201_tagging &&
-			(ndev == eth->ndev ||
-			 ndev == rcu_access_pointer(eth->miniolt_ndev));
+	{
+		bool is_miniolt_tx = eth->zx201_tagging &&
+			ndev == rcu_access_pointer(eth->miniolt_ndev);
+		unsigned int min_len = (eth->zx201_tagging &&
+					(ndev == eth->ndev || is_miniolt_tx)) ?
+				       ETH_ZLEN + ZX279133_ZX201_TAG_LEN :
+				       ETH_ZLEN;
 
-		hw_csum = !eth->is_zx279132 && !is_pon_tx && !zx201_sw_csum &&
-			zx279133_tx_hw_csum && skb->len >= ETH_ZLEN &&
-			zx279133_tx_csum_supported(skb);
-		if (!hw_csum) {
-			if (skb_checksum_help(skb))
+		/* The PPU derives the L4 insertion offset from the descriptor.
+		 * Insert the private 0x0703 tag first so network/transport
+		 * offsets become 18/38; deciding CHECKSUM_PARTIAL before the
+		 * tag would leave stale 14/34 offsets and write the checksum
+		 * into the tag slot.  Gate hw_csum on min_len (64 B when
+		 * tagged) so skb_put_padto() never appends padding after
+		 * hw_csum has been selected.
+		 */
+		if (eth->zx201_tagging && ndev == eth->ndev) {
+			if (skb_cow_head(skb, ZX279133_ZX201_TAG_LEN))
 				goto drop;
-			sw_csum = true;
+			skb_push(skb, ZX279133_ZX201_TAG_LEN);
+			memmove(skb->data, skb->data + ZX279133_ZX201_TAG_LEN,
+				2 * ETH_ALEN);
+			put_unaligned_be16(ZX279133_ZX201_TAG_TPID,
+					  skb->data + 2 * ETH_ALEN);
+			put_unaligned_be16(0, skb->data + 2 * ETH_ALEN + 2);
 		}
-	}
-	if (skb_put_padto(skb,
-			  (eth->zx201_tagging &&
-			   ndev == rcu_access_pointer(eth->miniolt_ndev)) ?
-			  ETH_ZLEN + ZX279133_ZX201_TAG_LEN : ETH_ZLEN)) {
-		spin_lock_bh(&eth->tx_lock);
-		zx279133_idm_tx_flush_queue_locked(eth, queue);
-		spin_unlock_bh(&eth->tx_lock);
-		zx279133_stats_tx_dropped(eth, ndev);
-		return NETDEV_TX_OK;
-	}
-	if (eth->zx201_tagging && ndev == eth->ndev) {
-		if (skb_cow_head(skb, ZX279133_ZX201_TAG_LEN))
-			goto drop;
-		skb_push(skb, ZX279133_ZX201_TAG_LEN);
-		memmove(skb->data, skb->data + ZX279133_ZX201_TAG_LEN,
-			2 * ETH_ALEN);
-		put_unaligned_be16(ZX279133_ZX201_TAG_TPID,
-				  skb->data + 2 * ETH_ALEN);
-		put_unaligned_be16(0, skb->data + 2 * ETH_ALEN + 2);
+		if (skb->ip_summed == CHECKSUM_PARTIAL) {
+			hw_csum = !eth->is_zx279132 && !is_pon_tx &&
+				!is_miniolt_tx && zx279133_tx_hw_csum &&
+				skb->len >= min_len &&
+				zx279133_tx_csum_supported(skb);
+			if (!hw_csum) {
+				if (skb_checksum_help(skb))
+					goto drop;
+				sw_csum = true;
+			}
+		}
+		if (skb_put_padto(skb, min_len)) {
+			spin_lock_bh(&eth->tx_lock);
+			zx279133_idm_tx_flush_queue_locked(eth, queue);
+			spin_unlock_bh(&eth->tx_lock);
+			zx279133_stats_tx_dropped(eth, ndev);
+			return NETDEV_TX_OK;
+		}
 	}
 	if (eth->multi_port_mode) {
 		if (ndev == eth->ndev ||

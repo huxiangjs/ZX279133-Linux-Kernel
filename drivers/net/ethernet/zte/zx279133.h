@@ -1537,6 +1537,7 @@ int zx279133_vlan_runtime_prepare(struct zx279133_eth *eth);
 int zx279133_direct_port_bringup(struct zx279133_eth *eth, u32 hw_port);
 int zx279133_sg351_ports_bringup(struct zx279133_eth *eth);
 int zx279133_spa_pkt_type_runtime(struct zx279133_eth *eth);
+int zx279133_spa_install_zx201_tpids(struct zx279133_eth *eth);
 void zx279133_smac_init(struct zx279133_eth *eth, unsigned int smac_idx);
 void zx279133_smac_link_up(struct zx279133_eth *eth, unsigned int smac_idx,
 			   int speed, int duplex);

@@ -8571,6 +8571,8 @@ static void zx279133_spa_port_attr_init(struct zx279133_eth *eth)
 	}
 	if (!zx279133_spa_indirect_read(eth, 15, 13, &value)) {
 		value = (value & ~GENMASK(23, 0)) | 0x8008;
+		if (eth->zx201_tagging)
+			value |= (6U << 6) | (5U << 9);
 		zx279133_spa_indirect_write(eth, 15, 13, value);
 	}
 
@@ -8580,6 +8582,46 @@ static void zx279133_spa_port_attr_init(struct zx279133_eth *eth)
 		value = (value & ~GENMASK(23, 21)) | 7 << 21;
 		zx279133_spa_indirect_write(eth, mem_id, 0, value);
 	}
+}
+
+static int zx279133_spa_tpid_sel_set(struct zx279133_eth *eth, u32 mem_id,
+				     u32 sel, u32 tpid)
+{
+	u32 addr = 13 + sel / 8;
+	u32 shift = 3 * (sel % 8);
+	u32 value;
+
+	if (zx279133_spa_indirect_read(eth, mem_id, addr, &value))
+		return -EIO;
+	value = (value & ~(7U << shift)) | (tpid << shift);
+	return zx279133_spa_indirect_write(eth, mem_id, addr, value);
+}
+
+/*
+ * Ensure the companion 2.5G port and shared CPU TX port (mem_id 15) have the
+ * private ZX279201 TPID selectors installed so the PPU can locate the IP/L4
+ * header behind the 0x0703 tag for hardware checksum offload.  Keep sel 0
+ * (0x8100) and sel 1 (0x88a8) intact on shared mem_id 15 so 802.1Q/802.1ad
+ * TX parsing on eth0/lan/pon is unaffected.
+ */
+int zx279133_spa_install_zx201_tpids(struct zx279133_eth *eth)
+{
+	u32 port = eth->primary_hw_port;
+	int ret;
+
+	ret = zx279133_spa_tpid_sel_set(eth, port, 0, 4); /* 0x0701 OMCI */
+	if (ret)
+		return ret;
+	ret = zx279133_spa_tpid_sel_set(eth, port, 1, 5); /* 0x0702 ETH */
+	if (ret)
+		return ret;
+	ret = zx279133_spa_tpid_sel_set(eth, port, 2, 6); /* 0x0703 2.5G */
+	if (ret)
+		return ret;
+	ret = zx279133_spa_tpid_sel_set(eth, 15, 2, 6); /* 0x0703 2.5G */
+	if (ret)
+		return ret;
+	return zx279133_spa_tpid_sel_set(eth, 15, 3, 5); /* 0x0702 ETH */
 }
 
 static void zx279133_spa_prepare(struct zx279133_eth *eth)
