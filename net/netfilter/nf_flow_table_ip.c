@@ -161,8 +161,10 @@ static void nf_flow_tuple_encap(struct nf_flowtable_ctx *ctx,
 				struct sk_buff *skb,
 				struct flow_offload_tuple *tuple)
 {
-	struct vlan_ethhdr *veth;
-	struct pppoe_hdr *phdr;
+	const struct vlan_hdr *vhdr;
+	const struct pppoe_hdr *phdr;
+	__be16 proto = skb->protocol;
+	u32 off = 0;
 	int i = 0;
 
 	if (skb_vlan_tag_present(skb)) {
@@ -170,17 +172,28 @@ static void nf_flow_tuple_encap(struct nf_flowtable_ctx *ctx,
 		tuple->encap[i].proto = skb->vlan_proto;
 		i++;
 	}
-	switch (skb->protocol) {
-	case htons(ETH_P_8021Q):
-		veth = (struct vlan_ethhdr *)skb_mac_header(skb);
-		tuple->encap[i].id = ntohs(veth->h_vlan_TCI) & VLAN_VID_MASK;
-		tuple->encap[i].proto = skb->protocol;
-		break;
-	case htons(ETH_P_PPP_SES):
-		phdr = (struct pppoe_hdr *)skb_network_header(skb);
-		tuple->encap[i].id = ntohs(phdr->sid);
-		tuple->encap[i].proto = skb->protocol;
-		break;
+	while (i < NF_FLOW_TABLE_ENCAP_MAX) {
+		if (proto == htons(ETH_P_8021Q) ||
+		    proto == htons(ETH_P_8021AD)) {
+			if (!pskb_may_pull(skb, off + VLAN_HLEN))
+				break;
+			vhdr = (const struct vlan_hdr *)(skb_network_header(skb) + off);
+			tuple->encap[i].id = ntohs(vhdr->h_vlan_TCI) & VLAN_VID_MASK;
+			tuple->encap[i].proto = proto;
+			proto = vhdr->h_vlan_encapsulated_proto;
+			off += VLAN_HLEN;
+			i++;
+		} else if (proto == htons(ETH_P_PPP_SES)) {
+			if (!pskb_may_pull(skb, off + PPPOE_SES_HLEN))
+				break;
+			phdr = (const struct pppoe_hdr *)(skb_network_header(skb) + off);
+			tuple->encap[i].id = ntohs(phdr->sid);
+			tuple->encap[i].proto = proto;
+			i++;
+			break;
+		} else {
+			break;
+		}
 	}
 
 	if (ctx->tun.hdr_size)
@@ -465,49 +478,42 @@ static void nf_flow_ip_tunnel_pop(struct nf_flowtable_ctx *ctx,
 static bool nf_flow_skb_encap_protocol(struct nf_flowtable_ctx *ctx,
 				       struct sk_buff *skb)
 {
-	struct vlan_ethhdr *veth;
-	__be16 ether_type;
-	bool ret = false;
+	const struct vlan_hdr *vhdr;
+	__be16 ether_type = skb->protocol;
+	int encaps = skb_vlan_tag_present(skb) ? 1 : 0;
 
-	switch (skb->protocol) {
-	case htons(ETH_P_8021Q):
-		if (!pskb_may_pull(skb, skb_mac_offset(skb) + sizeof(*veth)))
+	while (encaps < NF_FLOW_TABLE_ENCAP_MAX &&
+	       (ether_type == htons(ETH_P_8021Q) ||
+		ether_type == htons(ETH_P_8021AD))) {
+		if (!pskb_may_pull(skb, ctx->offset + VLAN_HLEN))
 			return false;
 
-		veth = (struct vlan_ethhdr *)skb_mac_header(skb);
-		ctx->ether_type = veth->h_vlan_encapsulated_proto;
+		vhdr = (const struct vlan_hdr *)(skb_network_header(skb) +
+						 ctx->offset);
+		ether_type = vhdr->h_vlan_encapsulated_proto;
 		ctx->offset += VLAN_HLEN;
-		ret = true;
-		break;
-	case htons(ETH_P_PPP_SES):
-		if (!nf_flow_pppoe_proto(skb, &ether_type))
+		encaps++;
+	}
+
+	if (ether_type == htons(ETH_P_PPP_SES)) {
+		if (encaps >= NF_FLOW_TABLE_ENCAP_MAX ||
+		    !nf_flow_pppoe_proto_off(skb, ctx->offset, &ether_type))
 			return false;
 
-		ctx->ether_type = ether_type;
 		ctx->offset += PPPOE_SES_HLEN;
-		ret = true;
-		break;
+		encaps++;
+	}
+
+	ctx->ether_type = ether_type;
+	ctx->orig_ether_type = ether_type;
+	switch (ctx->ether_type) {
 	case htons(ETH_P_IP):
+		return nf_flow_ip4_tunnel_proto(ctx, skb);
 	case htons(ETH_P_IPV6):
-		ctx->ether_type = skb->protocol;
-		break;
+		return nf_flow_ip6_tunnel_proto(ctx, skb);
 	default:
 		return false;
 	}
-
-	ctx->orig_ether_type = ctx->ether_type;
-	switch (ctx->ether_type) {
-	case htons(ETH_P_IP):
-		ret = nf_flow_ip4_tunnel_proto(ctx, skb);
-		break;
-	case htons(ETH_P_IPV6):
-		ret = nf_flow_ip6_tunnel_proto(ctx, skb);
-		break;
-	default:
-		break;
-	}
-
-	return ret;
 }
 
 static void nf_flow_encap_pop(struct nf_flowtable_ctx *ctx,
@@ -524,6 +530,7 @@ static void nf_flow_encap_pop(struct nf_flowtable_ctx *ctx,
 		}
 		switch (skb->protocol) {
 		case htons(ETH_P_8021Q):
+		case htons(ETH_P_8021AD):
 			vlan_hdr = (struct vlan_hdr *)skb->data;
 			skb_pull_rcsum(skb, VLAN_HLEN);
 			vlan_set_encap_proto(skb, vlan_hdr);
@@ -724,7 +731,14 @@ static int nf_flow_tunnel_v4_encap_push(struct net *net, struct sk_buff *skb,
 	if (err)
 		return err;
 
-	skb_scrub_packet(skb, true);
+	{
+		u32 saved_mark = skb->mark;
+		u32 saved_prio = skb->priority;
+
+		skb_scrub_packet(skb, false);
+		skb->mark = saved_mark;
+		skb->priority = saved_prio;
+	}
 	skb_clear_hash_if_not_l4(skb);
 
 	if (out_tun->inner_proto == IPPROTO_GRE)
@@ -777,7 +791,14 @@ static int nf_flow_tunnel_v6_encap_push(struct sk_buff *skb,
 	if (err)
 		return err;
 
-	skb_scrub_packet(skb, true);
+	{
+		u32 saved_mark = skb->mark;
+		u32 saved_prio = skb->priority;
+
+		skb_scrub_packet(skb, false);
+		skb->mark = saved_mark;
+		skb->priority = saved_prio;
+	}
 	skb_clear_hash_if_not_l4(skb);
 
 	if (out_tun->inner_proto == IPPROTO_GRE)
@@ -810,12 +831,16 @@ static int nf_flow_encap_push(struct sk_buff *skb,
 	for (i = tuple->encap_num - 1; i >= 0; i--) {
 		switch (tuple->encap[i].proto) {
 		case htons(ETH_P_8021Q):
-		case htons(ETH_P_8021AD):
+		case htons(ETH_P_8021AD): {
+			u16 tci = (tuple->encap[i].id & VLAN_VID_MASK) |
+				  (((u16)(tuple->encap_pcp[i] & 0x7U)) <<
+				   VLAN_PRIO_SHIFT);
+
 			if (nf_flow_vlan_push(skb, tuple->encap[i].proto,
-					      tuple->encap[i].id,
-					      needed_headroom) < 0)
+					      tci, needed_headroom) < 0)
 				return -1;
 			break;
+		}
 		case htons(ETH_P_PPP_SES):
 			if (nf_flow_pppoe_push(skb, tuple->encap[i].id,
 					       needed_headroom) < 0)
@@ -958,21 +983,14 @@ static unsigned int nf_flow_xmit_v4(struct sk_buff *skb,
 	return nf_flow_queue_xmit(state->net, skb, &xmit);
 }
 
-static unsigned int nf_flow_queue_xmit4(struct sk_buff *skb,
-					struct flow_offload_tuple_rhash *tuplehash,
-					const struct nf_hook_state *state)
+static unsigned int nf_flow_queue_xmit4_one(struct sk_buff *skb,
+					    struct flow_offload_tuple_rhash *tuplehash,
+					    const struct nf_hook_state *state)
 {
 	enum flow_offload_tuple_dir dir = tuplehash->tuple.dir;
 	struct flow_offload *flow =
 		container_of(tuplehash, struct flow_offload, tuplehash[dir]);
 	__be32 ip_daddr = flow->tuplehash[!dir].tuple.src_v4.s_addr;
-
-	if (unlikely(tuplehash->tuple.xmit_type == FLOW_OFFLOAD_XMIT_XFRM)) {
-		memset(skb->cb, 0, sizeof(struct inet_skb_parm));
-		IPCB(skb)->iif = skb->dev->ifindex;
-		IPCB(skb)->flags = IPSKB_FORWARDED;
-		return nf_flow_xmit_xfrm(skb, state, tuplehash->tuple.dst_cache);
-	}
 
 	if (unlikely(tuplehash->tuple.out_tun.active)) {
 		const struct flow_offload_out_tunnel *out_tun =
@@ -995,6 +1013,39 @@ static unsigned int nf_flow_queue_xmit4(struct sk_buff *skb,
 	}
 
 	return nf_flow_xmit_v4(skb, tuplehash, state, ip_daddr);
+}
+
+static unsigned int nf_flow_queue_xmit4(struct sk_buff *skb,
+					struct flow_offload_tuple_rhash *tuplehash,
+					const struct nf_hook_state *state)
+{
+	if (unlikely(tuplehash->tuple.xmit_type == FLOW_OFFLOAD_XMIT_XFRM)) {
+		memset(skb->cb, 0, sizeof(struct inet_skb_parm));
+		IPCB(skb)->iif = skb->dev->ifindex;
+		IPCB(skb)->flags = IPSKB_FORWARDED;
+		return nf_flow_xmit_xfrm(skb, state, tuplehash->tuple.dst_cache);
+	}
+
+	if (unlikely(tuplehash->tuple.out_tun.active &&
+		     skb_is_gso(skb) && tuplehash->tuple.needs_gso_segment)) {
+		struct sk_buff *segs, *nskb;
+
+		segs = skb_gso_segment(skb, 0);
+		if (IS_ERR(segs))
+			return NF_DROP;
+		if (segs) {
+			consume_skb(skb);
+			skb_list_walk_safe(segs, segs, nskb) {
+				skb_mark_not_on_list(segs);
+				if (nf_flow_queue_xmit4_one(segs, tuplehash,
+							    state) == NF_DROP)
+					kfree_skb(segs);
+			}
+			return NF_STOLEN;
+		}
+	}
+
+	return nf_flow_queue_xmit4_one(skb, tuplehash, state);
 }
 
 static unsigned int
@@ -1343,21 +1394,14 @@ static unsigned int nf_flow_xmit_v6(struct sk_buff *skb,
 	return nf_flow_queue_xmit(state->net, skb, &xmit);
 }
 
-static unsigned int nf_flow_queue_xmit6(struct sk_buff *skb,
-					struct flow_offload_tuple_rhash *tuplehash,
-					const struct nf_hook_state *state)
+static unsigned int nf_flow_queue_xmit6_one(struct sk_buff *skb,
+					    struct flow_offload_tuple_rhash *tuplehash,
+					    const struct nf_hook_state *state)
 {
 	enum flow_offload_tuple_dir dir = tuplehash->tuple.dir;
 	struct flow_offload *flow =
 		container_of(tuplehash, struct flow_offload, tuplehash[dir]);
 	const struct in6_addr *ip6_daddr = &flow->tuplehash[!dir].tuple.src_v6;
-
-	if (unlikely(tuplehash->tuple.xmit_type == FLOW_OFFLOAD_XMIT_XFRM)) {
-		memset(skb->cb, 0, sizeof(struct inet6_skb_parm));
-		IP6CB(skb)->iif = skb->dev->ifindex;
-		IP6CB(skb)->flags = IP6SKB_FORWARDED;
-		return nf_flow_xmit_xfrm(skb, state, tuplehash->tuple.dst_cache);
-	}
 
 	if (unlikely(tuplehash->tuple.out_tun.active)) {
 		const struct flow_offload_out_tunnel *out_tun =
@@ -1382,6 +1426,39 @@ static unsigned int nf_flow_queue_xmit6(struct sk_buff *skb,
 	}
 
 	return nf_flow_xmit_v6(skb, tuplehash, state, ip6_daddr);
+}
+
+static unsigned int nf_flow_queue_xmit6(struct sk_buff *skb,
+					struct flow_offload_tuple_rhash *tuplehash,
+					const struct nf_hook_state *state)
+{
+	if (unlikely(tuplehash->tuple.xmit_type == FLOW_OFFLOAD_XMIT_XFRM)) {
+		memset(skb->cb, 0, sizeof(struct inet6_skb_parm));
+		IP6CB(skb)->iif = skb->dev->ifindex;
+		IP6CB(skb)->flags = IP6SKB_FORWARDED;
+		return nf_flow_xmit_xfrm(skb, state, tuplehash->tuple.dst_cache);
+	}
+
+	if (unlikely(tuplehash->tuple.out_tun.active &&
+		     skb_is_gso(skb) && tuplehash->tuple.needs_gso_segment)) {
+		struct sk_buff *segs, *nskb;
+
+		segs = skb_gso_segment(skb, 0);
+		if (IS_ERR(segs))
+			return NF_DROP;
+		if (segs) {
+			consume_skb(skb);
+			skb_list_walk_safe(segs, segs, nskb) {
+				skb_mark_not_on_list(segs);
+				if (nf_flow_queue_xmit6_one(segs, tuplehash,
+							    state) == NF_DROP)
+					kfree_skb(segs);
+			}
+			return NF_STOLEN;
+		}
+	}
+
+	return nf_flow_queue_xmit6_one(skb, tuplehash, state);
 }
 
 static unsigned int

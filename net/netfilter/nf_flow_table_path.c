@@ -3,6 +3,7 @@
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/if_arp.h>
+#include <linux/if_vlan.h>
 #include <linux/etherdevice.h>
 #include <linux/netlink.h>
 #include <linux/netfilter.h>
@@ -124,6 +125,7 @@ struct nft_forward_info {
 		__u16	id;
 		__be16	proto;
 	} encap[NF_FLOW_TABLE_ENCAP_MAX];
+	u8 encap_pcp[NF_FLOW_TABLE_ENCAP_MAX];
 	u8 num_encaps;
 	struct flow_offload_tunnel in_tun;
 	struct flow_offload_out_tunnel out_tun;
@@ -141,7 +143,8 @@ static bool nft_flowtable_find_dev(const struct net_device *dev,
 
 static int nft_dev_path_info(struct net_device_path_stack *stack,
 			     struct nft_forward_info *info,
-			     unsigned char *ha, struct nft_flowtable *ft)
+			     unsigned char *ha, struct nft_flowtable *ft,
+			     u32 skb_prio)
 {
 	const struct net_device_path *path;
 	int i;
@@ -186,6 +189,15 @@ static int nft_dev_path_info(struct net_device_path_stack *stack,
 					path->encap.id;
 				info->encap[info->num_encaps].proto =
 					path->encap.proto;
+				if (path->type == DEV_PATH_VLAN &&
+				    is_vlan_dev(path->dev))
+					info->encap_pcp[info->num_encaps] =
+						(vlan_dev_get_egress_qos_mask(
+							(struct net_device *)path->dev,
+							skb_prio) >>
+						 VLAN_PRIO_SHIFT) & 0x7U;
+				else
+					info->encap_pcp[info->num_encaps] = 0;
 				info->num_encaps++;
 			}
 			if (path->type == DEV_PATH_PPPOE) {
@@ -211,6 +223,7 @@ static int nft_dev_path_info(struct net_device_path_stack *stack,
 
 				info->encap[info->num_encaps].id = path->bridge.vlan_id;
 				info->encap[info->num_encaps].proto = path->bridge.vlan_proto;
+				info->encap_pcp[info->num_encaps] = 0;
 				info->num_encaps++;
 				break;
 			case DEV_PATH_BR_VLAN_UNTAG:
@@ -277,7 +290,8 @@ static int nft_dev_forward_path(const struct nft_pktinfo *pkt,
 				struct nf_flow_route *route,
 				const struct nf_conn *ct,
 				enum ip_conntrack_dir dir,
-				struct nft_flowtable *ft)
+				struct nft_flowtable *ft,
+				u32 skb_prio)
 {
 	const struct dst_entry *dst = route->tuple[dir].dst;
 	const void *daddr = &ct->tuplehash[!dir].tuple.src.u3;
@@ -306,17 +320,27 @@ static int nft_dev_forward_path(const struct nft_pktinfo *pkt,
 		if (!tun_dst)
 			return -ENOENT;
 
+		struct flowi tun_fl = {};
+
 		if (tun_path.tun.l3_proto == NFPROTO_IPV6) {
 			tun_ethertype = htons(ETH_P_IPV6);
 			tun_daddr = &tun_path.tun.dst_v6;
+			tun_fl.u.ip6.saddr = tun_path.tun.src_v6;
+			tun_fl.u.ip6.daddr = tun_path.tun.dst_v6;
+			tun_fl.u.ip6.flowi6_proto = tun_path.tun.inner_proto;
+			tun_fl.u.ip6.flowi6_mark = pkt->skb->mark;
 		} else {
 			tun_ethertype = htons(ETH_P_IP);
 			tun_daddr = &tun_path.tun.dst_v4;
+			tun_fl.u.ip4.saddr = tun_path.tun.src_v4.s_addr;
+			tun_fl.u.ip4.daddr = tun_path.tun.dst_v4.s_addr;
+			tun_fl.u.ip4.flowi4_proto = tun_path.tun.inner_proto;
+			tun_fl.u.ip4.flowi4_mark = pkt->skb->mark;
 		}
 
 		if (nft_dev_fill_forward_path(tun_dst, tun_daddr, tun_ethertype,
-					      NULL, ha, &stack) < 0 ||
-		    nft_dev_path_info(&stack, &info, ha, ft) < 0) {
+					      &tun_fl, ha, &stack) < 0 ||
+		    nft_dev_path_info(&stack, &info, ha, ft, skb_prio) < 0) {
 			dst_release(tun_dst);
 			return -ENOENT;
 		}
@@ -330,6 +354,7 @@ static int nft_dev_forward_path(const struct nft_pktinfo *pkt,
 
 		info.tun_dst = tun_dst;
 		info.num_tuns = 1;
+		info.needs_gso_segment = true;
 		info.out_tun.src_v6 = tun_path.tun.src_v6;
 		info.out_tun.dst_v6 = tun_path.tun.dst_v6;
 		info.out_tun.label = tun_path.tun.label;
@@ -351,7 +376,7 @@ static int nft_dev_forward_path(const struct nft_pktinfo *pkt,
 		if (nft_is_valid_ether_device(info.dev) &&
 		    !is_zero_ether_addr(info.h_dest))
 			info.xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
-	} else if (nft_dev_path_info(&stack, &info, ha, ft) < 0) {
+	} else if (nft_dev_path_info(&stack, &info, ha, ft, skb_prio) < 0) {
 		return -ENOENT;
 	}
 
@@ -362,6 +387,7 @@ static int nft_dev_forward_path(const struct nft_pktinfo *pkt,
 	for (i = 0; i < info.num_encaps; i++) {
 		route->tuple[!dir].in.encap[i].id = info.encap[i].id;
 		route->tuple[!dir].in.encap[i].proto = info.encap[i].proto;
+		route->tuple[!dir].in.encap_pcp[i] = info.encap_pcp[i];
 	}
 
 	if (info.num_tuns) {
@@ -449,11 +475,12 @@ int nft_flow_route(const struct nft_pktinfo *pkt, const struct nf_conn *ct,
 	nft_default_forward_path(route, other_dst, !dir);
 
 	if (route->tuple[dir].xmit_type	== FLOW_OFFLOAD_XMIT_NEIGH &&
-	    nft_dev_forward_path(pkt, route, ct, dir, ft) < 0)
+	    nft_dev_forward_path(pkt, route, ct, dir, ft,
+				 pkt->skb->priority) < 0)
 		goto err_dst_release;
 
 	if (route->tuple[!dir].xmit_type == FLOW_OFFLOAD_XMIT_NEIGH &&
-	    nft_dev_forward_path(pkt, route, ct, !dir, ft) < 0)
+	    nft_dev_forward_path(pkt, route, ct, !dir, ft, 0) < 0)
 		goto err_dst_release;
 
 	return 0;

@@ -12,24 +12,28 @@ static unsigned int
 nf_flow_offload_inet_hook(void *priv, struct sk_buff *skb,
 			  const struct nf_hook_state *state)
 {
-	struct vlan_ethhdr *veth;
-	__be16 proto;
+	const struct vlan_hdr *vhdr;
+	__be16 proto = skb->protocol;
+	u32 offset = 0;
+	int encaps = skb_vlan_tag_present(skb) ? 1 : 0;
 
-	switch (skb->protocol) {
-	case htons(ETH_P_8021Q):
-		if (!pskb_may_pull(skb, skb_mac_offset(skb) + sizeof(*veth)))
+	while (encaps < NF_FLOW_TABLE_ENCAP_MAX &&
+	       (proto == htons(ETH_P_8021Q) ||
+		proto == htons(ETH_P_8021AD))) {
+		if (!pskb_may_pull(skb, offset + VLAN_HLEN))
 			return NF_ACCEPT;
 
-		veth = (struct vlan_ethhdr *)skb_mac_header(skb);
-		proto = veth->h_vlan_encapsulated_proto;
-		break;
-	case htons(ETH_P_PPP_SES):
-		if (!nf_flow_pppoe_proto(skb, &proto))
+		vhdr = (const struct vlan_hdr *)(skb_network_header(skb) +
+						 offset);
+		proto = vhdr->h_vlan_encapsulated_proto;
+		offset += VLAN_HLEN;
+		encaps++;
+	}
+
+	if (proto == htons(ETH_P_PPP_SES)) {
+		if (encaps >= NF_FLOW_TABLE_ENCAP_MAX ||
+		    !nf_flow_pppoe_proto_off(skb, offset, &proto))
 			return NF_ACCEPT;
-		break;
-	default:
-		proto = skb->protocol;
-		break;
 	}
 
 	switch (proto) {

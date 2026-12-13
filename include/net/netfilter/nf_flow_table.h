@@ -514,12 +514,13 @@ int nf_flow_rule_route_ipv6(struct net *net, struct flow_offload *flow,
 int nf_flow_table_offload_init(void);
 void nf_flow_table_offload_exit(void);
 
-static inline __be16 __nf_flow_pppoe_proto(const struct sk_buff *skb)
+static inline __be16 __nf_flow_pppoe_proto_off(const struct sk_buff *skb,
+					       u32 offset)
 {
 	__be16 proto;
 
-	proto = *((__be16 *)(skb_mac_header(skb) + ETH_HLEN +
-			     sizeof(struct pppoe_hdr)));
+	proto = *((const __be16 *)(skb_network_header(skb) + offset +
+				   sizeof(struct pppoe_hdr)));
 	switch (proto) {
 	case htons(PPP_IP):
 		return htons(ETH_P_IP);
@@ -530,14 +531,25 @@ static inline __be16 __nf_flow_pppoe_proto(const struct sk_buff *skb)
 	return 0;
 }
 
-static inline bool nf_flow_pppoe_proto(struct sk_buff *skb, __be16 *inner_proto)
+static inline __be16 __nf_flow_pppoe_proto(const struct sk_buff *skb)
 {
-	if (!pskb_may_pull(skb, ETH_HLEN + PPPOE_SES_HLEN))
+	return __nf_flow_pppoe_proto_off(skb, 0);
+}
+
+static inline bool nf_flow_pppoe_proto_off(struct sk_buff *skb, u32 offset,
+					   __be16 *inner_proto)
+{
+	if (!pskb_may_pull(skb, offset + PPPOE_SES_HLEN))
 		return false;
 
-	*inner_proto = __nf_flow_pppoe_proto(skb);
+	*inner_proto = __nf_flow_pppoe_proto_off(skb, offset);
 
-	return true;
+	return *inner_proto != 0;
+}
+
+static inline bool nf_flow_pppoe_proto(struct sk_buff *skb, __be16 *inner_proto)
+{
+	return nf_flow_pppoe_proto_off(skb, 0, inner_proto);
 }
 
 #define NF_FLOW_TABLE_STAT_INC(net, count) __this_cpu_inc((net)->ft.stat->count)
