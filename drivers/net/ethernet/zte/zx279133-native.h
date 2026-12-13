@@ -92,8 +92,14 @@ int zx279133_native_red_buffer_get(struct zx279133_eth *eth, u16 queue,
 				   struct zte_nppt_red_buffer *config);
 int zx279133_native_red_buffer_set(struct zx279133_eth *eth, u16 queue,
 				   const struct zte_nppt_red_buffer *config);
+int zx279133_native_red_limits_get(struct zx279133_eth *eth, u16 queue,
+				   u32 *out_word, u32 *in_word);
+int zx279133_native_red_limits_set(struct zx279133_eth *eth, u16 queue,
+				   u32 out_word, u32 in_word);
 int zx279133_native_red_usage_full_get(struct zx279133_eth *eth, u16 queue,
 				       struct zte_nppt_red_usage_full *usage);
+int zx279133_native_red_output_qlen_get(struct zx279133_eth *eth, u16 queue,
+					u32 *out_qlen);
 
 int zx279133_native_vlan_get(struct zx279133_eth *eth,
 			     u16 vid, struct zte_nppt_vlan_row *row);

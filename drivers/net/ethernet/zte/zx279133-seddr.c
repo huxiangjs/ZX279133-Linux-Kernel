@@ -216,10 +216,10 @@ static void zx279133_seddr_telemetry_work(struct work_struct *work)
 						seddr_telemetry_work);
 	struct zte_seddr_sqm_telemetry snap = {};
 	struct zte_seddr_sqm_telemetry __iomem *out;
-	u64 ul_bytes = 0, dl_bytes = 0;
+	u64 ul_bytes = 0, dl_bytes = 0, sample_ns;
 	bool hw_ready, sample_red, red_aborted = false;
-	bool has_pon, multi_port, usb_ul_active;
-	u8 pon_mode, primary_xmac;
+	bool has_pon, usb_ul_active;
+	u8 pon_mode, primary_xmac, active_ssch_mask = 0;
 	unsigned int p, q;
 	u32 seq;
 
@@ -271,29 +271,46 @@ static void zx279133_seddr_telemetry_work(struct work_struct *work)
 	}
 	if (eth->ndev) {
 		if (!eth->multi_port_mode ||
-		    test_bit(eth->primary_hw_port, &eth->multi_wan_ports))
+		    test_bit(eth->primary_hw_port, &eth->multi_wan_ports)) {
 			ul_bytes += zx279133_seddr_dev_tx_bytes(eth->ndev);
-		else
+		} else {
 			dl_bytes += zx279133_seddr_dev_tx_bytes(eth->ndev);
+			if ((4U + eth->primary_xmac_index) <= 5U &&
+			    (eth->zx201_tagging ?
+			     netif_running(eth->ndev) :
+			     (netif_running(eth->ndev) &&
+			      READ_ONCE(eth->primary_link_up))))
+				active_ssch_mask |=
+					BIT(4U + eth->primary_xmac_index);
+		}
 	}
 
-	if (eth->lan_ndev)
+	if (eth->lan_ndev) {
 		dl_bytes += zx279133_seddr_dev_tx_bytes(eth->lan_ndev);
+		if (netif_running(eth->lan_ndev))
+			active_ssch_mask |= BIT(4);
+	}
 	for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
 		struct net_device *ndev = READ_ONCE(eth->phys_ports[p].ndev);
 
 		if (!ndev)
 			continue;
-		if (test_bit(eth->phys_ports[p].hw_port, &eth->multi_wan_ports))
+		if (test_bit(eth->phys_ports[p].hw_port, &eth->multi_wan_ports)) {
 			ul_bytes += zx279133_seddr_dev_tx_bytes(ndev);
-		else
+		} else {
 			dl_bytes += zx279133_seddr_dev_tx_bytes(ndev);
+			if (eth->phys_ports[p].mac_index <= 5U &&
+			    eth->phys_ports[p].opened &&
+			    eth->phys_ports[p].link_up)
+				active_ssch_mask |=
+					BIT(eth->phys_ports[p].mac_index);
+		}
 	}
+	sample_ns = ktime_get_ns();
 
 	out = eth->se_ddr_mem;
 	hw_ready = eth->hardware_prepared;
 	has_pon = eth->has_pon_port;
-	multi_port = eth->multi_port_mode;
 	usb_ul_active = READ_ONCE(eth->usb.smac0_active) &&
 			zx279133_qos_port_shaped(eth, 0);
 	primary_xmac = eth->primary_xmac_index;
@@ -318,13 +335,11 @@ static void zx279133_seddr_telemetry_work(struct work_struct *work)
 					break;
 				}
 				for (q = 0; q < 8; q++) {
-					struct zte_nppt_red_usage_full u;
-					u32 cur;
+					u32 cur = 0;
 
-					if (zx279133_native_red_usage_full_get(
-						    eth, t * 8U + q, &u))
+					if (zx279133_native_red_output_qlen_get(
+						    eth, t * 8U + q, &cur))
 						continue;
-					cur = u.output_self_raw;
 					snap.usch_red_qlen_sum += cur;
 					if (cur > snap.usch_red_qlen_max)
 						snap.usch_red_qlen_max = cur;
@@ -338,18 +353,16 @@ static void zx279133_seddr_telemetry_work(struct work_struct *work)
 			wan_ssch = 4 + primary_xmac;
 
 			for (q = 0; q < 8; q++) {
-				struct zte_nppt_red_usage_full u;
-				u32 cur;
+				u32 cur = 0;
 
 				if (READ_ONCE(eth->se_ddr_stopping) ||
 				    !READ_ONCE(eth->se_ddr_prepared)) {
 					red_aborted = true;
 					break;
 				}
-				if (zx279133_native_red_usage_full_get(
-					    eth, 320U + wan_ssch * 8U + q, &u))
+				if (zx279133_native_red_output_qlen_get(
+					    eth, 320U + wan_ssch * 8U + q, &cur))
 					continue;
-				cur = u.output_self_raw;
 				snap.usch_red_qlen_sum += cur;
 				if (cur > snap.usch_red_qlen_max)
 					snap.usch_red_qlen_max = cur;
@@ -359,18 +372,16 @@ static void zx279133_seddr_telemetry_work(struct work_struct *work)
 
 		if (!red_aborted && usb_ul_active) {
 			for (q = 0; q < 8; q++) {
-				struct zte_nppt_red_usage_full u;
-				u32 cur;
+				u32 cur = 0;
 
 				if (READ_ONCE(eth->se_ddr_stopping) ||
 				    !READ_ONCE(eth->se_ddr_prepared)) {
 					red_aborted = true;
 					break;
 				}
-				if (zx279133_native_red_usage_full_get(
-					    eth, 320U + q, &u))
+				if (zx279133_native_red_output_qlen_get(
+					    eth, 320U + q, &cur))
 					continue;
-				cur = u.output_self_raw;
 				snap.usch_red_qlen_sum += cur;
 				if (cur > snap.usch_red_qlen_max)
 					snap.usch_red_qlen_max = cur;
@@ -384,7 +395,7 @@ static void zx279133_seddr_telemetry_work(struct work_struct *work)
 		for (p = 0; !red_aborted && p <= 5; p++) {
 			if (p == wan_ssch || (usb_ul_active && p == 0))
 				continue;
-			if (!multi_port && p != 4)
+			if (!(active_ssch_mask & BIT(p)))
 				continue;
 			if (READ_ONCE(eth->se_ddr_stopping) ||
 			    !READ_ONCE(eth->se_ddr_prepared)) {
@@ -392,13 +403,11 @@ static void zx279133_seddr_telemetry_work(struct work_struct *work)
 				break;
 			}
 			for (q = 0; q < 8; q++) {
-				struct zte_nppt_red_usage_full u;
-				u32 cur;
+				u32 cur = 0;
 
-				if (zx279133_native_red_usage_full_get(
-					    eth, 320U + p * 8U + q, &u))
+				if (zx279133_native_red_output_qlen_get(
+					    eth, 320U + p * 8U + q, &cur))
 					continue;
-				cur = u.output_self_raw;
 				snap.ssch_red_qlen_sum += cur;
 				if (cur > snap.ssch_red_qlen_max)
 					snap.ssch_red_qlen_max = cur;
@@ -416,7 +425,7 @@ static void zx279133_seddr_telemetry_work(struct work_struct *work)
 	snap.magic = ZTE_SEDDR_TELEMETRY_MAGIC;
 	snap.version = ZTE_SEDDR_TELEMETRY_VERSION;
 	snap.flags = hw_ready ? 1U : 0U;
-	snap.mono_ns = ktime_get_ns();
+	snap.mono_ns = sample_ns;
 	snap.ul_tx_bytes = ul_bytes;
 	snap.dl_tx_bytes = dl_bytes;
 	snap.plcr_active_buckets = READ_ONCE(eth->seddr_plcr_active);

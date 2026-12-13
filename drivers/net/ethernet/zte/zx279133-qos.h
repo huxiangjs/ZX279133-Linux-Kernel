@@ -20,7 +20,10 @@ struct zx279133_shaper_policy {
 	struct zte_nppt_ssch_shaper original;
 	struct zte_nppt_shaper_request request;
 	struct zte_nppt_red_buffer red_original[8];
+	u32 red_out_original[8];
+	u32 red_in_original[8];
 	bool red_saved;
+	bool red_limits_saved;
 	bool red_tcont0;
 };
 
@@ -159,6 +162,90 @@ static inline u32 zx279133_skb_tuple_hash(const struct sk_buff *skb)
 	return jhash(skb->data, min_t(unsigned int, hlen, ETH_HLEN), 0x53514d31U);
 }
 
+static inline bool zx279133_skb_is_ctrl_prio0(const struct sk_buff *skb)
+{
+	unsigned int hlen, off = ETH_HLEN;
+	__be16 proto;
+	int v;
+
+	if (!skb)
+		return false;
+	hlen = skb_headlen(skb);
+	if (hlen < ETH_HLEN)
+		return false;
+
+	proto = ((const struct ethhdr *)skb->data)->h_proto;
+	for (v = 0; v < 2; v++) {
+		if (proto != htons(ETH_P_8021Q) && proto != htons(ETH_P_8021AD))
+			break;
+		if (hlen < off + VLAN_HLEN)
+			return false;
+		proto = get_unaligned((const __be16 *)(skb->data + off + 2U));
+		off += VLAN_HLEN;
+	}
+
+	if (proto == htons(ETH_P_ARP) || proto == htons(ETH_P_PPP_DISC) ||
+	    proto == htons(ETH_P_PAE) || proto == htons(ETH_P_SLOW))
+		return true;
+
+	if (proto == htons(ETH_P_PPP_SES)) {
+		__be16 ppp_proto;
+
+		if (hlen < off + 8U)
+			return false;
+		ppp_proto = get_unaligned((const __be16 *)(skb->data + off + 6U));
+		if (ntohs(ppp_proto) & 0x8000U)
+			return true;
+		if (ppp_proto == htons(0x0021U))
+			proto = htons(ETH_P_IP);
+		else if (ppp_proto == htons(0x0057U))
+			proto = htons(ETH_P_IPV6);
+		else
+			return false;
+		off += 8U;
+	}
+
+	if (skb->len > off + 192U)
+		return false;
+
+	if (proto == htons(ETH_P_IP) && hlen >= off + sizeof(struct iphdr)) {
+		const struct iphdr *iph = (const struct iphdr *)(skb->data + off);
+		unsigned int ihl = (unsigned int)iph->ihl * 4U;
+
+		if (iph->protocol == IPPROTO_ICMP)
+			return true;
+		if (iph->protocol == IPPROTO_UDP && ihl >= sizeof(*iph) &&
+		    hlen >= off + ihl + 4U) {
+			__be16 sport = get_unaligned((const __be16 *)(skb->data + off + ihl));
+			__be16 dport = get_unaligned((const __be16 *)(skb->data + off + ihl + 2U));
+
+			if (sport == htons(53) || dport == htons(53) ||
+			    sport == htons(123) || dport == htons(123))
+				return true;
+		}
+		return false;
+	}
+
+	if (proto == htons(ETH_P_IPV6) && hlen >= off + sizeof(struct ipv6hdr)) {
+		const struct ipv6hdr *ip6h = (const struct ipv6hdr *)(skb->data + off);
+
+		if (ip6h->nexthdr == IPPROTO_ICMPV6)
+			return true;
+		if (ip6h->nexthdr == IPPROTO_UDP &&
+		    hlen >= off + sizeof(*ip6h) + 4U) {
+			__be16 sport = get_unaligned((const __be16 *)(skb->data + off + sizeof(*ip6h)));
+			__be16 dport = get_unaligned((const __be16 *)(skb->data + off + sizeof(*ip6h) + 2U));
+
+			if (sport == htons(53) || dport == htons(53) ||
+			    sport == htons(123) || dport == htons(123))
+				return true;
+		}
+		return false;
+	}
+
+	return false;
+}
+
 static inline u8 zx279133_skb_sqm_qid(const struct sk_buff *skb,
 				      u8 pcp, bool pcp_fallback)
 {
@@ -167,6 +254,8 @@ static inline u8 zx279133_skb_sqm_qid(const struct sk_buff *skb,
 	if (zx279133_qos_split_enabled()) {
 		if ((prio & ZX279133_SQM_SKB_PRIO_MASK) == ZX279133_SQM_SKB_PRIO_MAGIC)
 			return (u8)(prio & 7U);
+		if (zx279133_skb_is_ctrl_prio0(skb))
+			return 0U;
 		if (pcp_fallback && pcp != 0U)
 			return pcp & 7U;
 		return zx279133_select_qmask_queue(zx279133_qos_live_qmask(),

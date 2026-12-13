@@ -8,6 +8,7 @@
  *   - BDP-proportional dynamic RED buffer watermarks per shaped port.
  *   - Zero-risk flat-Q0 fallback when experimental_sqm=0.
  */
+#include <linux/bitfield.h>
 #include <linux/capability.h>
 #include <linux/math64.h>
 #include <linux/module.h>
@@ -179,7 +180,9 @@ static int zx279133_qos_slot(struct zx279133_eth *eth, struct net_device *dev)
 		return 0;
 	if (eth->has_pon_port && dev == eth->pon_ndev)
 		return ZX279133_QOS_PORT_PON;
-	if (dev == eth->ndev) {
+	if (dev == eth->ndev ||
+	    (eth->zx201_tagging &&
+	     dev == rcu_access_pointer(eth->companion_lan_ndev))) {
 		u8 ssch = 4 + eth->primary_xmac_index;
 
 		return ssch < ZX279133_QOS_SSCH_PORTS ? ssch : -EOPNOTSUPP;
@@ -201,8 +204,16 @@ static struct net_device *zx279133_qos_slot_ndev(struct zx279133_eth *eth,
 
 	if (slot == ZX279133_QOS_PORT_PON)
 		return eth->has_pon_port ? eth->pon_ndev : NULL;
-	if (slot == 4U + eth->primary_xmac_index && eth->ndev)
-		return eth->ndev;
+	if (slot == 4U + eth->primary_xmac_index) {
+		struct net_device *c_lan =
+			eth->zx201_tagging ?
+			rcu_access_pointer(eth->companion_lan_ndev) : NULL;
+
+		if (c_lan)
+			return c_lan;
+		if (eth->ndev)
+			return eth->ndev;
+	}
 	if (slot == 4U && eth->lan_ndev)
 		return eth->lan_ndev;
 	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++) {
@@ -261,7 +272,8 @@ static void zx279133_qos_red_apply(struct zx279133_eth *eth,
 				   u8 port, u32 rate_kbps)
 {
 	static const u32 target_ms[8] = { 4, 5, 6, 12, 12, 15, 25, 25 };
-	u32 in_max = zx279133_qos_red_in_max(port);
+	static const u32 hard_ms[8] = { 8, 10, 12, 16, 16, 18, 25, 30 };
+	u32 in_max_cap = zx279133_qos_red_in_max(port);
 	unsigned int q;
 
 	if (!eth->red_prepared)
@@ -278,20 +290,87 @@ static void zx279133_qos_red_apply(struct zx279133_eth *eth,
 		}
 		policy->red_saved = true;
 	}
+	if (!policy->red_limits_saved) {
+		bool ok = true;
+
+		for (q = 0; q < 8; q++) {
+			u16 rqid = (port == ZX279133_QOS_PORT_PON) ?
+				   (16U + q) : (320U + port * 8U + q);
+
+			if (zx279133_native_red_limits_get(
+				    eth, rqid,
+				    &policy->red_out_original[q],
+				    &policy->red_in_original[q])) {
+				ok = false;
+				break;
+			}
+		}
+		policy->red_limits_saved = ok;
+	}
 
 	for (q = 0; q < 8; q++) {
 		struct zte_nppt_red_buffer cfg = policy->red_original[q];
 		u64 bdp_bytes = div_u64((u64)rate_kbps * target_ms[q], 8U);
 		u64 raw_blocks = div_u64(bdp_bytes + 255U, 256U);
-		u32 max_blocks = min_t(u32, cfg.max_space ?: 0x0e00U, in_max);
+		u32 max_blocks = min_t(u32, cfg.max_space ?: 0x0e00U, in_max_cap);
 		u32 min_blocks = min_t(u32, 64U, max_blocks);
 		u32 blocks = (u32)clamp_t(u64, raw_blocks, min_blocks, max_blocks);
+		u32 new_out = policy->red_out_original[q];
+		u32 new_in = policy->red_in_original[q];
 
 		cfg.green_th0 = clamp_t(u32, (blocks * 3U) / 4U,
 					min_t(u32, 32U, blocks), blocks);
 		cfg.green_th1 = blocks;
 		cfg.yellow_th0 = cfg.green_th0;
 		cfg.yellow_th1 = cfg.green_th1;
+
+		/*
+		 * RED_CFG BIT(0) (WRED probabilistic drop) stays disabled to
+		 * match OEM baseline across unshaped/WOE/CPU queues, so silicon
+		 * enforces per-queue hard ceilings in RAM 0 (DDR BMU 1-pkt
+		 * buffers) + RAM 2 (256 B SRAM cells). Scale both proportionally
+		 * to BDP so low uplink rates stay in the ~16 ms range instead of
+		 * buffering the OEM 5 MB (3072 DDR pkts + 2100 SRAM cells).
+		 */
+		if (policy->red_limits_saved) {
+			u32 orig_out = policy->red_out_original[q];
+			u32 orig_in = policy->red_in_original[q];
+			u32 orig_out_guard = orig_out & GENMASK(11, 0);
+			u32 orig_out_max = FIELD_GET(GENMASK(27, 12), orig_out);
+			u32 orig_in_guard = orig_in & GENMASK(13, 0);
+			u32 orig_in_max = FIELD_GET(GENMASK(27, 14), orig_in);
+			u64 hard_bytes = div_u64((u64)rate_kbps * hard_ms[q], 8U);
+			u32 q_in_max = orig_in_max;
+			u32 q_in_guard = orig_in_guard;
+			u32 q_out_max = orig_out_max;
+			u32 q_out_guard = orig_out_guard;
+
+			if (orig_in_max) {
+				u64 sram_cells = div_u64((hard_bytes / 4U) + 255U, 256U);
+				u32 min_in = min_t(u32, 16U, orig_in_max);
+
+				q_in_max = (u32)clamp_t(u64, sram_cells, min_in, orig_in_max);
+				q_in_guard = min_t(u32, orig_in_guard,
+						   max_t(u32, q_in_max / 2U, 1U));
+			}
+			if (orig_out_max) {
+				u64 sram_used = (u64)q_in_max * 256U;
+				u64 ddr_bytes = hard_bytes > sram_used ?
+						hard_bytes - sram_used : 0;
+				u64 ddr_pkts = div_u64(ddr_bytes + 1499U, 1500U);
+				u32 min_out = min_t(u32, 12U, orig_out_max);
+
+				q_out_max = (u32)clamp_t(u64, ddr_pkts, min_out, orig_out_max);
+				q_out_guard = min_t(u32, orig_out_guard,
+						    max_t(u32, q_out_max / 2U, 1U));
+			}
+			new_out = (orig_out & ~GENMASK(27, 0)) |
+				  (q_out_guard & GENMASK(11, 0)) |
+				  FIELD_PREP(GENMASK(27, 12), q_out_max);
+			new_in = (orig_in & ~GENMASK(27, 0)) |
+				 (q_in_guard & GENMASK(13, 0)) |
+				 FIELD_PREP(GENMASK(27, 14), q_in_max);
+		}
 
 		if (port == ZX279133_QOS_PORT_PON) {
 			bool is_epon = zx279133_qos_is_epon(eth);
@@ -303,16 +382,26 @@ static void zx279133_qos_red_apply(struct zx279133_eth *eth,
 			 *  - EPON/10G-EPON: odd T-CONTs (esp. T-CONT 1 Q0 = OAM Q8)
 			 *  - GPON/XG(S)-PON: T-CONT 0 (OMCI)
 			 */
-			for (t = 0; t <= 15; t++) {
+			for (t = 0; t < ZX279133_USCH_TCONT_COUNT; t++) {
 				bool data = is_epon ? ((t & 1U) == 0U) : (t >= 1U);
+				u16 rqid = t * 8U + q;
 
 				(void)zx279133_native_red_buffer_set(
-					eth, t * 8U + q,
+					eth, rqid,
 					data ? &cfg : &policy->red_original[q]);
+				if (policy->red_limits_saved)
+					(void)zx279133_native_red_limits_set(
+						eth, rqid,
+						data ? new_out : policy->red_out_original[q],
+						data ? new_in : policy->red_in_original[q]);
 			}
 		} else if (port < ZX279133_QOS_SSCH_PORTS) {
-			(void)zx279133_native_red_buffer_set(
-				eth, 320U + port * 8U + q, &cfg);
+			u16 rqid = 320U + port * 8U + q;
+
+			(void)zx279133_native_red_buffer_set(eth, rqid, &cfg);
+			if (policy->red_limits_saved)
+				(void)zx279133_native_red_limits_set(
+					eth, rqid, new_out, new_in);
 		}
 	}
 }
@@ -327,14 +416,27 @@ static void zx279133_qos_red_restore(struct zx279133_eth *eth,
 		return;
 	for (q = 0; q < 8; q++) {
 		if (port == ZX279133_QOS_PORT_PON) {
-			for (t = 0; t <= 15; t++)
+			for (t = 0; t < ZX279133_USCH_TCONT_COUNT; t++) {
+				u16 rqid = t * 8U + q;
+
 				(void)zx279133_native_red_buffer_set(
-					eth, t * 8U + q,
-					&policy->red_original[q]);
+					eth, rqid, &policy->red_original[q]);
+				if (policy->red_limits_saved)
+					(void)zx279133_native_red_limits_set(
+						eth, rqid,
+						policy->red_out_original[q],
+						policy->red_in_original[q]);
+			}
 		} else if (port < ZX279133_QOS_SSCH_PORTS) {
+			u16 rqid = 320U + port * 8U + q;
+
 			(void)zx279133_native_red_buffer_set(
-				eth, 320U + port * 8U + q,
-				&policy->red_original[q]);
+				eth, rqid, &policy->red_original[q]);
+			if (policy->red_limits_saved)
+				(void)zx279133_native_red_limits_set(
+					eth, rqid,
+					policy->red_out_original[q],
+					policy->red_in_original[q]);
 		}
 	}
 	policy->red_tcont0 = false;
@@ -430,10 +532,18 @@ static int zx279133_qos_plan(struct zx279133_eth *eth, u8 port,
 			clock = clk_get_rate(eth->clocks[i].clk);
 	if (!clock || clock > U32_MAX)
 		return -ERANGE;
-	clock = div64_u64(clock * ZX279133_SSCH_RATE_CLOCK_NUM,
-			  ZX279133_SSCH_RATE_CLOCK_DEN);
-	if (!clock)
-		return -ERANGE;
+	/*
+	 * Ethernet SSCH (ports 0..5) was empirically calibrated on SR1010 at
+	 * 0.768 * woe1-wclk (320 MHz at 416.667 MHz NPPT wclk). PON USCH ticks
+	 * directly at raw woe1-wclk; applying 768/1000 to USCH inflates fill by
+	 * 1000/768 (+30.2%).
+	 */
+	if (port != ZX279133_QOS_PORT_PON) {
+		clock = div64_u64(clock * ZX279133_SSCH_RATE_CLOCK_NUM,
+				  ZX279133_SSCH_RATE_CLOCK_DEN);
+		if (!clock)
+			return -ERANGE;
+	}
 
 	if (port == ZX279133_QOS_PORT_PON)
 		ret = zx279133_native_usch_global_get(eth, &global);

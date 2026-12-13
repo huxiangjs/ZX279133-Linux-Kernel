@@ -137,6 +137,77 @@ out:
 	return ret;
 }
 
+static int zx279133_red_word_io(struct zx279133_eth *eth, u8 ram, u16 queue,
+				u32 *word, bool write)
+{
+	u32 gate, val;
+	int ret;
+
+	gate = zx279133_nppt_gate_get(eth, ZX279133_RED_AUTO_GATE_BIT);
+	ret = readl_poll_timeout_atomic(eth->base + ZX279133_RED_IND_DONE, val,
+					val & ZX279133_RED_IND_DONE_BIT, 1, 1000);
+	if (ret)
+		goto restore_gate;
+	writel(FIELD_PREP(ZX279133_RED_IND_RAM_ID_MASK, ram) | queue |
+	       (write ? 0 : BIT(27)), eth->base + ZX279133_RED_IND_CMD);
+	if (write)
+		writel(*word, eth->base + ZX279133_RED_IND_DATA);
+	ret = readl_poll_timeout_atomic(eth->base + ZX279133_RED_IND_DONE, val,
+					val & ZX279133_RED_IND_DONE_BIT, 1, 1000);
+	if (!ret && !write)
+		*word = readl(eth->base + ZX279133_RED_IND_DATA);
+restore_gate:
+	zx279133_nppt_gate_put(eth, gate);
+	return ret;
+}
+
+int zx279133_native_red_limits_get(struct zx279133_eth *eth, u16 queue,
+				   u32 *out_word, u32 *in_word)
+{
+	u32 out_val = 0, in_val = 0;
+	int ret;
+
+	if (!out_word || !in_word || queue >= ZTE_NPPT_RED_QUEUES)
+		return -EINVAL;
+	mutex_lock(&eth->np_ind_lock);
+	ret = zx279133_red_word_io(eth, 0, queue, &out_val, false);
+	if (!ret)
+		ret = zx279133_red_word_io(eth, 2, queue, &in_val, false);
+	mutex_unlock(&eth->np_ind_lock);
+	if (!ret) {
+		*out_word = out_val;
+		*in_word = in_val;
+	}
+	return ret;
+}
+
+int zx279133_native_red_limits_set(struct zx279133_eth *eth, u16 queue,
+				   u32 out_word, u32 in_word)
+{
+	u32 cur_out = 0, cur_in = 0;
+	int ret;
+
+	if (queue >= ZTE_NPPT_RED_QUEUES)
+		return -EINVAL;
+	mutex_lock(&eth->np_ind_lock);
+	ret = zx279133_red_word_io(eth, 0, queue, &cur_out, false);
+	if (ret)
+		goto out;
+	if (cur_out != out_word) {
+		ret = zx279133_red_word_io(eth, 0, queue, &out_word, true);
+		if (ret)
+			goto out;
+	}
+	ret = zx279133_red_word_io(eth, 2, queue, &cur_in, false);
+	if (ret)
+		goto out;
+	if (cur_in != in_word)
+		ret = zx279133_red_word_io(eth, 2, queue, &in_word, true);
+out:
+	mutex_unlock(&eth->np_ind_lock);
+	return ret;
+}
+
 int zx279133_native_red_usage_full_get(struct zx279133_eth *eth, u16 queue,
 				       struct zte_nppt_red_usage_full *usage)
 {
@@ -164,6 +235,23 @@ int zx279133_native_red_usage_full_get(struct zx279133_eth *eth, u16 queue,
 	}
 out:
 	mutex_unlock(&eth->np_ind_lock);
+	return ret;
+}
+
+int zx279133_native_red_output_qlen_get(struct zx279133_eth *eth, u16 queue,
+					u32 *out_qlen)
+{
+	u32 word = 0;
+	int ret;
+
+	if (!out_qlen || queue >= ZTE_NPPT_RED_QUEUES)
+		return -EINVAL;
+	mutex_lock(&eth->np_ind_lock);
+	ret = zx279133_red_word_io(eth, 1, queue, &word, false);
+	mutex_unlock(&eth->np_ind_lock);
+	if (!ret)
+		*out_qlen = (word & GENMASK(11, 0)) +
+			    FIELD_GET(GENMASK(27, 12), word);
 	return ret;
 }
 
@@ -533,6 +621,22 @@ void zx279133_native_ssch_disable(struct zx279133_eth *eth, u8 port, u8 queue)
 	u32 reg, bit;
 
 	if (queue == ZTE_NPPT_SHAPER_PORT) {
+		if (eth->zx201_tagging &&
+		    port == 4U + eth->primary_xmac_index) {
+			u32 comp_fill = zx279133_ssch_companion_fill(eth);
+
+			if (comp_fill < 0x1fffffffU) {
+				struct zte_nppt_ssch_shaper comp = {
+					.fill = comp_fill,
+					.cap = 2560U,
+					.enabled = true,
+				};
+
+				(void)zx279133_native_ssch_exact_set(
+					eth, port, ZTE_NPPT_SHAPER_PORT, &comp);
+				return;
+			}
+		}
 		reg = ZX279133_SSCH_CFG;
 		bit = BIT(port + 2);
 	} else {
@@ -978,6 +1082,7 @@ int zx279133_native_usch_exact_set(struct zx279133_eth *eth, u8 queue,
 			if (ret)
 				return ret;
 		}
+		mutex_lock(&eth->np_ind_lock);
 		cfg = readl(eth->base + ZX279133_USCH_CFG);
 		cfg &= ~(ZX279133_USCH_PON_SHARP_EN |
 			 ZX279133_USCH_QUESCH_SHARP_EN);
@@ -987,6 +1092,7 @@ int zx279133_native_usch_exact_set(struct zx279133_eth *eth, u8 queue,
 		else
 			cfg &= ~ZX279133_USCH_TCONT_SHARP_EN;
 		writel(cfg, eth->base + ZX279133_USCH_CFG);
+		mutex_unlock(&eth->np_ind_lock);
 		return 0;
 	}
 
@@ -1025,6 +1131,7 @@ int zx279133_native_usch_exact_set(struct zx279133_eth *eth, u8 queue,
 			}
 		}
 	}
+	mutex_lock(&eth->np_ind_lock);
 	cfg = readl(eth->base + ZX279133_USCH_CFG);
 	cfg &= ~(ZX279133_USCH_PON_SHARP_EN | ZX279133_USCH_QUESCH_SHARP_EN);
 	cfg |= ZX279133_USCH_FLAT_CFG_MASK;
@@ -1033,6 +1140,7 @@ int zx279133_native_usch_exact_set(struct zx279133_eth *eth, u8 queue,
 	else
 		cfg &= ~ZX279133_USCH_PQ_SHARP_EN;
 	writel(cfg, eth->base + ZX279133_USCH_CFG);
+	mutex_unlock(&eth->np_ind_lock);
 	return 0;
 }
 
