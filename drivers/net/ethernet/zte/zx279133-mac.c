@@ -80,6 +80,7 @@ void zx279133_xmac_set_enabled(struct zx279133_eth *eth, bool enabled)
  */
 #define ZX279133_XPCS_VR_MII_DIG_CTRL1	0x8000
 #define ZX279133_XPCS_VR_MII_AN_CTRL	0x8001
+#define ZX279133_XPCS_VR_MII_AN_INTR_STS 0x8002
 #define ZX279133_XPCS_VR_MII_LINK_TIMER	0x800a
 #define ZX279133_XPCS_VR_XS_PCS_DIG_CTRL1 0x8000
 #define ZX279133_XPCS_VR_XS_PCS_XAUI_CTRL 0x8004
@@ -325,9 +326,37 @@ static int zx279133_xpcs_sgmii_quirk(struct zx279133_eth *eth)
 
 static int zx279133_xpcs_2500basex_quirk(struct zx279133_eth *eth)
 {
+	int val;
 	int ret;
 
 	ret = zx279133_xpcs_init(eth);
+	if (ret)
+		return ret;
+
+	/*
+	 * Vendor xpcs_prepare_for_switch_mode() -> xpcs_exit_sgmii_mode():
+	 * clear any previous SGMII or xpcs_config_2500basex() 2G5_EN state
+	 * before programming PCS type 0xe and pulsing PMA low power.
+	 */
+	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2, MII_BMCR,
+				   BMCR_ANENABLE, 0);
+	if (ret)
+		return ret;
+	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2,
+				   ZX279133_XPCS_VR_MII_AN_CTRL,
+				   ZX279133_XPCS_AN_INTR_EN |
+				   ZX279133_XPCS_SGMII_LINK_STS, 0);
+	if (ret)
+		return ret;
+	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2,
+				   ZX279133_XPCS_VR_MII_DIG_CTRL1,
+				   ZX279133_XPCS_MAC_AUTO_SW |
+				   ZX279133_XPCS_2G5_EN, 0);
+	if (ret)
+		return ret;
+	ret = zx279133_xpcs_modify(eth, MDIO_MMD_PCS,
+				   ZX279133_XPCS_VR_XS_PCS_DIG_CTRL1,
+				   ZX279133_XPCS_2G5_EN, 0);
 	if (ret)
 		return ret;
 
@@ -345,7 +374,7 @@ static int zx279133_xpcs_2500basex_quirk(struct zx279133_eth *eth)
 		return ret;
 	ret = zx279133_xpcs_modify(eth, MDIO_MMD_PMAPMD, MII_BMCR,
 				   ZX279133_XPCS_LOW_POWER,
-				  ZX279133_XPCS_LOW_POWER);
+				   ZX279133_XPCS_LOW_POWER);
 	if (ret)
 		return ret;
 	usleep_range(859, 959);
@@ -354,26 +383,35 @@ static int zx279133_xpcs_2500basex_quirk(struct zx279133_eth *eth)
 	if (ret)
 		return ret;
 
+	read_poll_timeout(zx279133_xpcs_read, val,
+			  val < 0 ||
+			  FIELD_GET(ZX279133_XPCS_PSEQ_MASK, val) ==
+			  ZX279133_XPCS_PSEQ_IDLE,
+			  859, 20000, false, eth, MDIO_MMD_PCS,
+			  ZX279133_XPCS_VR_XS_PCS_DIG_STS);
+	if (val < 0)
+		return val;
+
 	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2, MII_BMCR,
 				   BMCR_ANENABLE | BMCR_SPEED1000 | BMCR_SPEED100 |
-				  BMCR_FULLDPLX,
-				  BMCR_SPEED1000 | BMCR_FULLDPLX);
+				   BMCR_FULLDPLX,
+				   BMCR_SPEED1000 | BMCR_FULLDPLX);
 	if (ret)
 		return ret;
 	ret = zx279133_xpcs_modify(eth, MDIO_MMD_VEND2,
 				   ZX279133_XPCS_VR_MII_DIG_CTRL1,
-				  ZX279133_XPCS_MAC_AUTO_SW |
-				  ZX279133_XPCS_2G5_EN | BIT(13), BIT(13));
+				   ZX279133_XPCS_MAC_AUTO_SW |
+				   ZX279133_XPCS_2G5_EN | BIT(13), BIT(13));
 	if (ret)
 		return ret;
 
 	return zx279133_xpcs_modify(eth, MDIO_MMD_VEND2,
-				      ZX279133_XPCS_VR_MII_AN_CTRL,
-				      ZX279133_XPCS_AN_INTR_EN |
-				      ZX279133_XPCS_SGMII_LINK_STS |
-				      ZX279133_XPCS_PCS_MODE_MASK,
-				      eth->is_zx279132 ? 0 :
-				      FIELD_PREP(ZX279133_XPCS_PCS_MODE_MASK, 2));
+				    ZX279133_XPCS_VR_MII_AN_CTRL,
+				    ZX279133_XPCS_AN_INTR_EN |
+				    ZX279133_XPCS_SGMII_LINK_STS |
+				    ZX279133_XPCS_PCS_MODE_MASK,
+				    eth->is_zx279132 ? 0 :
+				    FIELD_PREP(ZX279133_XPCS_PCS_MODE_MASK, 2));
 }
 
 int zx279133_xpcs_set_bypass(struct zx279133_eth *eth, bool enabled)
@@ -605,12 +643,27 @@ static int zx279133_xmac_post_uni_rearm(struct zx279133_eth *eth,
 		 * 2500BASE-X -> SGMII). Re-arm Uni SerDes here once after a
 		 * mode switch to match the OEM silicon ordering.
 		 */
-		if (!eth->serdes_rearm_needed || eth->primary_xmac_index != 0 ||
-		    eth->zx201_tagging)
+		if (eth->primary_xmac_index != 0 || eth->zx201_tagging)
 			return 0;
 
+		/*
+		 * Even without a SerDes interface mode switch (e.g. cold boot
+		 * or PHY LPOWER down->up where the peer turned its SerDes off
+		 * and back on), verify NPPT_GLB_LINK_STATUS (0x84 BIT(0)) per
+		 * OEM plat_132.ko:phy_rlt8226_check. Take the zero-bounce fast
+		 * path when XPCS0 is already linked; otherwise fall through and
+		 * re-arm Uni-SerDes to recover RX/TX sync.
+		 */
+		if (!eth->serdes_rearm_needed) {
+			readl_poll_timeout(eth->base + 0x84, xmac_link,
+					   xmac_link & BIT(eth->primary_xmac_index),
+					   1000, 20000);
+			if (xmac_link & BIT(eth->primary_xmac_index))
+				return 0;
+		}
+
 		usleep_range(2000, 2500);
-		link_timeout_us = 50000;
+		link_timeout_us = 200000;
 	}
 
 	if (eth->serdes_powered) {
@@ -631,9 +684,23 @@ static int zx279133_xmac_post_uni_rearm(struct zx279133_eth *eth,
 	readl_poll_timeout(eth->base + 0x84, xmac_link,
 			   xmac_link & BIT(eth->primary_xmac_index),
 			   1000, link_timeout_us);
-	dev_dbg(eth->dev, "%s XMAC%u %s post-uni link=%#x\n",
-		eth->is_zx279132 ? "ZX279132" : "ZX279133",
-		eth->primary_xmac_index, mode, xmac_link);
+	if (!eth->is_zx279132 && !(xmac_link & BIT(eth->primary_xmac_index))) {
+		dev_warn(eth->dev,
+			 "XMAC%u %s XPCS link down after Uni-SerDes rearm (0x84=%#x vend2 bmcr=%#x bmsr=%#x dig1=%#x an_ctrl=%#x an_sts=%#x)\n",
+			 eth->primary_xmac_index, mode, xmac_link,
+			 zx279133_xpcs_read(eth, MDIO_MMD_VEND2, MII_BMCR),
+			 zx279133_xpcs_read(eth, MDIO_MMD_VEND2, MII_BMSR),
+			 zx279133_xpcs_read(eth, MDIO_MMD_VEND2,
+					    ZX279133_XPCS_VR_MII_DIG_CTRL1),
+			 zx279133_xpcs_read(eth, MDIO_MMD_VEND2,
+					    ZX279133_XPCS_VR_MII_AN_CTRL),
+			 zx279133_xpcs_read(eth, MDIO_MMD_VEND2,
+					    ZX279133_XPCS_VR_MII_AN_INTR_STS));
+	} else {
+		dev_dbg(eth->dev, "%s XMAC%u %s post-uni link=%#x\n",
+			eth->is_zx279132 ? "ZX279132" : "ZX279133",
+			eth->primary_xmac_index, mode, xmac_link);
+	}
 	return 0;
 }
 

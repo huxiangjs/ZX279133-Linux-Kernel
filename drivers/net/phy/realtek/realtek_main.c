@@ -156,6 +156,7 @@
 #define RTL822X_VND1_SERDES_CTRL3_MODE_MASK		GENMASK(5, 0)
 #define RTL822X_VND1_SERDES_CTRL3_MODE_SGMII			0x02
 #define RTL822X_VND1_SERDES_CTRL3_MODE_2500BASEX		0x16
+#define RTL822X_VND1_SERDES_CTRL3_MODE_OFF			0x1f
 
 #define RTL822X_VND1_SERDES_CMD			0x7587
 #define  RTL822X_VND1_SERDES_CMD_WRITE		BIT(1)
@@ -2102,6 +2103,8 @@ static int rtl822x_config_init(struct phy_device *phydev)
 	return rtl822x_set_serdes_option_mode(phydev, true);
 }
 
+static int rtl822x_config_inband(struct phy_device *phydev, unsigned int modes);
+
 static int rtl822xb_zte_arm_serdes(struct phy_device *phydev, u16 serdes_mode,
 				   bool force)
 {
@@ -2118,14 +2121,15 @@ static int rtl822xb_zte_arm_serdes(struct phy_device *phydev, u16 serdes_mode,
 
 	ctrl3_mode = ctrl3 & RTL822X_VND1_SERDES_CTRL3_MODE_MASK;
 	ctrl3_ok = ctrl3_mode == RTL822X_VND1_SERDES_CTRL3_MODE_2500BASEX ||
+		   ctrl3_mode == RTL822X_VND1_SERDES_CTRL3_MODE_OFF ||
 		   (serdes_mode == RTL822X_VND1_SERDES_OPTION_MODE_2500BASEX_SGMII &&
 		    ctrl3_mode == RTL822X_VND1_SERDES_CTRL3_MODE_SGMII);
 
 	/*
-	 * Skip the loopback-latch handshake only when the SerDes option did not
-	 * change, 30.0x75b5[3:0] is already armed (8), and 30.0x7580 is already
-	 * in an active mode valid for serdes_mode (catching HiSGMII 0x12 and
-	 * uninitialized/off states per OEM phy_rlt8226_init_check).
+	 * Skip the loopback-latch handshake when the SerDes option did not
+	 * change, 30.0x75b5[3:0] is already armed (8), and 30.0x7580 is either
+	 * in a valid mode for serdes_mode or 0x1f (normal SerDes-off state when
+	 * copper is down; OEM phy_rlt8226_init_check only flags HiSGMII 0x12).
 	 */
 	if (!force && (dly & 0x000f) == 0x0008 && ctrl3_ok)
 		return 0;
@@ -2141,9 +2145,18 @@ static int rtl822xb_zte_arm_serdes(struct phy_device *phydev, u16 serdes_mode,
 	if (ret < 0)
 		return ret;
 
-	/* Poll PHY hold status (31.0xa434 BIT(2)) up to 2s; always release hold. */
-	ret = phy_read_mmd_poll_timeout(phydev, MDIO_MMD_VEND2, 0xa434, val,
-					val & BIT(2), 10000, 2000000, false);
+	/*
+	 * Poll PHY hold status (31.0xa434 BIT(2)) briefly; always release hold.
+	 * Use read_poll_timeout() directly so an idle copper link does not log
+	 * a spurious error via phy_read_mmd_poll_timeout() (OEM
+	 * phy_rlt8226_serdes_setting_flow toggles BIT(14) without aborting).
+	 */
+	ret = read_poll_timeout(phy_read_mmd, val,
+				val < 0 || (val & BIT(2)),
+				10000, 200000, false,
+				phydev, MDIO_MMD_VEND2, 0xa434);
+	if (val < 0)
+		ret = val;
 
 	hold_ret = phy_modify_mmd(phydev, MDIO_MMD_VEND2, 0xa400, BIT(14), 0);
 	if (hold_ret < 0)
@@ -2177,13 +2190,35 @@ static int rtl822xb_zte_arm_serdes(struct phy_device *phydev, u16 serdes_mode,
 
 static int rtl822xb_config_init(struct phy_device *phydev)
 {
+	bool is_zte = of_machine_is_compatible("zte,zx279132") ||
+		      of_machine_is_compatible("zte,zx279133");
 	int old_opt = -EINVAL;
 	int ret;
 
-	if (of_machine_is_compatible("zte,zx279132") ||
-	    of_machine_is_compatible("zte,zx279133"))
+	/*
+	 * phy_attach_direct() calls phy_init_hw() before phy_resume(). After a
+	 * link down (genphy_c45_pma_suspend), PMAPMD MDIO_CTRL1_LPOWER is still
+	 * set here, which drops Gen2 SerDes tuning writes (0x6a04/0x6f10/0x6f11)
+	 * and keeps 30.0x7580 in 0x941f. Wake the C45 PMA before programming
+	 * SerDes registers so tuning sticks and phy_resume() becomes a no-op.
+	 */
+	if (is_zte) {
+		if (phydev->is_c45) {
+			int ctrl1 = phy_read_mmd(phydev, MDIO_MMD_PMAPMD,
+						 MDIO_CTRL1);
+
+			if (ctrl1 < 0)
+				return ctrl1;
+			if (ctrl1 & MDIO_CTRL1_LPOWER) {
+				ret = genphy_c45_pma_resume(phydev);
+				if (ret < 0)
+					return ret;
+				msleep(20);
+			}
+		}
 		old_opt = phy_read_mmd(phydev, MDIO_MMD_VEND1,
 				       RTL822X_VND1_SERDES_OPTION);
+	}
 
 	ret = rtl822x_set_serdes_option_mode(phydev, false);
 	if (ret < 0)
@@ -2197,8 +2232,7 @@ static int rtl822xb_config_init(struct phy_device *phydev)
 	 * Preserve the SerDes option mode chosen above so 2500BASE-X-only
 	 * rate-adapter boards (e.g. G7615AV5 behind ZX279201A) stay intact.
 	 */
-	if ((of_machine_is_compatible("zte,zx279132") ||
-	     of_machine_is_compatible("zte,zx279133")) &&
+	if (is_zte &&
 	    (test_bit(PHY_INTERFACE_MODE_2500BASEX, phydev->possible_interfaces) ||
 	     test_bit(PHY_INTERFACE_MODE_SGMII, phydev->possible_interfaces))) {
 		int new_opt = phy_read_mmd(phydev, MDIO_MMD_VEND1,
@@ -2216,6 +2250,21 @@ static int rtl822xb_config_init(struct phy_device *phydev)
 		ret = rtl822xb_zte_arm_serdes(phydev, mode, opt_changed);
 		if (ret < 0)
 			return ret;
+
+		if (phydev->interface == PHY_INTERFACE_MODE_2500BASEX) {
+			/*
+			 * rtl822x_inband_caps(2500BASEX) reports only
+			 * LINK_INBAND_DISABLE, so phylink skips
+			 * phy_config_inband() on initial 2500BASE-X bring-up.
+			 * Disable SerDes in-band AN (SDS 0x02=0x71d0) here to
+			 * match XPCS's out-of-band (BMCR_ANENABLE=0) polarity
+			 * before any 2500BASE-X -> SGMII transition.
+			 */
+			ret = rtl822x_config_inband(phydev,
+						    LINK_INBAND_DISABLE);
+			if (ret < 0)
+				return ret;
+		}
 	}
 
 	return 0;
