@@ -11,6 +11,7 @@
 #include <linux/netfilter/nf_conntrack_tuple_common.h>
 #include <net/flow_offload.h>
 #include <net/dst.h>
+#include <net/ip_tunnels.h>
 #include <linux/if_pppox.h>
 #include <linux/ppp_defs.h>
 
@@ -53,6 +54,7 @@ struct nf_flow_match {
 struct nf_flow_rule {
 	struct nf_flow_match	match;
 	struct flow_rule	*rule;
+	struct ip_tunnel_info	tun_info;
 };
 
 struct nf_flowtable_type {
@@ -91,6 +93,7 @@ struct nf_flowtable {
 	struct list_head		list;		/* slowpath parts */
 	const struct nf_flowtable_type	*type;
 	struct delayed_work		gc_work;
+	bool				hw_resync_pending;
 #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
 	u64 clients_polled_ms;
 	bool clients_aggregate_stats;
@@ -136,8 +139,30 @@ struct flow_offload_tunnel {
 		struct in_addr	dst_v4;
 		struct in6_addr	dst_v6;
 	};
-
+	__be32	key;
+	__be16	flags;
+	u8	l3_proto;
 	u8	inner_proto;
+};
+
+struct flow_offload_out_tunnel {
+	union {
+		struct in_addr	src_v4;
+		struct in6_addr	src_v6;
+	};
+	union {
+		struct in_addr	dst_v4;
+		struct in6_addr	dst_v6;
+	};
+	__be32	flow_word;
+	__be32	label;
+	__be32	gre_key;
+	__be16	gre_flags;
+	u8	l3_proto;
+	u8	inner_proto;
+	u8	tos;
+	u8	ttl;
+	u8	active;
 };
 
 struct flow_offload_tuple {
@@ -175,6 +200,7 @@ struct flow_offload_tuple {
 					tun_num:2,
 					in_vlan_ingress:2;
 	u16				mtu;
+	u8				encap_pcp[NF_FLOW_TABLE_ENCAP_MAX];
 	u32				dst_cookie;
 	struct dst_entry		*dst_cache;
 
@@ -192,6 +218,7 @@ struct flow_offload_tuple {
 			u32		iifidx;
 		} tc;
 	};
+	struct flow_offload_out_tunnel	out_tun;
 };
 
 struct flow_offload_tuple_rhash {
@@ -308,6 +335,7 @@ struct nf_flow_route {
 				u16		id;
 				__be16		proto;
 			} encap[NF_FLOW_TABLE_ENCAP_MAX];
+			u8			encap_pcp[NF_FLOW_TABLE_ENCAP_MAX];
 			struct flow_offload_tunnel tun;
 			u8			num_encaps:2,
 						num_tuns:2,
@@ -316,9 +344,11 @@ struct nf_flow_route {
 		struct {
 			u32			ifindex;
 			u32			hw_ifindex;
+			u16			tun_inner_mtu;
 			u8			h_source[ETH_ALEN];
 			u8			h_dest[ETH_ALEN];
 			u8			needs_gso_segment:1;
+			struct flow_offload_out_tunnel tun;
 		} out;
 		enum flow_offload_xmit_type	xmit_type;
 	} tuple[FLOW_OFFLOAD_DIR_MAX];
@@ -413,6 +443,9 @@ struct flow_offload_tuple_rhash *flow_offload_lookup(struct nf_flowtable *flow_t
 						     struct flow_offload_tuple *tuple);
 void nf_flow_table_gc_run(struct nf_flowtable *flow_table);
 void nf_flow_table_kick_gc(struct net *net);
+void nf_flow_table_hw_resync(struct net *net);
+void nf_flow_offload_stats_force(struct nf_flowtable *table,
+				 struct flow_offload *flow);
 void nf_flow_table_gc_cleanup(struct nf_flowtable *flowtable,
 			      struct net_device *dev);
 void nf_flow_table_cleanup(struct net_device *dev);
@@ -535,7 +568,6 @@ void nf_flow_clients_stats_error(struct flow_offload *flow);
 void nf_flow_clients_batch_error(struct net *net);
 int nf_flow_clients_seq_show(struct seq_file *seq, void *v);
 bool nf_flow_offload_stats_aggregate(struct nf_flowtable *table);
-void nf_flow_offload_stats_force(struct nf_flowtable *table, struct flow_offload *flow);
 void nf_flow_offload_stats_flush(void);
 #else
 static inline void nf_flow_clients_bind(struct flow_offload *f) {}

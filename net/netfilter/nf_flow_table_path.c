@@ -2,6 +2,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/init.h>
+#include <linux/if_arp.h>
 #include <linux/etherdevice.h>
 #include <linux/netlink.h>
 #include <linux/netfilter.h>
@@ -9,7 +10,9 @@
 #include <linux/netfilter/nf_conntrack_common.h>
 #include <linux/netfilter/nf_tables.h>
 #include <net/ip.h>
+#include <net/ip6_route.h>
 #include <net/inet_dscp.h>
+#include <net/rtnetlink.h>
 #include <net/netfilter/nf_tables.h>
 #include <net/netfilter/nf_tables_core.h>
 #include <net/netfilter/nf_conntrack_core.h>
@@ -42,17 +45,50 @@ static bool nft_is_valid_ether_device(const struct net_device *dev)
 	return true;
 }
 
+static void nft_flow_build_ct_fl(const struct nf_conn *ct,
+				 enum ip_conntrack_dir dir, u32 mark,
+				 struct flowi *fl)
+{
+	const struct nf_conntrack_tuple *egress = &ct->tuplehash[!dir].tuple;
+
+	memset(fl, 0, sizeof(*fl));
+	switch (egress->src.l3num) {
+	case NFPROTO_IPV4:
+		fl->u.ip4.saddr = egress->dst.u3.ip;
+		fl->u.ip4.daddr = egress->src.u3.ip;
+		fl->u.ip4.flowi4_proto = egress->dst.protonum;
+		fl->u.ip4.flowi4_mark = mark;
+		if (egress->dst.protonum == IPPROTO_TCP ||
+		    egress->dst.protonum == IPPROTO_UDP) {
+			fl->u.ip4.fl4_sport = egress->dst.u.all;
+			fl->u.ip4.fl4_dport = egress->src.u.all;
+		}
+		break;
+	case NFPROTO_IPV6:
+		fl->u.ip6.saddr = egress->dst.u3.in6;
+		fl->u.ip6.daddr = egress->src.u3.in6;
+		fl->u.ip6.flowi6_proto = egress->dst.protonum;
+		fl->u.ip6.flowi6_mark = mark;
+		if (egress->dst.protonum == IPPROTO_TCP ||
+		    egress->dst.protonum == IPPROTO_UDP) {
+			fl->u.ip6.fl6_sport = egress->dst.u.all;
+			fl->u.ip6.fl6_dport = egress->src.u.all;
+		}
+		break;
+	}
+}
+
 static int nft_dev_fill_forward_path(const struct dst_entry *dst_cache,
-				     const struct nf_conn *ct,
-				     enum ip_conntrack_dir dir,
-				     u8 *ha, __be16 ether_type,
+				     const void *daddr, __be16 ether_type,
+				     const struct flowi *fl, u8 *ha,
 				     struct net_device_path_stack *stack)
 {
-	const void *daddr = &ct->tuplehash[!dir].tuple.src.u3;
 	struct net_device *dev = dst_cache->dev;
 	struct net_device_path_ctx ctx = {
 		.dev = dev,
 		.ether_type = ether_type,
+		.dst = dst_cache,
+		.fl = fl,
 		.ieee80211 = true,
 	};
 	struct neighbour *n;
@@ -89,7 +125,8 @@ struct nft_forward_info {
 		__be16	proto;
 	} encap[NF_FLOW_TABLE_ENCAP_MAX];
 	u8 num_encaps;
-	struct flow_offload_tunnel tun;
+	struct flow_offload_tunnel in_tun;
+	struct flow_offload_out_tunnel out_tun;
 	struct dst_entry *tun_dst;
 	u8 num_tuns;
 	u8 ingress_vlans;
@@ -121,7 +158,8 @@ static int nft_dev_path_info(struct net_device_path_stack *stack,
 		case DEV_PATH_PPPOE:
 		case DEV_PATH_TUN:
 			info->dev = path->dev;
-			if (is_zero_ether_addr(info->h_source))
+			if (is_zero_ether_addr(info->h_source) &&
+			    path->dev->addr_len == ETH_ALEN)
 				memcpy(info->h_source, path->dev->dev_addr, ETH_ALEN);
 
 			if (path->type == DEV_PATH_ETHERNET ||
@@ -131,14 +169,15 @@ static int nft_dev_path_info(struct net_device_path_stack *stack,
 
 			/* DEV_PATH_VLAN, DEV_PATH_PPPOE and DEV_PATH_TUN */
 			if (path->type == DEV_PATH_TUN) {
-				if (info->num_tuns)
+				if (info->tun_dst || info->num_tuns)
 					goto err_out;
 
-				info->tun.src_v6 = path->tun.src_v6;
-				info->tun.dst_v6 = path->tun.dst_v6;
-				info->tun.inner_proto = path->tun.inner_proto;
+				if (path->tun.l3_proto != NFPROTO_UNSPEC ||
+				    !path->tun.dst || !dst_xfrm(path->tun.dst))
+					goto err_out;
+
 				info->tun_dst = path->tun.dst;
-				info->num_tuns++;
+				info->xmit_type = FLOW_OFFLOAD_XMIT_XFRM;
 			} else {
 				if (info->num_encaps >= NF_FLOW_TABLE_ENCAP_MAX)
 					goto err_out;
@@ -190,6 +229,19 @@ static int nft_dev_path_info(struct net_device_path_stack *stack,
 		}
 	}
 
+	/* User-space /dev/net/tun interfaces (ZeroTier zt* IFF_TAP, EasyTier
+	 * tun0/et* IFF_TUN, OpenVPN) rely on dynamic peer MTU/MSS clamping,
+	 * fwmark policy routing, and stateful NAT/conntrack in user space;
+	 * keep them on the standard kernel forwarding path.
+	 */
+	if (info->dev && info->dev->rtnl_link_ops &&
+	    !strcmp(info->dev->rtnl_link_ops->kind, "tun"))
+		goto err_out;
+
+	if (info->xmit_type == FLOW_OFFLOAD_XMIT_UNSPEC && info->dev &&
+	    info->dev->type == ARPHRD_NONE && (info->dev->flags & IFF_NOARP))
+		info->xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
+
 	if (nf_flowtable_hw_offload(&ft->data) &&
 	    nft_is_valid_ether_device(info->dev))
 		info->xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
@@ -228,17 +280,84 @@ static int nft_dev_forward_path(const struct nft_pktinfo *pkt,
 				struct nft_flowtable *ft)
 {
 	const struct dst_entry *dst = route->tuple[dir].dst;
+	const void *daddr = &ct->tuplehash[!dir].tuple.src.u3;
+	u32 orig_ifindex = dst->dev->ifindex;
 	struct net_device_path_stack stack;
 	struct nft_forward_info info = {};
 	unsigned char ha[ETH_ALEN];
+	struct flowi fl;
 	int i;
 
-	if (nft_dev_fill_forward_path(dst, ct, dir, ha, pkt->ethertype, &stack) < 0 ||
-	    nft_dev_path_info(&stack, &info, ha, ft) < 0)
+	nft_flow_build_ct_fl(ct, dir, pkt->skb->mark, &fl);
+	if (nft_dev_fill_forward_path(dst, daddr, pkt->ethertype, &fl, ha,
+				      &stack) < 0)
 		return -ENOENT;
+
+	/* Two-stage resolution: resolve physical WAN nexthop ND/ARP & VLAN/PPPoE
+	 * stack using the outer tunnel dst returned by Stage 1.
+	 */
+	if (stack.num_paths == 1 && stack.path[0].type == DEV_PATH_TUN &&
+	    stack.path[0].tun.l3_proto != NFPROTO_UNSPEC) {
+		struct net_device_path tun_path = stack.path[0];
+		struct dst_entry *tun_dst = tun_path.tun.dst;
+		const void *tun_daddr;
+		__be16 tun_ethertype;
+
+		if (!tun_dst)
+			return -ENOENT;
+
+		if (tun_path.tun.l3_proto == NFPROTO_IPV6) {
+			tun_ethertype = htons(ETH_P_IPV6);
+			tun_daddr = &tun_path.tun.dst_v6;
+		} else {
+			tun_ethertype = htons(ETH_P_IP);
+			tun_daddr = &tun_path.tun.dst_v4;
+		}
+
+		if (nft_dev_fill_forward_path(tun_dst, tun_daddr, tun_ethertype,
+					      NULL, ha, &stack) < 0 ||
+		    nft_dev_path_info(&stack, &info, ha, ft) < 0) {
+			dst_release(tun_dst);
+			return -ENOENT;
+		}
+
+		if (info.num_tuns || info.tun_dst) {
+			if (info.tun_dst)
+				dst_release(info.tun_dst);
+			dst_release(tun_dst);
+			return -ENOENT;
+		}
+
+		info.tun_dst = tun_dst;
+		info.num_tuns = 1;
+		info.out_tun.src_v6 = tun_path.tun.src_v6;
+		info.out_tun.dst_v6 = tun_path.tun.dst_v6;
+		info.out_tun.label = tun_path.tun.label;
+		info.out_tun.gre_key = tun_path.tun.gre_key;
+		info.out_tun.gre_flags = tun_path.tun.gre_flags;
+		info.out_tun.l3_proto = tun_path.tun.l3_proto;
+		info.out_tun.inner_proto = tun_path.tun.inner_proto;
+		info.out_tun.tos = tun_path.tun.tos;
+		info.out_tun.ttl = tun_path.tun.ttl;
+		info.out_tun.active = 1;
+
+		info.in_tun.src_v6 = tun_path.tun.dst_v6;
+		info.in_tun.dst_v6 = tun_path.tun.src_v6;
+		info.in_tun.key = tun_path.tun.in_gre_key;
+		info.in_tun.flags = tun_path.tun.in_gre_flags;
+		info.in_tun.l3_proto = tun_path.tun.l3_proto;
+		info.in_tun.inner_proto = tun_path.tun.inner_proto;
+
+		if (nft_is_valid_ether_device(info.dev) &&
+		    !is_zero_ether_addr(info.h_dest))
+			info.xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
+	} else if (nft_dev_path_info(&stack, &info, ha, ft) < 0) {
+		return -ENOENT;
+	}
 
 	route->tuple[!dir].in.ifindex = info.dev->ifindex;
 	route->tuple[dir].out.ifindex = info.dev->ifindex;
+	route->tuple[dir].out.hw_ifindex = orig_ifindex;
 
 	for (i = 0; i < info.num_encaps; i++) {
 		route->tuple[!dir].in.encap[i].id = info.encap[i].id;
@@ -246,11 +365,29 @@ static int nft_dev_forward_path(const struct nft_pktinfo *pkt,
 	}
 
 	if (info.num_tuns) {
-		route->tuple[!dir].in.tun.src_v6 = info.tun.dst_v6;
-		route->tuple[!dir].in.tun.dst_v6 = info.tun.src_v6;
-		route->tuple[!dir].in.tun.inner_proto = info.tun.inner_proto;
+		route->tuple[!dir].in.tun = info.in_tun;
 		route->tuple[!dir].in.num_tuns = info.num_tuns;
-		dst_release(route->tuple[dir].dst);
+		route->tuple[dir].out.tun = info.out_tun;
+	}
+
+	if (info.tun_dst) {
+		struct dst_entry *inner_dst = route->tuple[dir].dst;
+
+		switch (inner_dst->ops->family) {
+		case AF_INET:
+			route->tuple[dir].out.tun_inner_mtu =
+				ip_dst_mtu_maybe_forward(inner_dst, true);
+			break;
+		case AF_INET6:
+			route->tuple[dir].out.tun_inner_mtu =
+				ip6_dst_mtu_maybe_forward(inner_dst, true);
+			break;
+		default:
+			route->tuple[dir].out.tun_inner_mtu =
+				dst_mtu(inner_dst);
+			break;
+		}
+		dst_release(inner_dst);
 		route->tuple[dir].dst = info.tun_dst;
 	}
 
@@ -261,6 +398,8 @@ static int nft_dev_forward_path(const struct nft_pktinfo *pkt,
 		memcpy(route->tuple[dir].out.h_source, info.h_source, ETH_ALEN);
 		memcpy(route->tuple[dir].out.h_dest, info.h_dest, ETH_ALEN);
 		route->tuple[dir].xmit_type = info.xmit_type;
+	} else if (info.xmit_type == FLOW_OFFLOAD_XMIT_XFRM) {
+		route->tuple[dir].xmit_type = FLOW_OFFLOAD_XMIT_XFRM;
 	}
 	route->tuple[dir].out.needs_gso_segment = info.needs_gso_segment;
 

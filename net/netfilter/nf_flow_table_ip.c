@@ -148,13 +148,12 @@ static bool ip_has_options(unsigned int thoff)
 struct nf_flowtable_ctx {
 	const struct net_device	*in;
 	__be16			ether_type;
+	__be16			orig_ether_type;
 	u32			offset;
 	u32			hdrsize;
 	struct {
-		/* Tunnel IP header size */
+		struct flow_offload_tunnel key;
 		u32 hdr_size;
-		/* IP tunnel protocol */
-		u8 inner_proto;
 	} tun;
 };
 
@@ -164,9 +163,6 @@ static void nf_flow_tuple_encap(struct nf_flowtable_ctx *ctx,
 {
 	struct vlan_ethhdr *veth;
 	struct pppoe_hdr *phdr;
-	struct ipv6hdr *ip6h;
-	struct iphdr *iph;
-	u16 offset = 0;
 	int i = 0;
 
 	if (skb_vlan_tag_present(skb)) {
@@ -179,36 +175,16 @@ static void nf_flow_tuple_encap(struct nf_flowtable_ctx *ctx,
 		veth = (struct vlan_ethhdr *)skb_mac_header(skb);
 		tuple->encap[i].id = ntohs(veth->h_vlan_TCI) & VLAN_VID_MASK;
 		tuple->encap[i].proto = skb->protocol;
-		offset += VLAN_HLEN;
 		break;
 	case htons(ETH_P_PPP_SES):
 		phdr = (struct pppoe_hdr *)skb_network_header(skb);
 		tuple->encap[i].id = ntohs(phdr->sid);
 		tuple->encap[i].proto = skb->protocol;
-		offset += PPPOE_SES_HLEN;
 		break;
 	}
 
-	switch (ctx->ether_type) {
-	case htons(ETH_P_IP):
-		iph = (struct iphdr *)(skb_network_header(skb) + offset);
-		if (ctx->tun.inner_proto == IPPROTO_IPIP) {
-			tuple->tun.dst_v4.s_addr = iph->daddr;
-			tuple->tun.src_v4.s_addr = iph->saddr;
-			tuple->tun.inner_proto = IPPROTO_IPIP;
-		}
-		break;
-	case htons(ETH_P_IPV6):
-		ip6h = (struct ipv6hdr *)(skb_network_header(skb) + offset);
-		if (ctx->tun.inner_proto == IPPROTO_IPV6) {
-			tuple->tun.dst_v6 = ip6h->daddr;
-			tuple->tun.src_v6 = ip6h->saddr;
-			tuple->tun.inner_proto = IPPROTO_IPV6;
-		}
-		break;
-	default:
-		break;
-	}
+	if (ctx->tun.hdr_size)
+		tuple->tun = ctx->tun.key;
 }
 
 static int nf_flow_tuple_ip(struct nf_flowtable_ctx *ctx, struct sk_buff *skb,
@@ -306,6 +282,43 @@ static unsigned int nf_flow_xmit_xfrm(struct sk_buff *skb,
 	return NF_STOLEN;
 }
 
+static bool nf_flow_gre_tunnel_proto(struct nf_flowtable_ctx *ctx,
+				     struct sk_buff *skb, u32 ip_hlen,
+				     __be16 *inner_ether_type,
+				     __be16 *gre_flags, __be32 *gre_key,
+				     u32 *gre_hlen)
+{
+	const struct gre_base_hdr *greh;
+	u32 hlen = sizeof(*greh);
+
+	if (!pskb_may_pull(skb, ctx->offset + ip_hlen + hlen))
+		return false;
+
+	greh = (const struct gre_base_hdr *)(skb_network_header(skb) +
+					     ctx->offset + ip_hlen);
+	if (greh->flags & ~GRE_KEY)
+		return false;
+	if (greh->protocol != htons(ETH_P_IP) &&
+	    greh->protocol != htons(ETH_P_IPV6))
+		return false;
+
+	*inner_ether_type = greh->protocol;
+	*gre_flags = greh->flags;
+	*gre_key = 0;
+
+	if (greh->flags & GRE_KEY) {
+		hlen += sizeof(__be32);
+		if (!pskb_may_pull(skb, ctx->offset + ip_hlen + hlen))
+			return false;
+		greh = (const struct gre_base_hdr *)(skb_network_header(skb) +
+						     ctx->offset + ip_hlen);
+		*gre_key = *((const __be32 *)(greh + 1));
+	}
+
+	*gre_hlen = hlen;
+	return true;
+}
+
 static bool nf_flow_ip4_tunnel_proto(struct nf_flowtable_ctx *ctx,
 				     struct sk_buff *skb)
 {
@@ -326,10 +339,48 @@ static bool nf_flow_ip4_tunnel_proto(struct nf_flowtable_ctx *ctx,
 	if (iph->ttl <= 1)
 		return false;
 
-	if (iph->protocol == IPPROTO_IPIP) {
-		ctx->tun.inner_proto = iph->protocol;
+	switch (iph->protocol) {
+	case IPPROTO_IPIP:
+		ctx->tun.key.src_v4.s_addr = iph->saddr;
+		ctx->tun.key.dst_v4.s_addr = iph->daddr;
+		ctx->tun.key.l3_proto = NFPROTO_IPV4;
+		ctx->tun.key.inner_proto = IPPROTO_IPIP;
 		ctx->tun.hdr_size = size;
-		ctx->offset += ctx->tun.hdr_size;
+		ctx->offset += size;
+		ctx->ether_type = htons(ETH_P_IP);
+		break;
+	case IPPROTO_IPV6:
+		ctx->tun.key.src_v4.s_addr = iph->saddr;
+		ctx->tun.key.dst_v4.s_addr = iph->daddr;
+		ctx->tun.key.l3_proto = NFPROTO_IPV4;
+		ctx->tun.key.inner_proto = IPPROTO_IPV6;
+		ctx->tun.hdr_size = size;
+		ctx->offset += size;
+		ctx->ether_type = htons(ETH_P_IPV6);
+		break;
+	case IPPROTO_GRE: {
+		__be16 inner_type, gflags;
+		__be32 gkey;
+		u32 ghlen;
+
+		if (nf_flow_gre_tunnel_proto(ctx, skb, size, &inner_type,
+					     &gflags, &gkey, &ghlen)) {
+			iph = (struct iphdr *)(skb_network_header(skb) +
+					       ctx->offset);
+			ctx->tun.key.src_v4.s_addr = iph->saddr;
+			ctx->tun.key.dst_v4.s_addr = iph->daddr;
+			ctx->tun.key.key = gkey;
+			ctx->tun.key.flags = gflags;
+			ctx->tun.key.l3_proto = NFPROTO_IPV4;
+			ctx->tun.key.inner_proto = IPPROTO_GRE;
+			ctx->tun.hdr_size = size + ghlen;
+			ctx->offset += ctx->tun.hdr_size;
+			ctx->ether_type = inner_type;
+		}
+		break;
+	}
+	default:
+		break;
 	}
 
 	return true;
@@ -348,16 +399,52 @@ static bool nf_flow_ip6_tunnel_proto(struct nf_flowtable_ctx *ctx,
 	if (ip6h->hop_limit <= 1)
 		return false;
 
-	if (ipv6_ext_hdr(ip6h->nexthdr))
-		return false;
-
-	if (ip6h->nexthdr == IPPROTO_IPV6) {
-		ctx->tun.inner_proto = ip6h->nexthdr;
+	switch (ip6h->nexthdr) {
+	case IPPROTO_IPIP:
+		ctx->tun.key.src_v6 = ip6h->saddr;
+		ctx->tun.key.dst_v6 = ip6h->daddr;
+		ctx->tun.key.l3_proto = NFPROTO_IPV6;
+		ctx->tun.key.inner_proto = IPPROTO_IPIP;
 		ctx->tun.hdr_size = sizeof(*ip6h);
-		ctx->offset += ctx->tun.hdr_size;
-	}
+		ctx->offset += sizeof(*ip6h);
+		ctx->ether_type = htons(ETH_P_IP);
+		return true;
+	case IPPROTO_IPV6:
+		ctx->tun.key.src_v6 = ip6h->saddr;
+		ctx->tun.key.dst_v6 = ip6h->daddr;
+		ctx->tun.key.l3_proto = NFPROTO_IPV6;
+		ctx->tun.key.inner_proto = IPPROTO_IPV6;
+		ctx->tun.hdr_size = sizeof(*ip6h);
+		ctx->offset += sizeof(*ip6h);
+		ctx->ether_type = htons(ETH_P_IPV6);
+		return true;
+	case IPPROTO_GRE: {
+		__be16 inner_type, gflags;
+		__be32 gkey;
+		u32 ghlen;
 
-	return true;
+		if (nf_flow_gre_tunnel_proto(ctx, skb, sizeof(*ip6h),
+					     &inner_type, &gflags, &gkey,
+					     &ghlen)) {
+			ip6h = (struct ipv6hdr *)(skb_network_header(skb) +
+						  ctx->offset);
+			ctx->tun.key.src_v6 = ip6h->saddr;
+			ctx->tun.key.dst_v6 = ip6h->daddr;
+			ctx->tun.key.key = gkey;
+			ctx->tun.key.flags = gflags;
+			ctx->tun.key.l3_proto = NFPROTO_IPV6;
+			ctx->tun.key.inner_proto = IPPROTO_GRE;
+			ctx->tun.hdr_size = sizeof(*ip6h) + ghlen;
+			ctx->offset += ctx->tun.hdr_size;
+			ctx->ether_type = inner_type;
+		}
+		return true;
+	}
+	default:
+		if (ipv6_ext_hdr(ip6h->nexthdr))
+			return false;
+		return true;
+	}
 #else
 	return false;
 #endif /* IS_ENABLED(CONFIG_IPV6) */
@@ -366,12 +453,13 @@ static bool nf_flow_ip6_tunnel_proto(struct nf_flowtable_ctx *ctx,
 static void nf_flow_ip_tunnel_pop(struct nf_flowtable_ctx *ctx,
 				  struct sk_buff *skb)
 {
-	if (ctx->tun.inner_proto != IPPROTO_IPIP &&
-	    ctx->tun.inner_proto != IPPROTO_IPV6)
+	if (!ctx->tun.hdr_size)
 		return;
 
-	skb_pull(skb, ctx->tun.hdr_size);
+	skb_pull_rcsum(skb, ctx->tun.hdr_size);
 	skb_reset_network_header(skb);
+	skb_reset_transport_header(skb);
+	skb->protocol = ctx->ether_type;
 }
 
 static bool nf_flow_skb_encap_protocol(struct nf_flowtable_ctx *ctx,
@@ -407,6 +495,7 @@ static bool nf_flow_skb_encap_protocol(struct nf_flowtable_ctx *ctx,
 		return false;
 	}
 
+	ctx->orig_ether_type = ctx->ether_type;
 	switch (ctx->ether_type) {
 	case htons(ETH_P_IP):
 		ret = nf_flow_ip4_tunnel_proto(ctx, skb);
@@ -457,8 +546,9 @@ static struct flow_offload_tuple_rhash *
 nf_flow_offload_lookup(struct nf_flowtable_ctx *ctx,
 		       struct nf_flowtable *flow_table, struct sk_buff *skb)
 {
-	struct flow_offload_tuple tuple = {};
+	struct flow_offload_tuple tuple;
 
+	memset(&tuple, 0, offsetof(struct flow_offload_tuple, __hash));
 	if (nf_flow_tuple_ip(ctx, skb, &tuple) < 0)
 		return NULL;
 
@@ -478,10 +568,7 @@ static int nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
 	dir = tuplehash->tuple.dir;
 	flow = container_of(tuplehash, struct flow_offload, tuplehash[dir]);
 
-	mtu = flow->tuplehash[dir].tuple.mtu + ctx->offset;
-	if (flow->tuplehash[!dir].tuple.tun_num)
-		mtu -= sizeof(*iph);
-
+	mtu = tuplehash->tuple.mtu + ctx->offset;
 	if (unlikely(nf_flow_exceeds_mtu(skb, mtu)))
 		return 0;
 
@@ -516,8 +603,10 @@ static int nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
 	nf_flow_sqm_account(flow, dir, 1, skb->len, false);
 	nf_flow_sqm_stamp_skb(flow, dir, skb);
 	/* Sending through the upper device counts there, receiving does not. */
-	if (tuplehash->tuple.encap_num)
+	if (tuplehash->tuple.encap_num || tuplehash->tuple.tun_num)
 		nf_flow_encap_rx_acct(flow, dir, 1, skb->len);
+	if (unlikely(tuplehash->tuple.out_tun.active))
+		nf_flow_encap_tx_acct(flow, dir, 1, skb->len);
 
 	return 1;
 }
@@ -587,23 +676,50 @@ static int nf_flow_pppoe_push(struct sk_buff *skb, u16 id,
 	return 0;
 }
 
-static int nf_flow_tunnel_ipip_push(struct net *net, struct sk_buff *skb,
-				    struct flow_offload_tuple *tuple,
-				    struct dst_entry *dst, __be32 *ip_daddr)
+static void nf_flow_gre_push(struct sk_buff *skb,
+			     const struct flow_offload_out_tunnel *out_tun,
+			     __be16 inner_proto)
 {
-	struct iphdr *iph = (struct iphdr *)skb_network_header(skb);
-	struct rtable *rt = dst_rtable(dst);
-	u8 tos = iph->tos, ttl = iph->ttl;
-	__be16 frag_off = iph->frag_off;
-	u32 headroom = sizeof(*iph);
+	IP_TUNNEL_DECLARE_FLAGS(tflags) = { };
+	int ghlen = 4;
+
+	if (out_tun->gre_flags & GRE_KEY) {
+		__set_bit(IP_TUNNEL_KEY_BIT, tflags);
+		ghlen = 8;
+	}
+	gre_build_header(skb, ghlen, tflags, inner_proto, out_tun->gre_key, 0);
+}
+
+static int nf_flow_tunnel_v4_encap_push(struct net *net, struct sk_buff *skb,
+					const struct flow_offload_out_tunnel *out_tun,
+					struct dst_entry *dst, __be16 inner_proto,
+					__be32 *ip_daddr)
+{
+	u32 headroom = sizeof(struct iphdr);
+	__be16 frag_off = htons(IP_DF);
+	struct iphdr *iph;
 	int err;
 
-	err = iptunnel_handle_offloads(skb, SKB_GSO_IPXIP4);
+	if (inner_proto == htons(ETH_P_IP)) {
+		iph = ip_hdr(skb);
+		if (out_tun->inner_proto == IPPROTO_IPIP)
+			frag_off = (dst && ip_mtu_locked(dst)) ? 0 :
+				   (iph->frag_off & htons(IP_DF));
+	}
+
+	if (out_tun->inner_proto == IPPROTO_GRE) {
+		headroom += (out_tun->gre_flags & GRE_KEY) ? 8 : 4;
+		err = iptunnel_handle_offloads(skb, SKB_GSO_GRE);
+	} else {
+		err = iptunnel_handle_offloads(skb, SKB_GSO_IPXIP4);
+		if (!err)
+			skb_set_inner_ipproto(skb, out_tun->inner_proto);
+	}
 	if (err)
 		return err;
 
-	skb_set_inner_ipproto(skb, IPPROTO_IPIP);
-	headroom += LL_RESERVED_SPACE(rt->dst.dev) + rt->dst.header_len;
+	if (dst && dst->dev)
+		headroom += LL_RESERVED_SPACE(dst->dev) + dst->header_len;
 	err = skb_cow_head(skb, headroom);
 	if (err)
 		return err;
@@ -611,97 +727,76 @@ static int nf_flow_tunnel_ipip_push(struct net *net, struct sk_buff *skb,
 	skb_scrub_packet(skb, true);
 	skb_clear_hash_if_not_l4(skb);
 
-	/* Push down and install the IP header. */
+	if (out_tun->inner_proto == IPPROTO_GRE)
+		nf_flow_gre_push(skb, out_tun, inner_proto);
+
 	skb_push(skb, sizeof(*iph));
 	skb_reset_network_header(skb);
 
 	iph = ip_hdr(skb);
 	iph->version	= 4;
 	iph->ihl	= sizeof(*iph) >> 2;
-	iph->frag_off	= ip_mtu_locked(&rt->dst) ? 0 : frag_off;
-	iph->protocol	= tuple->tun.inner_proto;
-	iph->tos	= tos;
-	iph->daddr	= tuple->tun.src_v4.s_addr;
-	iph->saddr	= tuple->tun.dst_v4.s_addr;
-	iph->ttl	= ttl;
+	iph->tos	= out_tun->tos;
 	iph->tot_len	= htons(skb->len);
+	iph->frag_off	= frag_off;
+	iph->ttl	= out_tun->ttl;
+	iph->protocol	= out_tun->inner_proto;
+	iph->saddr	= out_tun->src_v4.s_addr;
+	iph->daddr	= out_tun->dst_v4.s_addr;
 	__ip_select_ident(net, iph, skb_shinfo(skb)->gso_segs ?: 1);
 	ip_send_check(iph);
+	skb->protocol	= htons(ETH_P_IP);
 
-	*ip_daddr = tuple->tun.src_v4.s_addr;
-
+	*ip_daddr = out_tun->dst_v4.s_addr;
 	return 0;
 }
 
-static int nf_flow_tunnel_v4_push(struct net *net, struct sk_buff *skb,
-				  struct flow_offload_tuple *tuple,
-				  struct dst_entry *dst,  __be32 *ip_daddr)
+static int nf_flow_tunnel_v6_encap_push(struct sk_buff *skb,
+					const struct flow_offload_out_tunnel *out_tun,
+					struct dst_entry *dst, __be16 inner_proto,
+					const struct in6_addr **ip6_daddr)
 {
-	if (tuple->tun_num)
-		return nf_flow_tunnel_ipip_push(net, skb, tuple, dst, ip_daddr);
+	u32 headroom = sizeof(struct ipv6hdr);
+	struct ipv6hdr *ip6h;
+	int err;
 
-	return 0;
-}
-
-static int nf_flow_tunnel_ip6ip6_push(struct net *net, struct sk_buff *skb,
-				      struct flow_offload_tuple *tuple,
-				      struct dst_entry *dst,
-				      struct in6_addr **ip6_daddr)
-{
-	struct ipv6hdr *ip6h = (struct ipv6hdr *)skb_network_header(skb);
-	__u8 dsfield = ipv6_get_dsfield(ip6h);
-	struct rtable *rt = dst_rtable(dst);
-	struct flowi6 fl6 = {
-		.daddr = tuple->tun.src_v6,
-		.saddr = tuple->tun.dst_v6,
-		.flowi6_proto = IPPROTO_IPV6,
-	};
-	u8 hop_limit = ip6h->hop_limit;
-	int err, mtu;
-	u32 headroom;
-
-	err = iptunnel_handle_offloads(skb, SKB_GSO_IPXIP6);
+	if (out_tun->inner_proto == IPPROTO_GRE) {
+		headroom += (out_tun->gre_flags & GRE_KEY) ? 8 : 4;
+		err = iptunnel_handle_offloads(skb, SKB_GSO_GRE);
+	} else {
+		err = iptunnel_handle_offloads(skb, SKB_GSO_IPXIP6);
+		if (!err)
+			skb_set_inner_ipproto(skb, out_tun->inner_proto);
+	}
 	if (err)
 		return err;
 
-	skb_set_inner_ipproto(skb, IPPROTO_IPV6);
-	headroom = sizeof(*ip6h) + LL_RESERVED_SPACE(rt->dst.dev) +
-		   rt->dst.header_len;
+	if (dst && dst->dev)
+		headroom += LL_RESERVED_SPACE(dst->dev) + dst->header_len;
 	err = skb_cow_head(skb, headroom);
 	if (err)
 		return err;
 
 	skb_scrub_packet(skb, true);
-	mtu = dst_mtu(&rt->dst) - sizeof(*ip6h);
-	mtu = max(mtu, IPV6_MIN_MTU);
-	skb_dst_update_pmtu_no_confirm(skb, mtu);
+	skb_clear_hash_if_not_l4(skb);
+
+	if (out_tun->inner_proto == IPPROTO_GRE)
+		nf_flow_gre_push(skb, out_tun, inner_proto);
 
 	skb_push(skb, sizeof(*ip6h));
 	skb_reset_network_header(skb);
 
 	ip6h = ipv6_hdr(skb);
-	ip6_flow_hdr(ip6h, dsfield,
-		     ip6_make_flowlabel(net, skb, fl6.flowlabel, true, &fl6));
-	ip6h->hop_limit = hop_limit;
-	ip6h->nexthdr = IPPROTO_IPV6;
-	ip6h->daddr = tuple->tun.src_v6;
-	ip6h->saddr = tuple->tun.dst_v6;
-	ipv6_hdr(skb)->payload_len = htons(skb->len - sizeof(*ip6h));
+	*(__be32 *)ip6h = out_tun->flow_word;
+	ip6h->payload_len = htons(skb->len - sizeof(*ip6h));
+	ip6h->nexthdr = out_tun->inner_proto;
+	ip6h->hop_limit = out_tun->ttl;
+	ip6h->saddr = out_tun->src_v6;
+	ip6h->daddr = out_tun->dst_v6;
 	IP6CB(skb)->nhoff = offsetof(struct ipv6hdr, nexthdr);
+	skb->protocol = htons(ETH_P_IPV6);
 
-	*ip6_daddr = &tuple->tun.src_v6;
-
-	return 0;
-}
-
-static int nf_flow_tunnel_v6_push(struct net *net, struct sk_buff *skb,
-				  struct flow_offload_tuple *tuple,
-				  struct dst_entry *dst,
-				  struct in6_addr **ip6_daddr)
-{
-	if (tuple->tun_num)
-		return nf_flow_tunnel_ip6ip6_push(net, skb, tuple, dst, ip6_daddr);
-
+	*ip6_daddr = &out_tun->dst_v6;
 	return 0;
 }
 
@@ -746,15 +841,22 @@ static void __nf_flow_queue_xmit(struct net *net, struct sk_buff *skb,
 	struct net_device *dev = xmit->outdev;
 	unsigned int hh_len = LL_RESERVED_SPACE(dev);
 
-	if (unlikely(skb_headroom(skb) < hh_len && dev->header_ops)) {
-		skb = skb_expand_head(skb, hh_len);
-		if (!skb)
+	if (dev->header_ops) {
+		if (unlikely(skb_cow_head(skb, hh_len))) {
+			kfree_skb(skb);
 			return;
+		}
+		skb->dev = dev;
+		dev_hard_header(skb, dev, ntohs(skb->protocol),
+				xmit->dest, xmit->source, skb->len);
+		skb_reset_mac_header(skb);
+	} else {
+		if (unlikely(skb_vlan_tag_present(skb)))
+			__vlan_hwaccel_clear_tag(skb);
+		skb_reset_mac_header(skb);
+		skb_reset_mac_len(skb);
+		skb->dev = dev;
 	}
-
-	skb->dev = dev;
-	dev_hard_header(skb, dev, ntohs(skb->protocol),
-			xmit->dest, xmit->source, skb->len);
 	dev_queue_xmit(skb);
 }
 
@@ -802,34 +904,23 @@ static unsigned int nf_flow_queue_xmit(struct net *net, struct sk_buff *skb,
 	return NF_STOLEN;
 }
 
-static int nf_flow_queue_xmit4(struct sk_buff *skb,
-			       struct flow_offload_tuple_rhash *tuplehash,
-			       const struct nf_hook_state *state)
+static unsigned int nf_flow_xmit_v6(struct sk_buff *skb,
+				    struct flow_offload_tuple_rhash *tuplehash,
+				    const struct nf_hook_state *state,
+				    const struct in6_addr *ip6_daddr);
+
+static unsigned int nf_flow_xmit_v4(struct sk_buff *skb,
+				    struct flow_offload_tuple_rhash *tuplehash,
+				    const struct nf_hook_state *state,
+				    __be32 ip_daddr)
 {
-	struct flow_offload_tuple *other_tuple;
-	enum flow_offload_tuple_dir dir;
+	enum flow_offload_tuple_dir dir = tuplehash->tuple.dir;
+	struct flow_offload *flow =
+		container_of(tuplehash, struct flow_offload, tuplehash[dir]);
+	struct flow_offload_tuple *other_tuple = &flow->tuplehash[!dir].tuple;
 	struct nf_flow_xmit xmit = {};
-	struct flow_offload *flow;
 	struct neighbour *neigh;
 	struct rtable *rt;
-	__be32 ip_daddr;
-
-	if (unlikely(tuplehash->tuple.xmit_type == FLOW_OFFLOAD_XMIT_XFRM)) {
-		rt = dst_rtable(tuplehash->tuple.dst_cache);
-		memset(skb->cb, 0, sizeof(struct inet_skb_parm));
-		IPCB(skb)->iif = skb->dev->ifindex;
-		IPCB(skb)->flags = IPSKB_FORWARDED;
-		return nf_flow_xmit_xfrm(skb, state, &rt->dst);
-	}
-
-	dir = tuplehash->tuple.dir;
-	flow = container_of(tuplehash, struct flow_offload, tuplehash[dir]);
-	other_tuple = &flow->tuplehash[!dir].tuple;
-	ip_daddr = other_tuple->src_v4.s_addr;
-
-	if (nf_flow_tunnel_v4_push(state->net, skb, other_tuple,
-				   tuplehash->tuple.dst_cache, &ip_daddr) < 0)
-		return NF_DROP;
 
 	switch (tuplehash->tuple.xmit_type) {
 	case FLOW_OFFLOAD_XMIT_NEIGH:
@@ -867,34 +958,100 @@ static int nf_flow_queue_xmit4(struct sk_buff *skb,
 	return nf_flow_queue_xmit(state->net, skb, &xmit);
 }
 
-unsigned int
-nf_flow_offload_ip_hook(void *priv, struct sk_buff *skb,
-			const struct nf_hook_state *state)
+static unsigned int nf_flow_queue_xmit4(struct sk_buff *skb,
+					struct flow_offload_tuple_rhash *tuplehash,
+					const struct nf_hook_state *state)
+{
+	enum flow_offload_tuple_dir dir = tuplehash->tuple.dir;
+	struct flow_offload *flow =
+		container_of(tuplehash, struct flow_offload, tuplehash[dir]);
+	__be32 ip_daddr = flow->tuplehash[!dir].tuple.src_v4.s_addr;
+
+	if (unlikely(tuplehash->tuple.xmit_type == FLOW_OFFLOAD_XMIT_XFRM)) {
+		memset(skb->cb, 0, sizeof(struct inet_skb_parm));
+		IPCB(skb)->iif = skb->dev->ifindex;
+		IPCB(skb)->flags = IPSKB_FORWARDED;
+		return nf_flow_xmit_xfrm(skb, state, tuplehash->tuple.dst_cache);
+	}
+
+	if (unlikely(tuplehash->tuple.out_tun.active)) {
+		const struct flow_offload_out_tunnel *out_tun =
+			&tuplehash->tuple.out_tun;
+
+		if (out_tun->l3_proto == NFPROTO_IPV6) {
+			const struct in6_addr *ip6_daddr;
+
+			if (nf_flow_tunnel_v6_encap_push(skb, out_tun,
+							 tuplehash->tuple.dst_cache,
+							 htons(ETH_P_IP),
+							 &ip6_daddr) < 0)
+				return NF_DROP;
+			return nf_flow_xmit_v6(skb, tuplehash, state, ip6_daddr);
+		}
+		if (nf_flow_tunnel_v4_encap_push(state->net, skb, out_tun,
+						 tuplehash->tuple.dst_cache,
+						 htons(ETH_P_IP), &ip_daddr) < 0)
+			return NF_DROP;
+	}
+
+	return nf_flow_xmit_v4(skb, tuplehash, state, ip_daddr);
+}
+
+static unsigned int
+nf_flow_offload_ipv6_process(struct nf_flowtable_ctx *ctx,
+			     struct nf_flowtable *flow_table,
+			     struct sk_buff *skb,
+			     const struct nf_hook_state *state);
+
+static unsigned int
+nf_flow_offload_ip_process(struct nf_flowtable_ctx *ctx,
+			   struct nf_flowtable *flow_table,
+			   struct sk_buff *skb,
+			   const struct nf_hook_state *state)
 {
 	struct flow_offload_tuple_rhash *tuplehash;
-	struct nf_flowtable *flow_table = priv;
-	struct nf_flowtable_ctx ctx = {
-		.in	= state->in,
-	};
 	int ret;
 
-	if (!nf_flow_skb_encap_protocol(&ctx, skb))
-		return NF_ACCEPT;
-
-	if (unlikely(ctx.ether_type != htons(ETH_P_IP)))
-		return NF_ACCEPT;
-
-	tuplehash = nf_flow_offload_lookup(&ctx, flow_table, skb);
+	tuplehash = nf_flow_offload_lookup(ctx, flow_table, skb);
+	if (!tuplehash && unlikely(ctx->tun.key.inner_proto == IPPROTO_GRE)) {
+		ctx->offset -= ctx->tun.hdr_size;
+		memset(&ctx->tun, 0, sizeof(ctx->tun));
+		ctx->ether_type = ctx->orig_ether_type;
+		if (ctx->ether_type == htons(ETH_P_IPV6))
+			return nf_flow_offload_ipv6_process(ctx, flow_table,
+							    skb, state);
+		tuplehash = nf_flow_offload_lookup(ctx, flow_table, skb);
+	}
 	if (!tuplehash)
 		return NF_ACCEPT;
 
-	ret = nf_flow_offload_forward(&ctx, flow_table, tuplehash, skb);
+	ret = nf_flow_offload_forward(ctx, flow_table, tuplehash, skb);
 	if (ret < 0)
 		return NF_DROP;
 	else if (ret == 0)
 		return NF_ACCEPT;
 
 	return nf_flow_queue_xmit4(skb, tuplehash, state);
+}
+
+unsigned int
+nf_flow_offload_ip_hook(void *priv, struct sk_buff *skb,
+			const struct nf_hook_state *state)
+{
+	struct nf_flowtable *flow_table = priv;
+	struct nf_flowtable_ctx ctx = {
+		.in	= state->in,
+	};
+
+	if (!nf_flow_skb_encap_protocol(&ctx, skb))
+		return NF_ACCEPT;
+
+	if (ctx.ether_type == htons(ETH_P_IP))
+		return nf_flow_offload_ip_process(&ctx, flow_table, skb, state);
+	if (ctx.ether_type == htons(ETH_P_IPV6))
+		return nf_flow_offload_ipv6_process(&ctx, flow_table, skb, state);
+
+	return NF_ACCEPT;
 }
 EXPORT_SYMBOL_GPL(nf_flow_offload_ip_hook);
 
@@ -1081,10 +1238,7 @@ static int nf_flow_offload_ipv6_forward(struct nf_flowtable_ctx *ctx,
 	dir = tuplehash->tuple.dir;
 	flow = container_of(tuplehash, struct flow_offload, tuplehash[dir]);
 
-	mtu = flow->tuplehash[dir].tuple.mtu + ctx->offset;
-	if (flow->tuplehash[!dir].tuple.tun_num)
-		mtu -= sizeof(*ip6h);
-
+	mtu = tuplehash->tuple.mtu + ctx->offset;
 	if (unlikely(nf_flow_exceeds_mtu(skb, mtu)))
 		return 0;
 
@@ -1118,8 +1272,10 @@ static int nf_flow_offload_ipv6_forward(struct nf_flowtable_ctx *ctx,
 	nf_flow_sqm_account(flow, dir, 1, skb->len, false);
 	nf_flow_sqm_stamp_skb(flow, dir, skb);
 	/* Sending through the upper device counts there, receiving does not. */
-	if (tuplehash->tuple.encap_num)
+	if (tuplehash->tuple.encap_num || tuplehash->tuple.tun_num)
 		nf_flow_encap_rx_acct(flow, dir, 1, skb->len);
+	if (unlikely(tuplehash->tuple.out_tun.active))
+		nf_flow_encap_tx_acct(flow, dir, 1, skb->len);
 
 	return 1;
 }
@@ -1129,43 +1285,27 @@ nf_flow_offload_ipv6_lookup(struct nf_flowtable_ctx *ctx,
 			    struct nf_flowtable *flow_table,
 			    struct sk_buff *skb)
 {
-	struct flow_offload_tuple tuple = {};
+	struct flow_offload_tuple tuple;
 
+	memset(&tuple, 0, offsetof(struct flow_offload_tuple, __hash));
 	if (nf_flow_tuple_ipv6(ctx, skb, &tuple) < 0)
 		return NULL;
 
 	return flow_offload_lookup(flow_table, &tuple);
 }
 
-static int nf_flow_queue_xmit6(struct sk_buff *skb,
-			       struct flow_offload_tuple_rhash *tuplehash,
-			       const struct nf_hook_state *state)
+static unsigned int nf_flow_xmit_v6(struct sk_buff *skb,
+				    struct flow_offload_tuple_rhash *tuplehash,
+				    const struct nf_hook_state *state,
+				    const struct in6_addr *ip6_daddr)
 {
-	struct flow_offload_tuple *other_tuple;
-	enum flow_offload_tuple_dir dir;
+	enum flow_offload_tuple_dir dir = tuplehash->tuple.dir;
+	struct flow_offload *flow =
+		container_of(tuplehash, struct flow_offload, tuplehash[dir]);
+	struct flow_offload_tuple *other_tuple = &flow->tuplehash[!dir].tuple;
 	struct nf_flow_xmit xmit = {};
-	struct in6_addr *ip6_daddr;
-	struct flow_offload *flow;
 	struct neighbour *neigh;
 	struct rt6_info *rt;
-
-	if (unlikely(tuplehash->tuple.xmit_type == FLOW_OFFLOAD_XMIT_XFRM)) {
-		rt = dst_rt6_info(tuplehash->tuple.dst_cache);
-		memset(skb->cb, 0, sizeof(struct inet6_skb_parm));
-		IP6CB(skb)->iif = skb->dev->ifindex;
-		IP6CB(skb)->flags = IP6SKB_FORWARDED;
-		return nf_flow_xmit_xfrm(skb, state, &rt->dst);
-	}
-
-	dir = tuplehash->tuple.dir;
-	flow = container_of(tuplehash, struct flow_offload, tuplehash[dir]);
-	other_tuple = &flow->tuplehash[!dir].tuple;
-	ip6_daddr = &other_tuple->src_v6;
-
-	if (nf_flow_tunnel_v6_push(state->net, skb, other_tuple,
-				   tuplehash->tuple.dst_cache,
-				   &ip6_daddr) < 0)
-		return NF_DROP;
 
 	switch (tuplehash->tuple.xmit_type) {
 	case FLOW_OFFLOAD_XMIT_NEIGH:
@@ -1203,33 +1343,95 @@ static int nf_flow_queue_xmit6(struct sk_buff *skb,
 	return nf_flow_queue_xmit(state->net, skb, &xmit);
 }
 
-unsigned int
-nf_flow_offload_ipv6_hook(void *priv, struct sk_buff *skb,
-			  const struct nf_hook_state *state)
+static unsigned int nf_flow_queue_xmit6(struct sk_buff *skb,
+					struct flow_offload_tuple_rhash *tuplehash,
+					const struct nf_hook_state *state)
+{
+	enum flow_offload_tuple_dir dir = tuplehash->tuple.dir;
+	struct flow_offload *flow =
+		container_of(tuplehash, struct flow_offload, tuplehash[dir]);
+	const struct in6_addr *ip6_daddr = &flow->tuplehash[!dir].tuple.src_v6;
+
+	if (unlikely(tuplehash->tuple.xmit_type == FLOW_OFFLOAD_XMIT_XFRM)) {
+		memset(skb->cb, 0, sizeof(struct inet6_skb_parm));
+		IP6CB(skb)->iif = skb->dev->ifindex;
+		IP6CB(skb)->flags = IP6SKB_FORWARDED;
+		return nf_flow_xmit_xfrm(skb, state, tuplehash->tuple.dst_cache);
+	}
+
+	if (unlikely(tuplehash->tuple.out_tun.active)) {
+		const struct flow_offload_out_tunnel *out_tun =
+			&tuplehash->tuple.out_tun;
+
+		if (out_tun->l3_proto == NFPROTO_IPV4) {
+			__be32 ip_daddr;
+
+			if (nf_flow_tunnel_v4_encap_push(state->net, skb,
+							 out_tun,
+							 tuplehash->tuple.dst_cache,
+							 htons(ETH_P_IPV6),
+							 &ip_daddr) < 0)
+				return NF_DROP;
+			return nf_flow_xmit_v4(skb, tuplehash, state, ip_daddr);
+		}
+		if (nf_flow_tunnel_v6_encap_push(skb, out_tun,
+						 tuplehash->tuple.dst_cache,
+						 htons(ETH_P_IPV6),
+						 &ip6_daddr) < 0)
+			return NF_DROP;
+	}
+
+	return nf_flow_xmit_v6(skb, tuplehash, state, ip6_daddr);
+}
+
+static unsigned int
+nf_flow_offload_ipv6_process(struct nf_flowtable_ctx *ctx,
+			     struct nf_flowtable *flow_table,
+			     struct sk_buff *skb,
+			     const struct nf_hook_state *state)
 {
 	struct flow_offload_tuple_rhash *tuplehash;
-	struct nf_flowtable *flow_table = priv;
-	struct nf_flowtable_ctx ctx = {
-		.in	= state->in,
-	};
 	int ret;
 
-	if (!nf_flow_skb_encap_protocol(&ctx, skb))
-		return NF_ACCEPT;
-
-	if (unlikely(ctx.ether_type != htons(ETH_P_IPV6)))
-		return NF_ACCEPT;
-
-	tuplehash = nf_flow_offload_ipv6_lookup(&ctx, flow_table, skb);
+	tuplehash = nf_flow_offload_ipv6_lookup(ctx, flow_table, skb);
+	if (!tuplehash && unlikely(ctx->tun.key.inner_proto == IPPROTO_GRE)) {
+		ctx->offset -= ctx->tun.hdr_size;
+		memset(&ctx->tun, 0, sizeof(ctx->tun));
+		ctx->ether_type = ctx->orig_ether_type;
+		if (ctx->ether_type == htons(ETH_P_IP))
+			return nf_flow_offload_ip_process(ctx, flow_table,
+							  skb, state);
+		tuplehash = nf_flow_offload_ipv6_lookup(ctx, flow_table, skb);
+	}
 	if (!tuplehash)
 		return NF_ACCEPT;
 
-	ret = nf_flow_offload_ipv6_forward(&ctx, flow_table, tuplehash, skb);
+	ret = nf_flow_offload_ipv6_forward(ctx, flow_table, tuplehash, skb);
 	if (ret < 0)
 		return NF_DROP;
 	else if (ret == 0)
 		return NF_ACCEPT;
 
 	return nf_flow_queue_xmit6(skb, tuplehash, state);
+}
+
+unsigned int
+nf_flow_offload_ipv6_hook(void *priv, struct sk_buff *skb,
+			  const struct nf_hook_state *state)
+{
+	struct nf_flowtable *flow_table = priv;
+	struct nf_flowtable_ctx ctx = {
+		.in	= state->in,
+	};
+
+	if (!nf_flow_skb_encap_protocol(&ctx, skb))
+		return NF_ACCEPT;
+
+	if (ctx.ether_type == htons(ETH_P_IPV6))
+		return nf_flow_offload_ipv6_process(&ctx, flow_table, skb, state);
+	if (ctx.ether_type == htons(ETH_P_IP))
+		return nf_flow_offload_ip_process(&ctx, flow_table, skb, state);
+
+	return NF_ACCEPT;
 }
 EXPORT_SYMBOL_GPL(nf_flow_offload_ipv6_hook);

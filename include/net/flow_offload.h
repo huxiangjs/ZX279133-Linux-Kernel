@@ -717,6 +717,7 @@ struct flow_cls_offload {
 	struct flow_rule *rule;
 	struct flow_stats stats;
 	u32 classid;
+	u16 mtu;
 };
 
 enum offload_act_command  {

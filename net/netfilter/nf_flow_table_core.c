@@ -4,11 +4,13 @@
 #include <linux/module.h>
 #include <linux/netfilter.h>
 #include <linux/rhashtable.h>
+#include <linux/if_vlan.h>
 #include <linux/netdevice.h>
 #include <linux/seq_file.h>
 #include <linux/seq_file_net.h>
 #include <linux/timekeeping.h>
 #include <net/ip.h>
+#include <net/gre.h>
 #include <net/ip6_route.h>
 #include <net/netfilter/nf_tables.h>
 #include <net/netfilter/nf_flow_table.h>
@@ -80,10 +82,10 @@ struct flow_offload *flow_offload_alloc(struct nf_conn *ct)
 }
 EXPORT_SYMBOL_GPL(flow_offload_alloc);
 
-static u32 flow_offload_dst_cookie(struct flow_offload_tuple *flow_tuple)
+static u32 flow_offload_dst_cookie(const struct dst_entry *dst)
 {
-	if (flow_tuple->l3proto == NFPROTO_IPV6)
-		return rt6_get_cookie(dst_rt6_info(flow_tuple->dst_cache));
+	if (dst && dst->ops->family == AF_INET6)
+		return rt6_get_cookie(dst_rt6_info(dst));
 
 	return 0;
 }
@@ -106,12 +108,15 @@ static int flow_offload_fill_route(struct flow_offload *flow,
 	struct dst_entry *dst = nft_route_dst_fetch(route, dir);
 	int i, j = 0;
 
-	switch (flow_tuple->l3proto) {
-	case NFPROTO_IPV4:
+	switch (dst->ops->family) {
+	case AF_INET:
 		flow_tuple->mtu = ip_dst_mtu_maybe_forward(dst, true);
 		break;
-	case NFPROTO_IPV6:
+	case AF_INET6:
 		flow_tuple->mtu = ip6_dst_mtu_maybe_forward(dst, true);
+		break;
+	default:
+		flow_tuple->mtu = dst_mtu(dst);
 		break;
 	}
 
@@ -119,23 +124,46 @@ static int flow_offload_fill_route(struct flow_offload *flow,
 	for (i = route->tuple[dir].in.num_encaps - 1; i >= 0; i--) {
 		flow_tuple->encap[j].id = route->tuple[dir].in.encap[i].id;
 		flow_tuple->encap[j].proto = route->tuple[dir].in.encap[i].proto;
+		flow_tuple->encap_pcp[j] = route->tuple[dir].in.encap_pcp[i];
 		if (route->tuple[dir].in.ingress_vlans & BIT(i))
 			flow_tuple->in_vlan_ingress |= BIT(j);
 		j++;
 	}
 
 	flow_tuple->tun = route->tuple[dir].in.tun;
+	flow_tuple->out_tun = route->tuple[dir].out.tun;
+	if (flow_tuple->out_tun.active) {
+		unsigned int tun_hlen =
+			flow_tuple->out_tun.l3_proto == NFPROTO_IPV6 ?
+			sizeof(struct ipv6hdr) : sizeof(struct iphdr);
+
+		if (flow_tuple->out_tun.inner_proto == IPPROTO_GRE)
+			tun_hlen += (flow_tuple->out_tun.gre_flags & GRE_KEY) ?
+				    8 : 4;
+		flow_tuple->mtu = flow_tuple->mtu > tun_hlen ?
+				  flow_tuple->mtu - tun_hlen : 0;
+		if (route->tuple[dir].out.tun_inner_mtu)
+			flow_tuple->mtu = min_t(u16, flow_tuple->mtu,
+						route->tuple[dir].out.tun_inner_mtu);
+		if (flow_tuple->out_tun.l3_proto == NFPROTO_IPV6)
+			flow_tuple->out_tun.flow_word =
+				htonl(0x60000000U |
+				      ((u32)flow_tuple->out_tun.tos << 20)) |
+				(flow_tuple->out_tun.label &
+				 IPV6_FLOWLABEL_MASK);
+	}
 	flow_tuple->encap_num = route->tuple[dir].in.num_encaps;
 	flow_tuple->needs_gso_segment = route->tuple[dir].out.needs_gso_segment;
 	flow_tuple->tun_num = route->tuple[dir].in.num_tuns;
 
 	switch (route->tuple[dir].xmit_type) {
 	case FLOW_OFFLOAD_XMIT_DIRECT:
-		flow_tuple->out.encap_ifidx = dst->dev->ifindex;
-		if (route->tuple[!dir].in.num_tuns) {
+		flow_tuple->out.encap_ifidx =
+			route->tuple[dir].out.hw_ifindex ?: dst->dev->ifindex;
+		if (route->tuple[!dir].in.num_tuns ||
+		    flow_tuple->out_tun.active) {
 			flow_tuple->dst_cache = dst;
-			flow_tuple->dst_cookie =
-				flow_offload_dst_cookie(flow_tuple);
+			flow_tuple->dst_cookie = flow_offload_dst_cookie(dst);
 		} else {
 			dst_release(dst);
 		}
@@ -149,7 +177,7 @@ static int flow_offload_fill_route(struct flow_offload *flow,
 	case FLOW_OFFLOAD_XMIT_NEIGH:
 		flow_tuple->ifidx = route->tuple[dir].out.ifindex;
 		flow_tuple->dst_cache = dst;
-		flow_tuple->dst_cookie = flow_offload_dst_cookie(flow_tuple);
+		flow_tuple->dst_cookie = flow_offload_dst_cookie(dst);
 		break;
 	default:
 		WARN_ON_ONCE(1);
@@ -705,12 +733,10 @@ static void nf_flow_offload_gc_step(struct nf_flowtable *flow_table,
 	} else if (test_bit(NF_FLOW_HW, &flow->flags)) {
 		/* Reuse the existing GC tick for due retries, even on idle peers. */
 		nf_flow_offload_add(flow_table, flow);
-#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
 		/* Reuse this GC traversal; proc readers must never walk flows. */
 		if (data)
 			nf_flow_offload_stats_force(flow_table, flow);
 		else
-#endif
 			nf_flow_offload_stats(flow_table, flow);
 	}
 }
@@ -735,9 +761,27 @@ void nf_flow_table_kick_gc(struct net *net)
 }
 EXPORT_SYMBOL_GPL(nf_flow_table_kick_gc);
 
+void nf_flow_table_hw_resync(struct net *net)
+{
+	struct nf_flowtable *flowtable;
+
+	mutex_lock(&flowtable_lock);
+	list_for_each_entry(flowtable, &flowtables, list) {
+		if (!net_eq(read_pnet(&flowtable->net), net) ||
+		    nf_flowtable_closing(flowtable))
+			continue;
+		WRITE_ONCE(flowtable->hw_resync_pending, true);
+		mod_delayed_work(system_power_efficient_wq,
+				 &flowtable->gc_work, 0);
+	}
+	mutex_unlock(&flowtable_lock);
+}
+EXPORT_SYMBOL_GPL(nf_flow_table_hw_resync);
+
 static void nf_flow_offload_work_gc(struct work_struct *work)
 {
 	struct nf_flowtable *flow_table;
+	bool force_resync;
 #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
 	struct net *net;
 	u64 now;
@@ -745,6 +789,9 @@ static void nf_flow_offload_work_gc(struct work_struct *work)
 #endif
 
 	flow_table = container_of(work, struct nf_flowtable, gc_work.work);
+	if (nf_flowtable_closing(flow_table))
+		return;
+	force_resync = xchg(&flow_table->hw_resync_pending, false);
 #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
 	net = read_pnet(&flow_table->net);
 	now = ktime_to_ms(ktime_get_boottime());
@@ -754,15 +801,16 @@ static void nf_flow_offload_work_gc(struct work_struct *work)
 		flow_table->clients_aggregate_stats =
 			nf_flow_offload_stats_aggregate(flow_table);
 	nf_flow_table_iterate(flow_table, nf_flow_offload_gc_step,
-			      sample && !flow_table->clients_aggregate_stats ?
+			      (force_resync ||
+			       (sample && !flow_table->clients_aggregate_stats)) ?
 			      flow_table : NULL);
+	if (force_resync || (sample && !flow_table->clients_aggregate_stats))
+		nf_flow_offload_stats_flush();
 	if (sample) {
 		flow_table->clients_polled_ms = now;
 		/* Do not hold flowtable_lock: cleanup can flush this GC work
 		 * while holding that lock. Only serialize the per-net snapshot.
 		 */
-		if (!flow_table->clients_aggregate_stats)
-			nf_flow_offload_stats_flush();
 		mutex_lock(&net->ft.clients_sample_lock);
 		now = ktime_to_ms(ktime_get_boottime());
 		if (!net->ft.clients_sequence ||
@@ -777,9 +825,11 @@ static void nf_flow_offload_work_gc(struct work_struct *work)
 		mutex_unlock(&net->ft.clients_sample_lock);
 	}
 #else
-	nf_flow_table_gc_run(flow_table);
+	nf_flow_table_iterate(flow_table, nf_flow_offload_gc_step,
+			      force_resync ? flow_table : NULL);
 #endif
-	queue_delayed_work(system_power_efficient_wq, &flow_table->gc_work, HZ);
+	if (!nf_flowtable_closing(flow_table))
+		queue_delayed_work(system_power_efficient_wq, &flow_table->gc_work, HZ);
 }
 
 static void nf_flow_nat_port_tcp(struct sk_buff *skb, unsigned int thoff,
@@ -898,6 +948,69 @@ int nf_flow_table_init(struct nf_flowtable *flowtable)
 }
 EXPORT_SYMBOL_GPL(nf_flow_table_init);
 
+static bool nf_flow_tuple_encap_matches_vlan(const struct flow_offload_tuple *t,
+					     u16 vid, __be16 proto)
+{
+	unsigned int i;
+
+	for (i = 0; i < t->encap_num; i++) {
+		if (t->encap[i].id == vid && t->encap[i].proto == proto)
+			return true;
+	}
+	return false;
+}
+
+static bool nf_flow_tuple_uses_dev(const struct flow_offload_tuple *t,
+				   const struct flow_offload_tuple *other,
+				   struct net_device *dev)
+{
+	int ifidx = dev->ifindex;
+
+	if (t->xmit_type == FLOW_OFFLOAD_XMIT_TC) {
+		if (t->tc.iifidx == (u32)ifidx)
+			return true;
+	} else if (t->iifidx == ifidx) {
+		return true;
+	}
+
+	switch (t->xmit_type) {
+	case FLOW_OFFLOAD_XMIT_DIRECT:
+		if (t->out.ifidx == (u32)ifidx ||
+		    t->out.encap_ifidx == (u32)ifidx)
+			return true;
+		break;
+	case FLOW_OFFLOAD_XMIT_NEIGH:
+	case FLOW_OFFLOAD_XMIT_XFRM:
+		if (t->ifidx == (u32)ifidx ||
+		    (t->dst_cache && t->dst_cache->dev &&
+		     t->dst_cache->dev->ifindex == ifidx))
+			return true;
+		break;
+	default:
+		break;
+	}
+
+	if (is_vlan_dev(dev)) {
+		struct net_device *real_dev = vlan_dev_real_dev(dev);
+		u16 vid = vlan_dev_vlan_id(dev);
+		__be16 vproto = vlan_dev_vlan_proto(dev);
+
+		if (real_dev) {
+			int real_ifidx = real_dev->ifindex;
+
+			if (t->iifidx == real_ifidx &&
+			    nf_flow_tuple_encap_matches_vlan(t, vid, vproto))
+				return true;
+			if (t->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT &&
+			    t->out.ifidx == (u32)real_ifidx &&
+			    nf_flow_tuple_encap_matches_vlan(other, vid, vproto))
+				return true;
+		}
+	}
+
+	return false;
+}
+
 static void nf_flow_table_do_cleanup(struct nf_flowtable *flow_table,
 				     struct flow_offload *flow, void *data)
 {
@@ -909,8 +1022,10 @@ static void nf_flow_table_do_cleanup(struct nf_flowtable *flow_table,
 	}
 
 	if (net_eq(nf_ct_net(flow->ct), dev_net(dev)) &&
-	    (flow->tuplehash[0].tuple.iifidx == dev->ifindex ||
-	     flow->tuplehash[1].tuple.iifidx == dev->ifindex))
+	    (nf_flow_tuple_uses_dev(&flow->tuplehash[0].tuple,
+				    &flow->tuplehash[1].tuple, dev) ||
+	     nf_flow_tuple_uses_dev(&flow->tuplehash[1].tuple,
+				    &flow->tuplehash[0].tuple, dev)))
 		flow_offload_teardown(flow);
 }
 

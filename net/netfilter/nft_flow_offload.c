@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/build_bug.h>
+#include <linux/if_arp.h>
 #include <linux/etherdevice.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -13,6 +14,7 @@
 #include <linux/netfilter/nf_tables.h>
 #include <net/ip.h>
 #include <net/flow.h>
+#include <net/xfrm.h>
 #include <net/netfilter/nf_tables.h>
 #include <net/netfilter/nf_tables_core.h>
 #include <net/netfilter/nf_conntrack_core.h>
@@ -32,12 +34,22 @@ struct nft_flow_offload {
 	struct nft_flowtable	*flowtable;
 };
 
-static bool nft_flow_offload_skip(struct sk_buff *skb, int family)
+static bool nft_flow_offload_skip(const struct nft_pktinfo *pkt)
 {
-	if (skb_sec_path(skb))
-		return true;
+	struct sk_buff *skb = pkt->skb;
+	struct sec_path *sp = skb_sec_path(skb);
 
-	if (family == NFPROTO_IPV4) {
+	if (sp) {
+		const struct net_device *indev = nft_in(pkt);
+		struct xfrm_state *x = sp->len ? sp->xvec[sp->len - 1] : NULL;
+
+		if (!x || x->props.mode != XFRM_MODE_TUNNEL || !x->if_id ||
+		    !indev || indev->type != ARPHRD_NONE ||
+		    !(indev->flags & IFF_NOARP))
+			return true;
+	}
+
+	if (nft_pf(pkt) == NFPROTO_IPV4) {
 		const struct ip_options *opt;
 
 		opt = &(IPCB(skb)->opt);
@@ -73,11 +85,11 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
 	u8 l4proto, admit_min, pkts;
 	int ret;
 
-	if (nft_flow_offload_skip(pkt->skb, nft_pf(pkt)))
+	if (nft_flow_offload_skip(pkt))
 		goto out;
 
 	ct = nf_ct_get(pkt->skb, &ctinfo);
-	if (!ct)
+	if (!ct || ctinfo == IP_CT_UNTRACKED || nf_ct_is_template(ct))
 		goto out;
 
 	if (unlikely(test_bit(IPS_OFFLOAD_BIT, &ct->status)))
@@ -93,8 +105,6 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
 			goto out;
 		break;
 	case IPPROTO_UDP:
-		if (!test_bit(IPS_SEEN_REPLY_BIT, &ct->status))
-			goto out;
 		break;
 #ifdef CONFIG_NF_CT_PROTO_GRE
 	case IPPROTO_GRE: {
@@ -113,6 +123,24 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
 		goto out;
 	}
 
+	dir = CTINFO2DIR(ctinfo);
+	{
+		bool obs_ok = nf_flow_sqm_observe(nft_net(pkt), pkt->skb, ct, dir,
+						  nft_in(pkt), nft_out(pkt),
+						  nft_thoff(pkt));
+
+		if (!nf_flow_sqm_enforce_l7(nft_net(pkt), ct)) {
+			regs->verdict.code = NF_DROP;
+			return;
+		}
+		nf_flow_sqm_stamp_ct_skb(nft_net(pkt), ct, pkt->skb);
+		if (!obs_ok)
+			goto out;
+	}
+
+	if (l4proto == IPPROTO_UDP && !test_bit(IPS_SEEN_REPLY_BIT, &ct->status))
+		goto out;
+
 	if (nf_ct_ext_exist(ct, NF_CT_EXT_HELPER) ||
 	    ct->status & (IPS_SEQ_ADJUST | IPS_NAT_CLASH))
 		goto out;
@@ -126,11 +154,6 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
 		pkts++;
 		WRITE_ONCE(ct->ft_admit_pkts, pkts);
 	}
-
-	dir = CTINFO2DIR(ctinfo);
-	if (!nf_flow_sqm_observe(nft_net(pkt), pkt->skb, ct, dir,
-				 nft_in(pkt), nft_out(pkt), nft_thoff(pkt)))
-		goto out;
 
 	if (pkts < admit_min) {
 #ifdef CONFIG_NF_CONNTRACK_MARK
@@ -284,10 +307,16 @@ static int flow_offload_netdev_event(struct notifier_block *this,
 {
 	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
 
-	if (event != NETDEV_DOWN)
-		return NOTIFY_DONE;
-
-	nf_flow_table_cleanup(dev);
+	switch (event) {
+	case NETDEV_DOWN:
+	case NETDEV_UNREGISTER:
+	case NETDEV_CHANGEMTU:
+	case NETDEV_CHANGEADDR:
+		nf_flow_table_cleanup(dev);
+		break;
+	default:
+		break;
+	}
 
 	return NOTIFY_DONE;
 }

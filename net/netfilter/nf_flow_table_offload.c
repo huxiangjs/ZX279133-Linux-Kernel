@@ -7,6 +7,7 @@
 #include <linux/netfilter.h>
 #include <linux/rhashtable.h>
 #include <linux/netdevice.h>
+#include <linux/etherdevice.h>
 #include <linux/tc_act/tc_csum.h>
 #include <net/flow_offload.h>
 #include <net/ip_tunnels.h>
@@ -508,10 +509,17 @@ static int flow_offload_port_snat(struct net *net,
 				  enum flow_offload_tuple_dir dir,
 				  struct nf_flow_rule *flow_rule)
 {
-	struct flow_action_entry *entry = flow_action_entry_next(flow_rule);
+	u8 proto = flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple.l4proto;
+	struct flow_action_entry *entry;
 	u32 mask, port;
 	u32 offset;
 
+	if (proto != IPPROTO_TCP && proto != IPPROTO_UDP)
+		return (flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple.src_port !=
+			flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple.dst_port) ?
+		       -EOPNOTSUPP : 0;
+
+	entry = flow_action_entry_next(flow_rule);
 	if (!entry)
 		return -E2BIG;
 
@@ -542,10 +550,17 @@ static int flow_offload_port_dnat(struct net *net,
 				  enum flow_offload_tuple_dir dir,
 				  struct nf_flow_rule *flow_rule)
 {
-	struct flow_action_entry *entry = flow_action_entry_next(flow_rule);
+	u8 proto = flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple.l4proto;
+	struct flow_action_entry *entry;
 	u32 mask, port;
 	u32 offset;
 
+	if (proto != IPPROTO_TCP && proto != IPPROTO_UDP)
+		return (flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple.dst_port !=
+			flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple.src_port) ?
+		       -EOPNOTSUPP : 0;
+
+	entry = flow_action_entry_next(flow_rule);
 	if (!entry)
 		return -E2BIG;
 
@@ -645,6 +660,28 @@ static int flow_offload_encap_tunnel(const struct flow_offload *flow,
 	struct dst_entry *dst;
 
 	this_tuple = &flow->tuplehash[dir].tuple;
+	if (this_tuple->out_tun.active) {
+		if (this_tuple->out_tun.l3_proto != NFPROTO_IPV6 ||
+		    this_tuple->out_tun.inner_proto != IPPROTO_IPIP)
+			return -EOPNOTSUPP;
+
+		memset(&flow_rule->tun_info, 0, sizeof(flow_rule->tun_info));
+		flow_rule->tun_info.mode = IP_TUNNEL_INFO_TX |
+					   IP_TUNNEL_INFO_IPV6;
+		flow_rule->tun_info.key.u.ipv6.src = this_tuple->out_tun.src_v6;
+		flow_rule->tun_info.key.u.ipv6.dst = this_tuple->out_tun.dst_v6;
+		flow_rule->tun_info.key.tos = this_tuple->out_tun.tos;
+		flow_rule->tun_info.key.ttl = this_tuple->out_tun.ttl;
+		flow_rule->tun_info.key.label = this_tuple->out_tun.label;
+
+		entry = flow_action_entry_next(flow_rule);
+		if (!entry)
+			return -E2BIG;
+		entry->id = FLOW_ACTION_TUNNEL_ENCAP;
+		entry->tunnel = &flow_rule->tun_info;
+		return 0;
+	}
+
 	if (this_tuple->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT)
 		return 0;
 
@@ -669,9 +706,22 @@ static int flow_offload_decap_tunnel(const struct flow_offload *flow,
 				     enum flow_offload_tuple_dir dir,
 				     struct nf_flow_rule *flow_rule)
 {
-	const struct flow_offload_tuple *other_tuple;
+	const struct flow_offload_tuple *this_tuple, *other_tuple;
 	struct flow_action_entry *entry;
 	struct dst_entry *dst;
+
+	this_tuple = &flow->tuplehash[dir].tuple;
+	if (this_tuple->tun_num == 1) {
+		if (this_tuple->tun.l3_proto != NFPROTO_IPV6 ||
+		    this_tuple->tun.inner_proto != IPPROTO_IPIP)
+			return -EOPNOTSUPP;
+
+		entry = flow_action_entry_next(flow_rule);
+		if (!entry)
+			return -E2BIG;
+		entry->id = FLOW_ACTION_TUNNEL_DECAP;
+		return 0;
+	}
 
 	other_tuple = &flow->tuplehash[!dir].tuple;
 	if (other_tuple->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT)
@@ -761,23 +811,34 @@ int nf_flow_rule_route_ipv4(struct net *net, struct flow_offload *flow,
 			    enum flow_offload_tuple_dir dir,
 			    struct nf_flow_rule *flow_rule)
 {
-	if (nf_flow_rule_route_common(net, flow, dir, flow_rule) < 0)
-		return -1;
+	int err;
+
+	err = nf_flow_rule_route_common(net, flow, dir, flow_rule);
+	if (err < 0)
+		return err;
 
 	if (test_bit(NF_FLOW_SNAT, &flow->flags)) {
-		if (flow_offload_ipv4_snat(net, flow, dir, flow_rule) < 0 ||
-		    flow_offload_port_snat(net, flow, dir, flow_rule) < 0)
-			return -1;
+		err = flow_offload_ipv4_snat(net, flow, dir, flow_rule);
+		if (err < 0)
+			return err;
+		err = flow_offload_port_snat(net, flow, dir, flow_rule);
+		if (err < 0)
+			return err;
 	}
 	if (test_bit(NF_FLOW_DNAT, &flow->flags)) {
-		if (flow_offload_ipv4_dnat(net, flow, dir, flow_rule) < 0 ||
-		    flow_offload_port_dnat(net, flow, dir, flow_rule) < 0)
-			return -1;
+		err = flow_offload_ipv4_dnat(net, flow, dir, flow_rule);
+		if (err < 0)
+			return err;
+		err = flow_offload_port_dnat(net, flow, dir, flow_rule);
+		if (err < 0)
+			return err;
 	}
 	if (test_bit(NF_FLOW_SNAT, &flow->flags) ||
-	    test_bit(NF_FLOW_DNAT, &flow->flags))
-		if (flow_offload_ipv4_checksum(net, flow, flow_rule) < 0)
-			return -1;
+	    test_bit(NF_FLOW_DNAT, &flow->flags)) {
+		err = flow_offload_ipv4_checksum(net, flow, flow_rule);
+		if (err < 0)
+			return err;
+	}
 
 	if (flow_offload_redirect(net, flow, dir, flow_rule) < 0)
 		return -1;
@@ -790,18 +851,27 @@ int nf_flow_rule_route_ipv6(struct net *net, struct flow_offload *flow,
 			    enum flow_offload_tuple_dir dir,
 			    struct nf_flow_rule *flow_rule)
 {
-	if (nf_flow_rule_route_common(net, flow, dir, flow_rule) < 0)
-		return -1;
+	int err;
+
+	err = nf_flow_rule_route_common(net, flow, dir, flow_rule);
+	if (err < 0)
+		return err;
 
 	if (test_bit(NF_FLOW_SNAT, &flow->flags)) {
-		if (flow_offload_ipv6_snat(net, flow, dir, flow_rule) < 0 ||
-		    flow_offload_port_snat(net, flow, dir, flow_rule) < 0)
-			return -1;
+		err = flow_offload_ipv6_snat(net, flow, dir, flow_rule);
+		if (err < 0)
+			return err;
+		err = flow_offload_port_snat(net, flow, dir, flow_rule);
+		if (err < 0)
+			return err;
 	}
 	if (test_bit(NF_FLOW_DNAT, &flow->flags)) {
-		if (flow_offload_ipv6_dnat(net, flow, dir, flow_rule) < 0 ||
-		    flow_offload_port_dnat(net, flow, dir, flow_rule) < 0)
-			return -1;
+		err = flow_offload_ipv6_dnat(net, flow, dir, flow_rule);
+		if (err < 0)
+			return err;
+		err = flow_offload_port_dnat(net, flow, dir, flow_rule);
+		if (err < 0)
+			return err;
 	}
 
 	if (flow_offload_redirect(net, flow, dir, flow_rule) < 0)
@@ -1025,6 +1095,7 @@ static void nf_flow_offload_init(struct flow_cls_offload *cls_flow,
 	cls_flow->common.extack = extack;
 	cls_flow->command = cmd;
 	cls_flow->cookie = (unsigned long)tuple;
+	cls_flow->mtu = tuple ? tuple->mtu : 0;
 }
 
 static bool nf_flow_hw_dir_due(const struct nf_flow_hw_dir *hw)
@@ -1684,10 +1755,30 @@ nf_flow_offload_work_alloc(struct nf_flowtable *flowtable,
 	return offload;
 }
 
+static bool nf_flow_offload_tuple_tun_supported(const struct flow_offload_tuple *t)
+{
+	if (t->xmit_type == FLOW_OFFLOAD_XMIT_XFRM)
+		return false;
+	if (t->xmit_type == FLOW_OFFLOAD_XMIT_DIRECT &&
+	    is_zero_ether_addr(t->out.h_dest))
+		return false;
+	if (t->tun_num > 1)
+		return false;
+	if (t->tun_num == 1 &&
+	    !(t->tun.l3_proto == NFPROTO_IPV6 &&
+	      t->tun.inner_proto == IPPROTO_IPIP))
+		return false;
+	if (t->out_tun.active &&
+	    !(t->out_tun.l3_proto == NFPROTO_IPV6 &&
+	      t->out_tun.inner_proto == IPPROTO_IPIP))
+		return false;
+	return true;
+}
+
 static bool nf_flow_offload_unsupported(struct flow_offload *flow)
 {
-	if (flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple.tun_num ||
-	    flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple.tun_num)
+	if (!nf_flow_offload_tuple_tun_supported(&flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple) ||
+	    !nf_flow_offload_tuple_tun_supported(&flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple))
 		return true;
 
 	return false;
@@ -1805,6 +1896,25 @@ void nf_flow_offload_stats(struct nf_flowtable *flowtable,
 	flow_offload_queue_work(offload);
 }
 
+void nf_flow_offload_stats_force(struct nf_flowtable *table, struct flow_offload *flow)
+{
+	struct flow_offload_work *offload;
+
+	if (nf_flowtable_closing(table) ||
+	    test_bit(NF_FLOW_TEARDOWN, &flow->flags) ||
+	    test_bit(NF_FLOW_WANT_DEL, &flow->flags) ||
+	    test_bit(NF_FLOW_HW_DYING, &flow->flags) ||
+	    test_bit(NF_FLOW_HW_DEAD, &flow->flags) ||
+	    !nf_flow_offload_has_hw(flow))
+		return;
+#ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
+	WRITE_ONCE(flow->hw_stats_next, 1);
+#endif
+	offload = nf_flow_offload_work_alloc(table, flow, FLOW_CLS_STATS);
+	if (offload)
+		flow_offload_queue_work(offload);
+}
+
 #ifdef CONFIG_NF_FLOW_TABLE_CLIENT_STATS
 bool nf_flow_offload_stats_aggregate(struct nf_flowtable *table)
 {
@@ -1830,17 +1940,6 @@ bool nf_flow_offload_stats_aggregate(struct nf_flowtable *table)
 	}
 	up_read(&table->flow_block_lock);
 	return found && supported;
-}
-
-void nf_flow_offload_stats_force(struct nf_flowtable *table, struct flow_offload *flow)
-{
-	struct flow_offload_work *offload;
-
-	if (!nf_flow_offload_has_hw(flow))
-		return;
-	offload = nf_flow_offload_work_alloc(table, flow, FLOW_CLS_STATS);
-	if (offload)
-		flow_offload_queue_work(offload);
 }
 
 void nf_flow_offload_stats_flush(void)
