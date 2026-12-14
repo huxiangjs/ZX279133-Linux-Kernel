@@ -66,8 +66,8 @@
 	 * `sky_valied_vid = <0x02 0x05 0x04 0x00 0x01>`):
 	 *  - reset: gpio0.0 (OEM code 0x163; KEY_RESTART is the more
 	 *           descriptive mainline equivalent)
-	 *  - wps:   gpio1.7 (OEM code 0x211 = KEY_WPS_BUTTON)
-	 *  - wlan:  gpio1.6 (OEM code 0xee  = KEY_WLAN)
+	 *  - wps:   gpio1.7 (OEM code 0x211) -- NOT populated on SK-D840N
+	 *  - wlan:  gpio1.6 (OEM code 0xee)  -- NOT populated on SK-D840N
 	 * The OEM `key_maps` node (zx-code -> LED flash-cycle mapping for
 	 * factory reset) is vendor-firmware magic and deliberately omitted;
 	 * userspace policy belongs in the rootfs.
@@ -82,6 +82,10 @@
 			debounce-interval = <60>;
 		};
 
+		/* wps/wlan are NOT populated on the SK-D840N (user-confirmed by
+		 * physical test 2026-12-14: only reset exists and works). Kept
+		 * here for reference, disabled.
+		 *
 		button-wps {
 			label = "wps";
 			gpios = <&gpio1 7 GPIO_ACTIVE_LOW>;
@@ -95,6 +99,7 @@
 			linux,code = <KEY_WLAN>;
 			debounce-interval = <60>;
 		};
+		 */
 	};
 
 	/*
