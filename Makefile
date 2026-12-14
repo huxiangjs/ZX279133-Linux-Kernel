@@ -1665,10 +1665,10 @@ dtbindingtree := Documentation/devicetree/bindings
 ifneq ($(dtstree),)
 
 %.dtb: dtbs_prepare
-	$(Q)$(MAKE) $(build)=$(dtstree) $(dtstree)/$@
+	$(Q)$(MAKE) $(build)=$(dtstree) $(dtstree)/$(patsubst $(dtstree)/%,%,$@)
 
 %.dtbo: dtbs_prepare
-	$(Q)$(MAKE) $(build)=$(dtstree) $(dtstree)/$@
+	$(Q)$(MAKE) $(build)=$(dtstree) $(dtstree)/$(patsubst $(dtstree)/%,%,$@)
 
 PHONY += dtbs dtbs_prepare dtbs_install dtbs_check
 dtbs: dtbs_prepare
