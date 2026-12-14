@@ -61,6 +61,17 @@
 		};
 	};
 
+	/*
+	 * Front-panel buttons from OEM `keys` (`zxic,gpio-keys`,
+	 * `sky_valied_vid = <0x02 0x05 0x04 0x00 0x01>`):
+	 *  - reset: gpio0.0 (OEM code 0x163; KEY_RESTART is the more
+	 *           descriptive mainline equivalent)
+	 *  - wps:   gpio1.7 (OEM code 0x211 = KEY_WPS_BUTTON)
+	 *  - wlan:  gpio1.6 (OEM code 0xee  = KEY_WLAN)
+	 * The OEM `key_maps` node (zx-code -> LED flash-cycle mapping for
+	 * factory reset) is vendor-firmware magic and deliberately omitted;
+	 * userspace policy belongs in the rootfs.
+	 */
 	keys {
 		compatible = "gpio-keys";
 
@@ -68,6 +79,20 @@
 			label = "reset";
 			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
 			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+
+		button-wps {
+			label = "wps";
+			gpios = <&gpio1 7 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WPS_BUTTON>;
+			debounce-interval = <60>;
+		};
+
+		button-wlan {
+			label = "wlan";
+			gpios = <&gpio1 6 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WLAN>;
 			debounce-interval = <60>;
 		};
 	};
