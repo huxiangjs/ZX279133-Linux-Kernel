@@ -8,5 +8,4 @@
 #include <linux/init.h>
 #include <linux/export.h>
 
-/* This is needed only for drivers/sbus/char/openprom.c */
-EXPORT_SYMBOL(saved_command_line);
+/* saved_command_line is exported generically from init/main.c now. */
