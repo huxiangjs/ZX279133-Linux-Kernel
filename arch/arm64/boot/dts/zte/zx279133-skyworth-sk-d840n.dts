@@ -11,16 +11,12 @@
  *              (32 MiB unused OEM woe_ddr @ 0x91000000 reclaimed in-place for
  *              NPU SE-DDR; 576 KiB EL3 Secure Monitor / PSCI @ 0x9ff70000)
  *  - Flash:    256 MiB SPI-NAND (GigaDevice GD5F2GM7UExxG, 128 KiB eraseblock)
- *              on &spifc @ 50 MHz:
- *                * 32 MiB stock `zxboot` `kernel1` pure-FIT slot @ 0x02200000
- *                  (U-Boot boots `#conf@133` directly and skips `kernel0` once
- *                  formatted as UBI).
- *                * 196 MiB concatenated shared dynamic UBI (`ubiconcat0` 32M @
- *                  0x00200000 + `ubiconcat1` 164M @ 0x05c00000).
- *                * Read-only factory/calibration partitions preserved in-place:
- *                  `boot` (2M @ 0x0), `others` (6M @ 0x4200000),
- *                  `parameter tags` (4M @ 0x4800000), `usercfg` (8M @ 0x4c00000),
- *                  `middleware` (4M @ 0x5400000), and `wlan` (4M @ 0x5800000).
+ *              on &spifc @ 50 MHz.  The partition table is deliberately not
+ *              part of the DT: U-Boot passes it as the "mtdparts=" boot
+ *              parameter (kernel cmdlinepart parser), so the layout lives
+ *              solely in the U-Boot environment (single source of truth):
+ *                whole (256M @ 0x0), boot (2M @ 0x0), kernel (32M @ 0x200000),
+ *                dtb (1M @ 0x2200000), root (UBIFS ~221M @ 0x2300000).
  *  - Ethernet: 1x 2.5GbE Realtek RTL8226 / RTL8221B (C45 @ MDIO1 PHY 5 -> NPPT,
  *              hardware 2500Base-X / SGMII auto-rate adaptation -> lan1)
  *              3x 1GbE internal GE PHYs 0xb..0xd (@ MDIO0 -> SMAC1..3 -> lan2..4)
@@ -191,33 +187,6 @@
 		};
 	};
 
-	/*
-	 * Concatenate the two non-contiguous reclaimable SPI-NAND spans into a
-	 * single 196 MiB (0x0c400000) shared dynamic UBI ("ubi0:rootfs" +
-	 * "ubi0:rootfs_data") while preserving `parameter tags`, `usercfg`,
-	 * `middleware`, and `wlan` read-only at their stock offsets for
-	 * multi-batch BOSA calibration:
-	 *  - ubiconcat0:  32 MiB @ 0x00200000 (reclaimed OEM kernel0)
-	 *  - ubiconcat1: 164 MiB @ 0x05c00000 (merged phoneapp0..awifi)
-	 */
-	ubi-concat {
-		compatible = "mtd-concat";
-		zte,boot-mode-mask = <0x3>;
-		zte,boot-mode-match = <0x3>;
-		devices = <&ubiconcat0 &ubiconcat1>;
-
-		partitions {
-			compatible = "fixed-partitions";
-			#address-cells = <1>;
-			#size-cells = <1>;
-
-			partition@0 {
-				compatible = "linux,ubi";
-				label = "ubi";
-				reg = <0x00000000 0x0c400000>;
-			};
-		};
-	};
 };
 
 /* Enable second USB 3.1 xHCI controller (&usb3 is already enabled in template). */
@@ -294,80 +263,13 @@
 	flash@0 {
 		compatible = "spi-nand";
 		reg = <0>;
-		partitions-only;
 		spi-max-frequency = <50000000>;
 		spi-tx-bus-width = <1>;
 		spi-rx-bus-width = <1>;
-
-		partitions {
-			compatible = "fixed-partitions";
-			#address-cells = <1>;
-			#size-cells = <1>;
-
-			partition@0 {
-				label = "boot";
-				reg = <0x00000000 0x00200000>;
-				read-only;
-			};
-
-			/*
-			 * Reclaimed OEM kernel0 (32 MiB). Stock zxboot checks
-			 * for 0x99999999 magic, skips UBI ("UBI#"), and boots
-			 * kernel1 @ 0x02200000 automatically.
-			 */
-			ubiconcat0: partition@200000 {
-				label = "ubiconcat0";
-				reg = <0x00200000 0x02000000>;
-			};
-
-			partition@2200000 {
-				label = "kernel1";
-				reg = <0x02200000 0x02000000>;
-			};
-
-			/* UpModeInfo/BootImageNum @ +0x0, ZXICVID (0x13300005) @ +0x580000. */
-			partition@4200000 {
-				label = "others";
-				reg = <0x04200000 0x00600000>;
-				read-only;
-			};
-
-			/* Primary TAGH0201 paramtag (MAC, PON SN, model SK-D840N). */
-			partition@4800000 {
-				label = "parameter tags";
-				reg = <0x04800000 0x00400000>;
-				read-only;
-			};
-
-			/* Preserved JFFS2: BOB_CHIP_SELECT & *_datas_backup BOSA LUTs. */
-			partition@4c00000 {
-				label = "usercfg";
-				reg = <0x04c00000 0x00800000>;
-				read-only;
-			};
-
-			/* Preserved JFFS2 (/important_bak): backup paramtag & flag_type_bak. */
-			partition@5400000 {
-				label = "middleware";
-				reg = <0x05400000 0x00400000>;
-				read-only;
-			};
-
-			/* Preserved JFFS2: primary GN28L95/96/97_datas & UX336x.ini LUTs. */
-			partition@5800000 {
-				label = "wlan";
-				reg = <0x05800000 0x00400000>;
-				read-only;
-			};
-
-			/*
-			 * Merged OEM phoneapp0 (2M) + phoneapp1 (2M) + osgi0 (30M)
-			 * + osgi1 (30M) + plugin_data (96M) + awifi (4M) = 164 MiB.
-			 */
-			ubiconcat1: partition@5c00000 {
-				label = "ubiconcat1";
-				reg = <0x05c00000 0x0a400000>;
-			};
-		};
+		/*
+		 * Partition table comes from U-Boot's "mtdparts=" boot
+		 * parameter (kernel cmdlinepart parser, CONFIG_MTD_CMDLINE_PARTS);
+		 * this node carries no fixed-partitions and no "partitions-only".
+		 */
 	};
 };
