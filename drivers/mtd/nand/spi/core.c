@@ -2203,6 +2203,12 @@ static int spinand_probe(struct spi_mem *mem)
 	mutex_init(&spinand->lock);
 	mtd = spinand_to_mtd(spinand);
 	mtd->dev.parent = &mem->spi->dev;
+	/*
+	 * Expose the MTD as "spi-nand0" so its name matches the mtd-id used by
+	 * U-Boot's "mtdparts=" boot parameter; the cmdlinepart parser binds
+	 * partitions by exact match on mtd->name.
+	 */
+	mtd->name = "spi-nand0";
 
 	ret = spinand_init(spinand);
 	if (ret)
@@ -2224,7 +2230,13 @@ static int spinand_probe(struct spi_mem *mem)
 
 		ret = mtd_device_parse_register_partitions_only(mtd, ofpart_types, NULL);
 	} else {
-		ret = mtd_device_register(mtd, NULL, 0);
+		/*
+		 * Not "partitions-only": let the standard parsers decide.  The
+		 * default list is {"cmdlinepart", "ofpart"}, so a "mtdparts="
+		 * boot parameter (or DT fixed-partitions) is honoured; failing
+		 * both, the whole device is exposed as before.
+		 */
+		ret = mtd_device_parse_register(mtd, NULL, NULL, NULL, 0);
 	}
 	if (ret)
 		goto err_spinand_cleanup;
