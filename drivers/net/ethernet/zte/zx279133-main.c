@@ -10,11 +10,13 @@
 #include <linux/etherdevice.h>
 #include <linux/firmware.h>
 #include <linux/hash.h>
+#include <linux/hex.h>
 #include <linux/if_arp.h>
 #include <linux/if_bridge.h>
 #include <linux/if_vlan.h>
 #include <linux/inet.h>
 #include <linux/inetdevice.h>
+#include <linux/init.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/ip.h>
@@ -1456,6 +1458,29 @@ static const struct attribute_group zx279133_accel_group = {
 	.attrs = zx279133_accel_attrs,
 };
 
+/*
+ * Set the base MAC from U-Boot's "ethaddr=" boot parameter.  U-Boot passes
+ * only the base address; the GE/PON registration paths derive the per-port
+ * MACs from it.  Returns 0 and programs ndev->dev_addr on success, or a
+ * negative errno when the parameter is absent or malformed.
+ */
+static int zx279133_ethaddr_from_cmdline(struct net_device *ndev)
+{
+	const char *p;
+	u8 mac[ETH_ALEN];
+
+	p = strstr(saved_command_line, "ethaddr=");
+	if (!p)
+		return -EINVAL;
+
+	p += sizeof("ethaddr=") - 1;
+	if (!mac_pton(p, mac))
+		return -EINVAL;
+
+	eth_hw_addr_set(ndev, mac);
+	return 0;
+}
+
 static int zx279133_eth_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2005,8 +2030,14 @@ static int zx279133_eth_probe(struct platform_device *pdev)
 	if (ret == -EPROBE_DEFER ||
 	    (ret && of_property_present(dev->of_node, "nvmem-cells")))
 		return dev_err_probe(dev, ret, "failed to read factory MAC address\n");
-	if (ret)
-		eth_hw_addr_random(ndev);
+	if (ret) {
+		/*
+		 * No factory MAC in DT/nvmem: fall back to U-Boot's "ethaddr="
+		 * boot parameter, and only then to a random address.
+		 */
+		if (zx279133_ethaddr_from_cmdline(ndev))
+			eth_hw_addr_random(ndev);
+	}
 	netif_carrier_off(ndev);
 
 	netif_napi_add(ndev, &eth->napi, zx279133_idm_rx_poll);

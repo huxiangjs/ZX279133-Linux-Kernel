@@ -2942,7 +2942,13 @@ static int zx279133_ge_register(struct zx279133_lan_service *service,
 	WRITE_ONCE(eth->phys_ports[port_idx].ndev, ndev);
 	mutex_unlock(&eth->datapath_lock);
 	ether_addr_copy(addr, eth->ndev->dev_addr);
-	addr[5] ^= (port_idx < 3) ? (port_idx + 1) : 0x05;
+	/*
+	 * Consecutive per-port MACs from the primary (lan1 = base):
+	 * lan4 = base+3, lan3 = base+2, lan2 = base+1.  port_idx 0/1/2 map
+	 * to reg3/reg2/reg1; reg0 (port_idx 3) is unused and keeps 0x05 so it
+	 * cannot collide with the primary.
+	 */
+	addr[5] += (port_idx < 3) ? (3 - port_idx) : 0x05;
 	eth_hw_addr_set(ndev, addr);
 
 	return 0;

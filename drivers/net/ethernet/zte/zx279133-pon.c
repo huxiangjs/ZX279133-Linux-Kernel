@@ -8868,7 +8868,8 @@ static int zx279133_pon_probe(struct platform_device *pdev)
 			strscpy(ndev->name, "pon", IFNAMSIZ);
 	}
 	ether_addr_copy(addr, pon->eth->ndev->dev_addr);
-	addr[5] ^= 0x04;
+	/* PON = base+4, continuing the lan1..lan4 (+0..+3) sequence. */
+	addr[5] += 0x04;
 	eth_hw_addr_set(ndev, addr);
 	ndev->netdev_ops = &zx279133_pon_netdev_ops;
 	ndev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
