@@ -11,6 +11,7 @@
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/iopoll.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -148,6 +149,7 @@ static const struct xhci_plat_priv xhci_plat_brcm = {
 #define ZX_USB_MODE_ZX133_MASK		0x1fU
 #define ZX_USB_MODE_ZX133_VAL		0x07U
 #define ZX_USB_MODE_ZX132_VAL		0x03U
+#define ZX_USB_AXI_NONCOHERENT_VAL	0x00020002U
 #define ZX_USB_AXI_COHERENT_VAL		0x20022002U
 
 #define ZX_USB_CCI_S2_SNOOP_EN		BIT(0)
@@ -231,6 +233,60 @@ static void xhci_zx279133_plat_start(struct usb_hcd *hcd)
 	xhci_zx279133_set_wrapper_bit(hcd);
 }
 
+static void xhci_zx279133_force_noncoherent(struct device *dev,
+					    struct usb_hcd *hcd)
+{
+	dev_clear_dma_coherent(dev);
+	dev_clear_dma_skip_sync(dev);
+	if (hcd->self.sysdev && hcd->self.sysdev != dev) {
+		dev_clear_dma_coherent(hcd->self.sysdev);
+		dev_clear_dma_skip_sync(hcd->self.sysdev);
+	}
+}
+
+static void xhci_zx279133_quiesce_before_axi_switch(struct device *dev,
+						    struct usb_hcd *hcd,
+						    u32 port)
+{
+	struct xhci_op_regs __iomem *op_regs =
+		hcd->regs + (readl(hcd->regs) & HC_LENGTH);
+	u32 cmd = readl(&op_regs->command);
+	u32 sts = 0;
+
+	if (!(cmd & CMD_RUN))
+		return;
+
+	writel(cmd & ~(CMD_RUN | XHCI_IRQS), &op_regs->command);
+	if (readl_poll_timeout_atomic(&op_regs->status, sts, sts & STS_HALT,
+				      100, XHCI_MAX_HALT_USEC))
+		dev_warn(dev, "USB%u timed out halting before AXI mode switch (sts=0x%x)\n",
+			 port, sts);
+}
+
+static int xhci_zx279133_resume_quirk(struct usb_hcd *hcd)
+{
+	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
+	u32 clk_rst_off, clk_rst = 0;
+
+	if (!priv->zx_active)
+		return 0;
+	if (!priv->zx_is_132 && priv->zx_usb_phy)
+		regmap_update_bits(priv->zx_usb_phy, ZX_USB_PHY_TRIM_OFF,
+				   ZX_USB_PHY_TRIM_ZX133_BIT,
+				   ZX_USB_PHY_TRIM_ZX133_BIT);
+	if (priv->zx_usb_top) {
+		if (priv->zx_axi_val)
+			regmap_write(priv->zx_usb_top, priv->zx_axi_off,
+				     priv->zx_axi_val);
+		clk_rst_off = priv->zx_port ? ZX_USB_TOP_PORT1_CLK_RST :
+					      ZX_USB_TOP_PORT0_CLK_RST;
+		if (!regmap_read(priv->zx_usb_top, clk_rst_off, &clk_rst) &&
+		    (clk_rst & ZX_USB_CLK_RST_ENABLE) == ZX_USB_CLK_RST_ENABLE)
+			xhci_zx279133_set_wrapper_bit(hcd);
+	}
+	return 0;
+}
+
 static int xhci_zx279133_post_resume_quirk(struct usb_hcd *hcd)
 {
 	/* Re-assert wrapper bit in case xhci_resume() triggered a reset */
@@ -246,7 +302,9 @@ static void xhci_zx279133_ensure_coherency(struct device *dev,
 					   u32 port, u32 axi_off,
 					   bool is_zx279132)
 {
-	u32 axi_cur = 0, cci_cur = 0;
+	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
+	bool coherent = dev_dma_coherent(dev);
+	u32 axi_cur = 0, axi_target, cci_cur = 0;
 
 	/* Ensure xHCI wrapper (+0x20b0 BIT(26)) is active before xhci_gen_setup */
 	xhci_zx279133_set_wrapper_bit(hcd);
@@ -258,38 +316,71 @@ static void xhci_zx279133_ensure_coherency(struct device *dev,
 				   ZX_USB_PHY_TRIM_ZX133_BIT);
 
 	/*
-	 * Ensure USB AXI DMA coherency matches OEM pre-bootm zxboot
-	 * (0x20022002). On ZX279133s (EL1 Secure Boot), early U-Boot usb_init
-	 * writes 0x00020002 and relies on zxboot to upgrade it to 0x20022002
-	 * before Linux; booting via direct 'bootm' bypasses zxboot and leaves
-	 * dma-coherent xHCI rings degraded under high-rate USB3 I/O.
+	 * If DT requests dma-coherent on ZX279133/ZX279132, verify CCI-400 S2
+	 * snoop control (0x01903000) is actually enabled. On ZX279133s Secure
+	 * Boot (EL1, e.g. F7005MV3), 0x01903000 is Secure-locked (RAZ/WI:
+	 * 0x0 -> 0x0) and running SuperSpeed Bulk-IN under dma-coherent +
+	 * 0x20022002 wedges endpoints into stop-endpoint timeout ('HC died',
+	 * #167). Force non-coherent DMA whenever CCI S2 cannot be verified.
 	 */
-	regmap_read(usb_top, axi_off, &axi_cur);
-	if (axi_cur != ZX_USB_AXI_COHERENT_VAL) {
-		u32 axi_verify = 0;
+	if (coherent) {
+		bool cci_verified = false;
 
-		regmap_write(usb_top, axi_off, ZX_USB_AXI_COHERENT_VAL);
-		regmap_read(usb_top, axi_off, &axi_verify);
-		dev_info(dev, "USB%u normalized AXI coherency (0x%x -> 0x%x)\n",
-			 port, axi_cur, axi_verify);
+		if (!is_zx279132 && usb_cci) {
+			regmap_read(usb_cci, 0, &cci_cur);
+			if (cci_cur & ZX_USB_CCI_S2_SNOOP_EN) {
+				cci_verified = true;
+			} else {
+				u32 cci_verify = 0;
+
+				regmap_write(usb_cci, 0, ZX_USB_CCI_S2_ENABLE);
+				regmap_read(usb_cci, 0, &cci_verify);
+				if (cci_verify & ZX_USB_CCI_S2_SNOOP_EN) {
+					cci_verified = true;
+					dev_info(dev, "USB%u enabled CCI S2 snoop (0x%x -> 0x%x)\n",
+						 port, cci_cur, cci_verify);
+				} else {
+					dev_info(dev, "USB%u CCI S2 snoop unavailable in EL1 (0x%x -> 0x%x), falling back to non-coherent DMA\n",
+						 port, cci_cur, cci_verify);
+				}
+			}
+		} else {
+			dev_info(dev, "USB%u unverified dma-coherent DT without CCI S2, forcing non-coherent DMA\n",
+				 port);
+		}
+
+		if (!cci_verified) {
+			xhci_zx279133_force_noncoherent(dev, hcd);
+			coherent = false;
+		}
 	}
 
 	/*
-	 * Ensure ZX279133 CCI-400 S2 snoop control (0x01903000) is enabled
-	 * (OEM U-Boot writes 0x40000001 on both 133 and 133s). Strictly
-	 * skipped on ZX279132 which has a different CCI slave map.
+	 * Match USB AXI DMA attributes (0x1500001c/0x15000020) to Linux DMA
+	 * coherency: 0x20022002 (shareable/coherent) only when hardware CCI
+	 * snoop is verified, or 0x00020002 (OEM EL1 non-coherent, sg351 @
+	 * 0x48fa4) for software-managed non-coherent DMA (MT_NORMAL_NC rings
+	 * + dc cvac/ivac), bypassing CCI-400 S2 completely.
 	 */
-	if (!is_zx279132 && usb_cci) {
-		regmap_read(usb_cci, 0, &cci_cur);
-		if (!(cci_cur & ZX_USB_CCI_S2_SNOOP_EN)) {
-			u32 cci_verify = 0;
+	axi_target = coherent ? ZX_USB_AXI_COHERENT_VAL :
+				ZX_USB_AXI_NONCOHERENT_VAL;
+	regmap_read(usb_top, axi_off, &axi_cur);
+	if (axi_cur != axi_target) {
+		u32 axi_verify = 0;
 
-			regmap_write(usb_cci, 0, ZX_USB_CCI_S2_ENABLE);
-			regmap_read(usb_cci, 0, &cci_verify);
-			dev_info(dev, "USB%u enabled CCI S2 snoop (0x%x -> 0x%x)\n",
-				 port, cci_cur, cci_verify);
-		}
+		xhci_zx279133_quiesce_before_axi_switch(dev, hcd, port);
+		regmap_write(usb_top, axi_off, axi_target);
+		regmap_read(usb_top, axi_off, &axi_verify);
+		dev_info(dev, "USB%u configured %s AXI DMA (0x%x -> 0x%x)\n",
+			 port, coherent ? "coherent" : "non-coherent",
+			 axi_cur, axi_verify);
 	}
+
+	priv->zx_usb_top = usb_top;
+	priv->zx_usb_phy = usb_phy;
+	priv->zx_axi_off = axi_off;
+	priv->zx_axi_val = axi_target;
+	priv->zx_is_132 = is_zx279132;
 }
 
 static int xhci_zx279133_pre_hcd_init_common(struct platform_device *pdev,
@@ -474,19 +565,23 @@ static void xhci_zx279133_post_hcd_remove(struct platform_device *pdev,
 
 static const struct xhci_plat_priv xhci_plat_zx279133 = {
 	.extra_clk_name = "cci",
-	.quirks = XHCI_TRB_OVERFETCH | XHCI_NO_SOFT_RETRY,
+	.quirks = XHCI_TRB_OVERFETCH | XHCI_NO_SOFT_RETRY |
+		  XHCI_SG_TRB_CACHE_SIZE_QUIRK,
 	.plat_start = xhci_zx279133_plat_start,
 	.pre_hcd_init = xhci_zx279133_pre_hcd_init,
 	.post_hcd_remove = xhci_zx279133_post_hcd_remove,
+	.resume_quirk = xhci_zx279133_resume_quirk,
 	.post_resume_quirk = xhci_zx279133_post_resume_quirk,
 };
 
 static const struct xhci_plat_priv xhci_plat_zx279132 = {
 	.extra_clk_name = "cci",
-	.quirks = XHCI_TRB_OVERFETCH | XHCI_NO_SOFT_RETRY,
+	.quirks = XHCI_TRB_OVERFETCH | XHCI_NO_SOFT_RETRY |
+		  XHCI_SG_TRB_CACHE_SIZE_QUIRK,
 	.plat_start = xhci_zx279133_plat_start,
 	.pre_hcd_init = xhci_zx279132_pre_hcd_init,
 	.post_hcd_remove = xhci_zx279133_post_hcd_remove,
+	.resume_quirk = xhci_zx279133_resume_quirk,
 	.post_resume_quirk = xhci_zx279133_post_resume_quirk,
 };
 

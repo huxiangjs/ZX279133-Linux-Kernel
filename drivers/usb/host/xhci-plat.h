@@ -11,6 +11,7 @@
 struct device;
 struct clk;
 struct platform_device;
+struct regmap;
 struct usb_hcd;
 
 struct xhci_plat_priv {
@@ -20,7 +21,12 @@ struct xhci_plat_priv {
 	unsigned long long quirks;
 	bool power_lost;
 	bool zx_active;
+	bool zx_is_132;
 	u8 zx_port;
+	u32 zx_axi_off;
+	u32 zx_axi_val;
+	struct regmap *zx_usb_top;
+	struct regmap *zx_usb_phy;
 	unsigned sideband_at_suspend:1;
 	int (*pre_hcd_init)(struct platform_device *, struct usb_hcd *);
 	void (*post_hcd_remove)(struct platform_device *, struct usb_hcd *);
