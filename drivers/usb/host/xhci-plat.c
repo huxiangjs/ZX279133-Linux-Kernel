@@ -233,7 +233,7 @@ static void xhci_zx279133_plat_start(struct usb_hcd *hcd)
 	xhci_zx279133_set_wrapper_bit(hcd);
 }
 
-static void xhci_zx279133_force_noncoherent(struct device *dev,
+static __maybe_unused void xhci_zx279133_force_noncoherent(struct device *dev,
 					    struct usb_hcd *hcd)
 {
 	dev_clear_dma_coherent(dev);
@@ -316,12 +316,17 @@ static void xhci_zx279133_ensure_coherency(struct device *dev,
 				   ZX_USB_PHY_TRIM_ZX133_BIT);
 
 	/*
-	 * If DT requests dma-coherent on ZX279133/ZX279132, verify CCI-400 S2
-	 * snoop control (0x01903000) is actually enabled. On ZX279133s Secure
-	 * Boot (EL1, e.g. F7005MV3), 0x01903000 is Secure-locked (RAZ/WI:
-	 * 0x0 -> 0x0) and running SuperSpeed Bulk-IN under dma-coherent +
-	 * 0x20022002 wedges endpoints into stop-endpoint timeout ('HC died',
-	 * #167). Force non-coherent DMA whenever CCI S2 cannot be verified.
+	 * If DT requests dma-coherent on ZX279133/ZX279132, check CCI-400 S2
+	 * snoop control (0x01903000). Board-proven 2026-12-18: 0x01903000 is
+	 * SECURE-WORLD-ONLY — RAZ/WI from EL1 (kernel always reads 0x0), but
+	 * EL3/BL31 CAN write it and the write sticks (BL31 probe:
+	 * before=0x40000000, write 0x40000001, readback 0x40000001). The
+	 * boot chain leaves S2 snoop DISABLED (bit0=0) unless BL31 enables
+	 * it; coherent AXI without S2 snoop wedges the command engine
+	 * (CRCR/doorbell RAZ/WI). The kernel cannot verify or enable S2 from
+	 * EL1, so TRUST the BL31 enablement (ZX279133-Bootloader enables S2
+	 * at every boot) and keep coherent DMA.
+	 * DEPENDENCY: this kernel requires a BL31 that enables CCI S2 snoop.
 	 */
 	if (coherent) {
 		bool cci_verified = false;
@@ -340,18 +345,24 @@ static void xhci_zx279133_ensure_coherency(struct device *dev,
 					dev_info(dev, "USB%u enabled CCI S2 snoop (0x%x -> 0x%x)\n",
 						 port, cci_cur, cci_verify);
 				} else {
-					dev_info(dev, "USB%u CCI S2 snoop unavailable in EL1 (0x%x -> 0x%x), falling back to non-coherent DMA\n",
+					dev_info(dev, "USB%u CCI S2 not controllable from EL1 (0x%x -> 0x%x)\n",
 						 port, cci_cur, cci_verify);
 				}
 			}
 		} else {
-			dev_info(dev, "USB%u unverified dma-coherent DT without CCI S2, forcing non-coherent DMA\n",
+			dev_info(dev, "USB%u dma-coherent DT without CCI S2 visibility\n",
 				 port);
 		}
 
 		if (!cci_verified) {
-			xhci_zx279133_force_noncoherent(dev, hcd);
-			coherent = false;
+			/*
+			 * EL1 cannot see 0x01903000 (secure-world-only);
+			 * BL31 (EL3) enables CCI S2 snoop at boot. Trust it
+			 * and keep coherent DMA + coherent AXI.
+			 */
+			dev_info(dev, "USB%u trusting EL3/BL31 CCI S2 snoop enablement, keeping coherent DMA\n",
+				 port);
+			coherent = true;
 		}
 	}
 
